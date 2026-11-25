@@ -862,6 +862,32 @@ exports.createIssuedCertificate = async (req, res) => {
       );
     }
 
+    // Inventory No-Dues Clearance check when issuing a Transfer Certificate (TC)
+    try {
+      const [catRows] = await pool.query(
+        `SELECT category_name FROM certificate_category WHERE id = ? AND school_id = ? LIMIT 1`,
+        [certificate_category_id, schoolId]
+      );
+      const catName = String(catRows[0]?.category_name || '').toLowerCase();
+      if (catName.includes('transfer') || catName === 'tc' || catName.includes('leaving')) {
+        const InventoryIssueModel = require('../models/inventoryIssue.model');
+        const noDues = await InventoryIssueModel.checkNoDues(schoolId, {
+          recipientType: 'STUDENT',
+          recipientId: student_id,
+        });
+        if (noDues.blockCertificateGeneration) {
+          return ApiResponse.error(
+            res,
+            `Transfer Certificate blocked by Inventory No-Dues Policy: Student has ${noDues.unreturnedAssetsCount} unreturned asset(s) and ${noDues.unpaidInventoryInvoicesCount} unpaid inventory invoice(s). Please clear inventory dues first.`,
+            noDues,
+            400
+          );
+        }
+      }
+    } catch (ndErr) {
+      console.warn('[Certificate No-Dues Check]:', ndErr.message);
+    }
+
     // Check if certificate in same category is already issued to this student
     const [existingRows] = await pool.query(
       `SELECT id FROM student_certificate 

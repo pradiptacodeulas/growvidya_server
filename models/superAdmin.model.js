@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const SubscriptionModel = require('./subscription.model');
 const FileStorageLedgerModel = require('./fileStorageLedger.model');
+const InventoryAuditReportModel = require('./inventoryAuditReport.model');
 
 class SuperAdminModel {
   /**
@@ -265,7 +266,31 @@ class SuperAdminModel {
     const allowedStudents = subscription?.max_students ? Number(subscription.max_students) : 0;
     const allowedBranches = 0; // Unlimited branches across all plans
 
+    // 11. Live Inventory & Asset Management Metrics (integrated into Organization Dashboard)
+    let inventorySummary = {
+      totalItems: 0,
+      totalStores: 0,
+      totalValuation: 0,
+      totalUnitsOnHand: 0,
+      lowStockCount: 0,
+      pendingRequisitions: 0,
+      openPurchaseOrders: 0,
+      openPoValue: 0,
+      assets: { total: 0, issued: 0, inStore: 0, maintenance: 0 },
+      byCategory: [],
+      lowStockAlerts: [],
+    };
+    try {
+      inventorySummary = await InventoryAuditReportModel.getInventoryOverviewMetrics(
+        parsedSchoolId,
+        parsedBranchId
+      );
+    } catch (invErr) {
+      console.warn('[SuperAdminModel] Inventory summary warning:', invErr.message);
+    }
+
     return {
+      inventory: inventorySummary,
       school: {
         id: school.id,
         name: school.school_name,

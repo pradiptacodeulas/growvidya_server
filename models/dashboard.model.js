@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const InventoryAuditReportModel = require('./inventoryAuditReport.model');
 
 class DashboardModel {
   static async getDashboardStats(schoolId, branchId = null) {
@@ -303,6 +304,26 @@ class DashboardModel {
         }
       }
 
+      // 12. Live Inventory & Asset Management Metrics (integrated into existing SMS Dashboard)
+      let inventorySummary = {
+        totalItems: 0,
+        totalStores: 0,
+        totalValuation: 0,
+        totalUnitsOnHand: 0,
+        lowStockCount: 0,
+        pendingRequisitions: 0,
+        openPurchaseOrders: 0,
+        openPoValue: 0,
+        assets: { total: 0, issued: 0, inStore: 0, maintenance: 0 },
+        byCategory: [],
+        lowStockAlerts: [],
+      };
+      try {
+        inventorySummary = await InventoryAuditReportModel.getInventoryOverviewMetrics(schoolId, branchId);
+      } catch (invErr) {
+        console.warn('[DashboardModel] Inventory summary warning:', invErr.message);
+      }
+
       return {
         branchInfo,
         students: { total: totalStudents, active: activeStudents, inactive: inactiveStudents },
@@ -323,6 +344,7 @@ class DashboardModel {
           totalDue: Number(totalInvoices[0]?.total_due || 0),
           byClass: invoicesByClass || [],
         },
+        inventorySummary,
         recentAlert,
       };
     } catch (err) {

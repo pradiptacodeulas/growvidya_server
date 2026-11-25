@@ -203,7 +203,22 @@ class PermissionModel {
       'settings/general',
       'settings/miscManagement',
       'settings/salarydatesettings',
-      'languages/language'
+      'languages/language',
+
+      // Inventory & Asset Management
+      'inventory/settings',
+      'inventory/masters',
+      'inventory/suppliers',
+      'inventory/kits',
+      'inventory/requisitions',
+      'inventory/purchaseOrders',
+      'inventory/grn',
+      'inventory/stock',
+      'inventory/issuance',
+      'inventory/returns',
+      'inventory/transfers',
+      'inventory/audits',
+      'inventory/reports'
     ];
 
     // Query any extra modules from the database
@@ -389,6 +404,19 @@ class PermissionModel {
         'report/calendarReport',
         'settings/miscManagement',
         'settings/salarydatesettings',
+        'inventory/settings',
+        'inventory/masters',
+        'inventory/suppliers',
+        'inventory/kits',
+        'inventory/requisitions',
+        'inventory/purchaseOrders',
+        'inventory/grn',
+        'inventory/stock',
+        'inventory/issuance',
+        'inventory/returns',
+        'inventory/transfers',
+        'inventory/audits',
+        'inventory/reports',
       ];
 
       const permRows = operationalModules.map((mod) => [roleId, mod, 1, 1, 1, 1]);

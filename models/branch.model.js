@@ -76,6 +76,17 @@ class BranchModel {
         'assignments',
         'study_materials',
         'student_transport',
+        'inv_stores',
+        'inv_stock_balances',
+        'inv_stock_batches',
+        'inv_asset_serials',
+        'inv_requisitions',
+        'inv_purchase_orders',
+        'inv_grn',
+        'inv_issues',
+        'inv_returns',
+        'inv_stock_audits',
+        'inv_stock_ledger',
       ];
 
       for (const tableName of tablesToScope) {
@@ -117,6 +128,11 @@ class BranchModel {
         'certificate_template',
         'certificate_category',
         'settings_salary_date',
+        'inv_categories',
+        'inv_units',
+        'inv_items',
+        'inv_suppliers',
+        'inv_kit_bundles',
       ];
 
       for (const tableName of sharedMasterTables) {
@@ -751,6 +767,21 @@ class BranchModel {
         'operator_master',
         'certificate_template',
         'certificate_category',
+        'inv_categories',
+        'inv_units',
+        'inv_stores',
+        'inv_items',
+        'inv_suppliers',
+        'inv_kit_bundles',
+        'inv_stock_balances',
+        'inv_stock_batches',
+        'inv_asset_serials',
+        'inv_requisitions',
+        'inv_purchase_orders',
+        'inv_grn',
+        'inv_issues',
+        'inv_returns',
+        'inv_stock_audits',
       ];
 
       for (const table of cascadeTables) {

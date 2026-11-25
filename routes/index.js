@@ -28,6 +28,10 @@ const adminMiscSettingRoutes = require('./adminMiscSetting.routes');
 const adminIdCardRoutes = require('./adminIdCard.routes');
 const adminDashboardRoutes = require('./adminDashboard.routes');
 const superAdminRoutes = require('./superAdmin.routes');
+const adminInventoryRoutes = require('./adminInventory.routes');
+const teacherInventoryRoutes = require('./teacherInventory.routes');
+const studentInventoryRoutes = require('./studentInventory.routes');
+const parentInventoryRoutes = require('./parentInventory.routes');
 
 const teacherAuthRoutes = require('./teacherAuth.routes');
 const teacherDashboardRoutes = require('./teacherDashboard.routes');
@@ -142,6 +146,7 @@ router.use('/v1/admin/branches', branchRoutes);
 router.use('/v1/branches', branchRoutes);
 router.use('/v1/admin/dashboard', adminDashboardRoutes);
 router.use('/v1/admin/super-admin', superAdminRoutes);
+router.use('/v1/admin/inventory', adminInventoryRoutes);
 
 // ==========================================
 // 4. Teacher Portal Routes
@@ -155,6 +160,7 @@ router.use('/v1/teacher/hostel', teacherHostelRoutes);
 router.use('/v1/teacher/transport', teacherTransportRoutes);
 router.use('/v1/teacher/leaves', teacherLeaveRoutes);
 router.use('/v1/teacher/payroll', teacherPayrollRoutes);
+router.use('/v1/teacher/inventory', teacherInventoryRoutes);
 
 // ==========================================
 // 5. Parent Portal Routes
@@ -162,11 +168,13 @@ router.use('/v1/teacher/payroll', teacherPayrollRoutes);
 router.use('/v1/parent/auth', parentAuthRoutes);
 router.use('/v1/parent/dashboard', parentDashboardRoutes);
 router.use('/v1/parent/child', parentChildRoutes);
+router.use('/v1/parent/inventory', parentInventoryRoutes);
 
 // ==========================================
 // 6. Student Portal Routes
 // ==========================================
 router.use('/v1/student/auth', studentAuthRoutes);
+router.use('/v1/student/inventory', studentInventoryRoutes);
 router.use('/v1/student/portal', studentPortalRoutes);
 router.use('/v1/student', studentPortalRoutes);
 

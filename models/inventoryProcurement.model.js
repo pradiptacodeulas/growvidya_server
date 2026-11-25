@@ -1,0 +1,832 @@
+const { pool } = require('../config/db.config');
+const InventorySettingModel = require('./inventorySetting.model');
+const InventoryStockModel = require('./inventoryStock.model');
+
+class InventoryProcurementModel {
+  // =========================================================
+  // 1. REQUISITIONS (inv_requisitions & inv_requisition_items)
+  // =========================================================
+  static async getRequisitions(
+    schoolId,
+    branchId = null,
+    { reqStatus = '', requisitionType = '', requesterTeacherId = '', search = '' } = {}
+  ) {
+    let sql = `
+      SELECT r.*,
+             s.store_name AS target_store_name,
+             bm.branch_name,
+             CASE
+               WHEN r.requester_role_type = 'TEACHER' THEN CONCAT(IFNULL(tm.first_name,''), ' ', IFNULL(tm.last_name,''))
+               ELSE CONCAT(IFNULL(um.first_name,''), ' ', IFNULL(um.last_name,''))
+             END AS requester_name,
+             CONCAT(IFNULL(rev.first_name,''), ' ', IFNULL(rev.last_name,'')) AS reviewer_name
+      FROM inv_requisitions r
+      LEFT JOIN inv_stores s ON r.target_store_id = s.id
+      LEFT JOIN branch_master bm ON r.branch_id = bm.id
+      LEFT JOIN teacher_master tm ON r.requester_teacher_id = tm.id
+      LEFT JOIN user_master um ON COALESCE(r.requester_user_id, r.requester_staff_id) = um.id
+      LEFT JOIN user_master rev ON r.reviewed_by_user_id = rev.id
+      WHERE r.school_id = ? AND r.status != 4
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND r.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    if (reqStatus) {
+      sql += ` AND r.req_status = ?`;
+      params.push(String(reqStatus));
+    }
+    if (requisitionType) {
+      sql += ` AND r.requisition_type = ?`;
+      params.push(String(requisitionType));
+    }
+    if (requesterTeacherId) {
+      sql += ` AND r.requester_teacher_id = ?`;
+      params.push(Number(requesterTeacherId));
+    }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (r.requisition_no LIKE ? OR s.store_name LIKE ?)`;
+      params.push(q, q);
+    }
+
+    sql += ` ORDER BY r.id DESC`;
+    const [reqs] = await pool.query(sql, params);
+
+    if (reqs.length > 0) {
+      const reqIds = reqs.map((r) => r.id);
+      const [items] = await pool.query(
+        `SELECT ri.*, i.item_name, i.sku_code, u.unit_symbol
+         FROM inv_requisition_items ri
+         INNER JOIN inv_items i ON ri.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         WHERE ri.requisition_id IN (?)`,
+        [reqIds]
+      );
+      const itemMap = {};
+      for (const it of items) {
+        if (!itemMap[it.requisition_id]) itemMap[it.requisition_id] = [];
+        itemMap[it.requisition_id].push(it);
+      }
+      for (const r of reqs) {
+        r.items = itemMap[r.id] || [];
+      }
+    }
+
+    return reqs;
+  }
+
+  static async createRequisition(schoolId, resolvedBranchId, actorContext, payload) {
+    const targetStoreId = Number(payload.target_store_id);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+
+    if (!targetStoreId || items.length === 0) {
+      const err = new Error('Target store and at least one requested item are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [storeRows] = await conn.query(
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        [targetStoreId, schoolId]
+      );
+      if (storeRows.length === 0) {
+        throw new Error('Target store not found.');
+      }
+      const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      const reqNo = await InventorySettingModel.generateVoucherNumber(
+        schoolId,
+        'inv_requisitions',
+        'requisition_no',
+        'req_prefix',
+        'REQ',
+        conn
+      );
+
+      const roleType = actorContext.roleType || payload.requester_role_type || 'ADMIN_USER';
+
+      const [ins] = await conn.query(
+        `INSERT INTO inv_requisitions (
+          school_id, branch_id, requisition_no, requisition_type, target_store_id,
+          requester_role_type, requester_user_id, requester_teacher_id, requester_staff_id,
+          priority, required_by_date, req_status, remarks, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, 1)`,
+        [
+          schoolId,
+          branchId,
+          reqNo,
+          payload.requisition_type || 'STORE_ISSUE',
+          targetStoreId,
+          roleType,
+          roleType === 'ADMIN_USER' ? actorContext.userId : null,
+          roleType === 'TEACHER' ? actorContext.teacherId : null,
+          roleType === 'STAFF' ? actorContext.userId : null,
+          payload.priority || 'NORMAL',
+          payload.required_by_date || null,
+          payload.remarks || null,
+        ]
+      );
+      const reqId = ins.insertId;
+
+      for (const it of items) {
+        const itemId = Number(it.item_id);
+        const qty = Math.max(0.01, parseFloat(it.requested_qty) || 1);
+        if (itemId) {
+          await conn.query(
+            `INSERT INTO inv_requisition_items (
+              school_id, requisition_id, item_id, requested_qty, approved_qty, fulfilled_qty, remarks
+            ) VALUES (?, ?, ?, ?, ?, 0.00, ?)`,
+            [schoolId, reqId, itemId, qty, qty, it.remarks || null]
+          );
+        }
+      }
+
+      await conn.commit();
+      return { id: reqId, requisition_no: reqNo };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async reviewRequisition(id, schoolId, reviewerUserId, { action, approvedItems = [], remarks = null }) {
+    const statusMap = {
+      APPROVE: 'APPROVED',
+      REJECT: 'REJECTED',
+      CANCEL: 'CANCELLED',
+    };
+    const nextStatus = statusMap[String(action || '').toUpperCase()] || action;
+    if (!['APPROVED', 'REJECTED', 'CANCELLED'].includes(nextStatus)) {
+      const err = new Error('Invalid review action. Use APPROVE, REJECT, or CANCEL.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [rows] = await conn.query(
+        `SELECT * FROM inv_requisitions WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
+        [id, schoolId]
+      );
+      if (rows.length === 0) {
+        throw new Error('Requisition not found.');
+      }
+
+      await conn.query(
+        `UPDATE inv_requisitions
+         SET req_status = ?, reviewed_by_user_id = ?, reviewed_at = NOW(), remarks = COALESCE(?, remarks)
+         WHERE id = ? AND school_id = ?`,
+        [nextStatus, reviewerUserId || null, remarks, id, schoolId]
+      );
+
+      if (nextStatus === 'APPROVED' && Array.isArray(approvedItems) && approvedItems.length > 0) {
+        for (const ai of approvedItems) {
+          if (ai.id && ai.approved_qty !== undefined) {
+            await conn.query(
+              `UPDATE inv_requisition_items SET approved_qty = ? WHERE id = ? AND requisition_id = ? AND school_id = ?`,
+              [Math.max(0, parseFloat(ai.approved_qty) || 0), ai.id, id, schoolId]
+            );
+          }
+        }
+      }
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  // =========================================================
+  // 2. PURCHASE ORDERS (inv_purchase_orders & inv_po_items)
+  // =========================================================
+  static async getPurchaseOrders(schoolId, branchId = null, { poStatus = '', supplierId = '', search = '' } = {}) {
+    let sql = `
+      SELECT po.*,
+             sup.company_name AS supplier_name,
+             sup.supplier_code,
+             sup.email AS supplier_email,
+             sup.phone AS supplier_phone,
+             s.store_name AS receiving_store_name,
+             bm.branch_name,
+             req.requisition_no,
+             CONCAT(IFNULL(uc.first_name,''), ' ', IFNULL(uc.last_name,'')) AS created_by_name,
+             CONCAT(IFNULL(ua.first_name,''), ' ', IFNULL(ua.last_name,'')) AS approved_by_name
+      FROM inv_purchase_orders po
+      LEFT JOIN inv_suppliers sup ON po.supplier_id = sup.id
+      LEFT JOIN inv_stores s ON po.receiving_store_id = s.id
+      LEFT JOIN branch_master bm ON po.branch_id = bm.id
+      LEFT JOIN inv_requisitions req ON po.requisition_id = req.id
+      LEFT JOIN user_master uc ON po.created_by = uc.id
+      LEFT JOIN user_master ua ON po.approved_by = ua.id
+      WHERE po.school_id = ? AND po.status != 4
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND po.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    if (poStatus) {
+      sql += ` AND po.po_status = ?`;
+      params.push(String(poStatus));
+    }
+    if (supplierId) {
+      sql += ` AND po.supplier_id = ?`;
+      params.push(Number(supplierId));
+    }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (po.po_number LIKE ? OR sup.company_name LIKE ? OR s.store_name LIKE ?)`;
+      params.push(q, q, q);
+    }
+
+    sql += ` ORDER BY po.id DESC`;
+    const [pos] = await pool.query(sql, params);
+
+    if (pos.length > 0) {
+      const poIds = pos.map((p) => p.id);
+      const [items] = await pool.query(
+        `SELECT poi.*, i.item_name, i.sku_code, i.is_serialized, i.is_batch_tracked, u.unit_symbol
+         FROM inv_po_items poi
+         INNER JOIN inv_items i ON poi.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         WHERE poi.po_id IN (?)`,
+        [poIds]
+      );
+      const itemMap = {};
+      for (const it of items) {
+        if (!itemMap[it.po_id]) itemMap[it.po_id] = [];
+        itemMap[it.po_id].push(it);
+      }
+      for (const p of pos) {
+        p.items = itemMap[p.id] || [];
+      }
+    }
+
+    return pos;
+  }
+
+  static async createPurchaseOrder(schoolId, resolvedBranchId, creatorUserId, payload) {
+    const supplierId = Number(payload.supplier_id);
+    const receivingStoreId = Number(payload.receiving_store_id);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+
+    if (!supplierId || !receivingStoreId || items.length === 0) {
+      const err = new Error('Supplier, receiving store, and at least one PO line item are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [storeRows] = await conn.query(
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        [receivingStoreId, schoolId]
+      );
+      if (storeRows.length === 0) {
+        throw new Error('Receiving store not found.');
+      }
+      const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      const settings = await InventorySettingModel.getSettings(schoolId, conn);
+      const poNo = await InventorySettingModel.generateVoucherNumber(
+        schoolId,
+        'inv_purchase_orders',
+        'po_number',
+        'po_prefix',
+        'PO',
+        conn
+      );
+
+      let subtotal = 0;
+      let totalDiscount = 0;
+      let totalTax = 0;
+      const computedItems = [];
+
+      for (const it of items) {
+        const itemId = Number(it.item_id);
+        const qty = Math.max(0.01, parseFloat(it.ordered_qty) || 1);
+        const unitPrice = Math.max(0, parseFloat(it.unit_price) || 0);
+        const discPct = Math.min(100, Math.max(0, parseFloat(it.discount_pct) || 0));
+        const taxPct = Math.min(100, Math.max(0, parseFloat(it.tax_pct) || 0));
+
+        const gross = qty * unitPrice;
+        const discAmt = gross * (discPct / 100);
+        const taxable = gross - discAmt;
+        const taxAmt = taxable * (taxPct / 100);
+        const lineTotal = Number((taxable + taxAmt).toFixed(2));
+
+        subtotal += gross;
+        totalDiscount += discAmt;
+        totalTax += taxAmt;
+
+        computedItems.push({
+          itemId,
+          qty,
+          unitPrice,
+          discPct,
+          taxPct,
+          lineTotal,
+        });
+      }
+
+      const freight = Math.max(0, parseFloat(payload.freight_charges) || 0);
+      const grandTotal = Number((subtotal - totalDiscount + totalTax + freight).toFixed(2));
+
+      // Check auto-approve policy from inv_tenant_settings
+      const approvalRequired = Number(settings?.po_approval_required ?? 1) === 1;
+      const autoLimit = parseFloat(settings?.po_auto_approve_limit) || 0;
+      const autoApproved = !approvalRequired || grandTotal <= autoLimit;
+
+      const initialStatus = autoApproved ? 'APPROVED' : 'PENDING_APPROVAL';
+
+      const [ins] = await conn.query(
+        `INSERT INTO inv_purchase_orders (
+          school_id, branch_id, po_number, supplier_id, receiving_store_id, requisition_id,
+          order_date, expected_delivery_date, subtotal_amount, discount_amount, tax_amount,
+          freight_charges, grand_total, po_status, created_by, approved_by, approved_at, remarks, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [
+          schoolId,
+          branchId,
+          poNo,
+          supplierId,
+          receivingStoreId,
+          payload.requisition_id ? Number(payload.requisition_id) : null,
+          payload.order_date || new Date().toISOString().slice(0, 10),
+          payload.expected_delivery_date || null,
+          Number(subtotal.toFixed(2)),
+          Number(totalDiscount.toFixed(2)),
+          Number(totalTax.toFixed(2)),
+          Number(freight.toFixed(2)),
+          grandTotal,
+          initialStatus,
+          creatorUserId || null,
+          autoApproved ? creatorUserId || null : null,
+          autoApproved ? new Date() : null,
+          payload.remarks || null,
+        ]
+      );
+      const poId = ins.insertId;
+
+      for (const ci of computedItems) {
+        await conn.query(
+          `INSERT INTO inv_po_items (
+            school_id, po_id, item_id, ordered_qty, received_accepted_qty,
+            unit_price, discount_pct, tax_pct, line_total
+          ) VALUES (?, ?, ?, ?, 0.00, ?, ?, ?, ?)`,
+          [schoolId, poId, ci.itemId, ci.qty, ci.unitPrice, ci.discPct, ci.taxPct, ci.lineTotal]
+        );
+      }
+
+      if (payload.requisition_id) {
+        await conn.query(
+          `UPDATE inv_requisitions SET req_status = 'FULFILLED' WHERE id = ? AND school_id = ?`,
+          [Number(payload.requisition_id), schoolId]
+        );
+      }
+
+      await conn.commit();
+      return { id: poId, po_number: poNo, po_status: initialStatus, grand_total: grandTotal };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async updatePurchaseOrderStatus(id, schoolId, actorUserId, isSuperAdmin, { po_status }) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [rows] = await conn.query(
+        `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
+        [id, schoolId]
+      );
+      if (rows.length === 0) {
+        throw new Error('Purchase order not found.');
+      }
+      const po = rows[0];
+      const settings = await InventorySettingModel.getSettings(schoolId, conn);
+
+      // Maker-Checker rule for PO approval above po_auto_approve_limit (Super Admin exempt)
+      if (
+        po_status === 'APPROVED' &&
+        !isSuperAdmin &&
+        Number(settings?.po_approval_required) === 1 &&
+        parseFloat(po.grand_total) > (parseFloat(settings?.po_auto_approve_limit) || 0) &&
+        po.created_by &&
+        Number(po.created_by) === Number(actorUserId)
+      ) {
+        const err = new Error(
+          'Maker-Checker Policy: Purchase Orders above the auto-approve threshold must be approved by a different authorized user or Super Admin.'
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+
+      await conn.query(
+        `UPDATE inv_purchase_orders
+         SET po_status = ?,
+             approved_by = CASE WHEN ? = 'APPROVED' THEN ? ELSE approved_by END,
+             approved_at = CASE WHEN ? = 'APPROVED' THEN NOW() ELSE approved_at END
+         WHERE id = ? AND school_id = ?`,
+        [po_status, po_status, actorUserId || null, po_status, id, schoolId]
+      );
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  // =========================================================
+  // 3. GOODS RECEIPT NOTE - GRN (inv_grn & inv_grn_items)
+  // =========================================================
+  static async getGrns(schoolId, branchId = null, { supplierId = '', storeId = '', search = '' } = {}) {
+    let sql = `
+      SELECT g.*,
+             sup.company_name AS supplier_name,
+             sup.supplier_code,
+             s.store_name,
+             bm.branch_name,
+             po.po_number,
+             CONCAT(IFNULL(u.first_name,''), ' ', IFNULL(u.last_name,'')) AS received_by_name
+      FROM inv_grn g
+      LEFT JOIN inv_suppliers sup ON g.supplier_id = sup.id
+      LEFT JOIN inv_stores s ON g.store_id = s.id
+      LEFT JOIN branch_master bm ON g.branch_id = bm.id
+      LEFT JOIN inv_purchase_orders po ON g.po_id = po.id
+      LEFT JOIN user_master u ON g.received_by = u.id
+      WHERE g.school_id = ? AND g.status != 4
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND g.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    if (supplierId) {
+      sql += ` AND g.supplier_id = ?`;
+      params.push(Number(supplierId));
+    }
+    if (storeId) {
+      sql += ` AND g.store_id = ?`;
+      params.push(Number(storeId));
+    }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (g.grn_number LIKE ? OR g.vendor_invoice_no LIKE ? OR sup.company_name LIKE ?)`;
+      params.push(q, q, q);
+    }
+
+    sql += ` ORDER BY g.id DESC`;
+    const [grns] = await pool.query(sql, params);
+
+    if (grns.length > 0) {
+      const grnIds = grns.map((g) => g.id);
+      const [items] = await pool.query(
+        `SELECT gi.*, i.item_name, i.sku_code, u.unit_symbol, b.batch_no, b.expiry_date
+         FROM inv_grn_items gi
+         INNER JOIN inv_items i ON gi.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         LEFT JOIN inv_stock_batches b ON gi.batch_id = b.id
+         WHERE gi.grn_id IN (?)`,
+        [grnIds]
+      );
+      const itemMap = {};
+      for (const it of items) {
+        if (!itemMap[it.grn_id]) itemMap[it.grn_id] = [];
+        itemMap[it.grn_id].push(it);
+      }
+      for (const g of grns) {
+        g.items = itemMap[g.id] || [];
+      }
+    }
+
+    return grns;
+  }
+
+  /**
+   * Post GRN: Atomically creates inv_grn, inv_grn_items, batches/serials, updates PO progress,
+   * recalculates Weighted Average Cost via InventoryStockModel.applyMovement, and updates vendor quality rating.
+   */
+  static async postGrn(schoolId, resolvedBranchId, actorUserId, payload) {
+    const supplierId = Number(payload.supplier_id);
+    const storeId = Number(payload.store_id);
+    const poId = payload.po_id ? Number(payload.po_id) : null;
+    const rawItems = Array.isArray(payload.items) ? payload.items : [];
+    const idempotencyKey = payload.idempotency_key ? String(payload.idempotency_key).trim() : null;
+
+    if (!supplierId || !storeId || rawItems.length === 0) {
+      const err = new Error('Supplier, receiving store, and at least one GRN item are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // Sort multi-line items by item_id ASC to prevent InnoDB lock-order deadlocks
+    const items = [...rawItems].sort((a, b) => Number(a.item_id) - Number(b.item_id));
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // Check idempotency key if supplied
+      if (idempotencyKey) {
+        const [existingGrn] = await conn.query(
+          `SELECT id, grn_number, total_accepted_value FROM inv_grn WHERE school_id = ? AND idempotency_key = ? LIMIT 1`,
+          [schoolId, idempotencyKey]
+        );
+        if (existingGrn.length > 0) {
+          await conn.rollback();
+          return existingGrn[0];
+        }
+      }
+
+      const [storeRows] = await conn.query(
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        [storeId, schoolId]
+      );
+      if (storeRows.length === 0) {
+        throw new Error('Receiving store not found.');
+      }
+      const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      if (poId) {
+        const [poRows] = await conn.query(
+          `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
+          [poId, schoolId]
+        );
+        if (poRows.length === 0) {
+          throw new Error('Linked Purchase Order not found.');
+        }
+        if (['DRAFT', 'PENDING_APPROVAL', 'CANCELLED'].includes(poRows[0].po_status)) {
+          throw new Error(`Cannot post GRN against a Purchase Order in "${poRows[0].po_status}" state.`);
+        }
+      }
+
+      const grnNo = await InventorySettingModel.generateVoucherNumber(
+        schoolId,
+        'inv_grn',
+        'grn_number',
+        'grn_prefix',
+        'GRN',
+        conn
+      );
+
+      const [grnIns] = await conn.query(
+        `INSERT INTO inv_grn (
+          school_id, branch_id, grn_number, po_id, supplier_id, store_id, received_at,
+          delivery_challan_no, vendor_invoice_no, vendor_invoice_date, invoice_attachment_path,
+          total_accepted_value, grn_status, payment_status, idempotency_key, received_by, remarks, status
+        ) VALUES (?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, 0.00, 'POSTED', ?, ?, ?, ?, 1)`,
+        [
+          schoolId,
+          branchId,
+          grnNo,
+          poId,
+          supplierId,
+          storeId,
+          payload.delivery_challan_no || null,
+          payload.vendor_invoice_no || null,
+          payload.vendor_invoice_date || null,
+          payload.invoice_attachment_path || null,
+          payload.payment_status || 'UNPAID',
+          idempotencyKey,
+          actorUserId || null,
+          payload.remarks || null,
+        ]
+      );
+      const grnId = grnIns.insertId;
+
+      let totalAcceptedValue = 0;
+      let totalChallanQty = 0;
+      let totalRejectedQty = 0;
+
+      for (const it of items) {
+        const itemId = Number(it.item_id);
+        const acceptedQty = Math.max(0, parseFloat(it.accepted_qty) || 0);
+        const rejectedQty = Math.max(0, parseFloat(it.rejected_qty) || 0);
+        const freeQty = Math.max(0, parseFloat(it.free_qty) || 0);
+        const challanQty = Math.max(acceptedQty + rejectedQty, parseFloat(it.challan_qty) || acceptedQty + rejectedQty);
+        const landedUnitCost = Math.max(0, parseFloat(it.landed_unit_cost) || 0);
+
+        if (!itemId || (acceptedQty <= 0 && rejectedQty <= 0)) continue;
+
+        const [itemRows] = await conn.query(
+          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          [itemId, schoolId]
+        );
+        if (itemRows.length === 0) {
+          throw new Error(`Catalog item #${itemId} not found.`);
+        }
+        const item = itemRows[0];
+        const uomFactor = Math.max(0.0001, parseFloat(item.uom_conversion_factor) || 1);
+        const convertFromPurchaseUom = Boolean(it.use_purchase_uom) && uomFactor !== 1;
+
+        const baseAcceptedQty = convertFromPurchaseUom
+          ? Number(((acceptedQty + freeQty) * uomFactor).toFixed(4))
+          : Number((acceptedQty + freeQty).toFixed(4));
+        const baseLandedCost = convertFromPurchaseUom
+          ? Number((landedUnitCost / uomFactor).toFixed(4))
+          : landedUnitCost;
+
+        totalAcceptedValue += acceptedQty * landedUnitCost;
+        totalChallanQty += challanQty;
+        totalRejectedQty += rejectedQty;
+
+        // 1. Handle Batch layer if item is batch-tracked
+        let batchId = null;
+        if (Number(item.is_batch_tracked) === 1 && baseAcceptedQty > 0) {
+          const batchNo = String(it.batch_no || `${grnNo}-${itemId}`).trim().toUpperCase();
+          await conn.query(
+            `INSERT INTO inv_stock_batches (
+              school_id, branch_id, store_id, item_id, batch_no, manufactured_date, expiry_date,
+              initial_qty, remaining_qty, batch_unit_cost, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ON DUPLICATE KEY UPDATE
+              initial_qty = initial_qty + VALUES(initial_qty),
+              remaining_qty = remaining_qty + VALUES(remaining_qty),
+              batch_unit_cost = VALUES(batch_unit_cost)`,
+            [
+              schoolId,
+              branchId,
+              storeId,
+              itemId,
+              batchNo,
+              it.manufactured_date || null,
+              it.expiry_date || null,
+              baseAcceptedQty,
+              baseAcceptedQty,
+              baseLandedCost,
+            ]
+          );
+          const [bRows] = await conn.query(
+            `SELECT id FROM inv_stock_batches WHERE school_id = ? AND store_id = ? AND item_id = ? AND batch_no = ? LIMIT 1`,
+            [schoolId, storeId, itemId, batchNo]
+          );
+          batchId = bRows[0]?.id || null;
+        }
+
+        // 2. Insert inv_grn_items
+        const [giIns] = await conn.query(
+          `INSERT INTO inv_grn_items (
+            school_id, grn_id, po_item_id, item_id, challan_qty, accepted_qty,
+            rejected_qty, free_qty, landed_unit_cost, batch_id, rejection_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            schoolId,
+            grnId,
+            it.po_item_id ? Number(it.po_item_id) : null,
+            itemId,
+            challanQty,
+            acceptedQty,
+            rejectedQty,
+            freeQty,
+            landedUnitCost,
+            batchId,
+            it.rejection_reason || null,
+          ]
+        );
+        const grnItemId = giIns.insertId;
+
+        // 3. Register serialized fixed asset tags if item is serialized
+        if (Number(item.is_serialized) === 1 && baseAcceptedQty > 0) {
+          const intCount = Math.round(baseAcceptedQty);
+          const serialsList = Array.isArray(it.serials) ? it.serials : [];
+          for (let sIdx = 0; sIdx < intCount; sIdx++) {
+            const sObj = serialsList[sIdx] || {};
+            const tagCode = String(
+              sObj.asset_tag_code || `${item.sku_code}-${grnId}-${sIdx + 1}`
+            )
+              .trim()
+              .toUpperCase();
+            await conn.query(
+              `INSERT INTO inv_asset_serials (
+                school_id, branch_id, store_id, item_id, grn_item_id, asset_tag_code, oem_serial_no,
+                acquisition_date, acquisition_cost, depreciation_rate_pct, warranty_expiry_date,
+                condition_status, lifecycle_state, status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE(), ?, ?, ?, 'NEW', 'IN_STORE', 1)`,
+              [
+                schoolId,
+                branchId,
+                storeId,
+                itemId,
+                grnItemId,
+                tagCode,
+                sObj.oem_serial_no || null,
+                baseLandedCost,
+                parseFloat(it.depreciation_rate_pct) || 0,
+                it.warranty_expiry_date || null,
+              ]
+            );
+          }
+        }
+
+        // 4. Update PO item received_accepted_qty
+        if (it.po_item_id && acceptedQty > 0) {
+          await conn.query(
+            `UPDATE inv_po_items
+             SET received_accepted_qty = received_accepted_qty + ?
+             WHERE id = ? AND school_id = ?`,
+            [acceptedQty, Number(it.po_item_id), schoolId]
+          );
+        } else if (poId && acceptedQty > 0) {
+          await conn.query(
+            `UPDATE inv_po_items
+             SET received_accepted_qty = received_accepted_qty + ?
+             WHERE po_id = ? AND item_id = ? AND school_id = ?`,
+            [acceptedQty, poId, itemId, schoolId]
+          );
+        }
+
+        // 5. Mutate Stock Balance & Append GRN_IN to Immutable Stock Ledger
+        if (baseAcceptedQty > 0) {
+          await InventoryStockModel.applyMovement(conn, {
+            schoolId,
+            branchId,
+            storeId,
+            itemId,
+            batchId,
+            txnType: 'GRN_IN',
+            refTable: 'inv_grn',
+            refId: grnId,
+            refVoucherNo: grnNo,
+            qtyDelta: baseAcceptedQty,
+            unitCost: baseLandedCost,
+            actorUserId,
+            remarks: `GRN Receipt from Supplier #${supplierId}`,
+          });
+        }
+      }
+
+      const finalTotalValue = Number(totalAcceptedValue.toFixed(2));
+      await conn.query(
+        `UPDATE inv_grn SET total_accepted_value = ? WHERE id = ?`,
+        [finalTotalValue, grnId]
+      );
+
+      // Update linked PO fulfillment status (PARTIALLY_RECEIVED vs FULLY_RECEIVED)
+      if (poId) {
+        const [poItemStats] = await conn.query(
+          `SELECT SUM(ordered_qty) AS total_ordered,
+                  SUM(LEAST(ordered_qty, received_accepted_qty)) AS total_received
+           FROM inv_po_items WHERE po_id = ? AND school_id = ?`,
+          [poId, schoolId]
+        );
+        const totOrd = parseFloat(poItemStats[0]?.total_ordered) || 0;
+        const totRec = parseFloat(poItemStats[0]?.total_received) || 0;
+        const nextPoStatus = totOrd > 0 && totRec >= totOrd ? 'FULLY_RECEIVED' : 'PARTIALLY_RECEIVED';
+        await conn.query(
+          `UPDATE inv_purchase_orders SET po_status = ? WHERE id = ? AND school_id = ?`,
+          [nextPoStatus, poId, schoolId]
+        );
+      }
+
+      // Dynamically update vendor quality rating based on gate acceptance ratio
+      if (totalChallanQty > 0) {
+        const acceptanceRatio = Math.max(0, (totalChallanQty - totalRejectedQty) / totalChallanQty);
+        const deliveryScore = Number((1 + 4 * acceptanceRatio).toFixed(2));
+        await conn.query(
+          `UPDATE inv_suppliers
+           SET rating = ROUND((rating * 0.8) + (? * 0.2), 2)
+           WHERE id = ? AND school_id = ?`,
+          [deliveryScore, supplierId, schoolId]
+        );
+      }
+
+      await conn.commit();
+      return { id: grnId, grn_number: grnNo, total_accepted_value: finalTotalValue };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+}
+
+module.exports = InventoryProcurementModel;

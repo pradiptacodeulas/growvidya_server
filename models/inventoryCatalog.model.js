@@ -1,0 +1,1023 @@
+const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
+
+class InventoryCatalogModel {
+  // =========================================================
+  // 1. CATEGORIES (inv_categories)
+  // =========================================================
+  static async getCategories(schoolId, branchId = null, { search = '', status = '' } = {}) {
+    let sql = `
+      SELECT c.*,
+             p.category_name AS parent_category_name,
+             bm.branch_name,
+             (SELECT COUNT(*) FROM inv_items i WHERE i.category_id = c.id AND i.school_id = c.school_id AND i.status != 4) AS item_count
+      FROM inv_categories c
+      LEFT JOIN inv_categories p ON c.parent_id = p.id
+      LEFT JOIN branch_master bm ON c.branch_id = bm.id
+      WHERE c.school_id = ?
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    if (status !== undefined && status !== '') {
+      sql += ` AND c.status = ?`;
+      params.push(Number(status));
+    } else {
+      sql += ` AND c.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (c.category_name LIKE ? OR c.category_code LIKE ?)`;
+      params.push(q, q);
+    }
+
+    sql += ` ORDER BY c.id DESC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async createCategory(schoolId, payload) {
+    const categoryName = String(payload.category_name || '').trim();
+    const categoryCode = String(payload.category_code || '').trim().toUpperCase();
+    if (!categoryName || !categoryCode) {
+      const err = new Error('Category name and category code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_categories',
+      schoolId,
+      field: 'category_code',
+      value: categoryCode,
+    });
+    if (isDup) {
+      const err = new Error(`Category code "${categoryCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_categories (
+        school_id, branch_id, parent_id, category_name, category_code, default_item_type, description, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        payload.parent_id ? Number(payload.parent_id) : null,
+        categoryName,
+        categoryCode,
+        payload.default_item_type || 'CONSUMABLE',
+        payload.description || null,
+        payload.status !== undefined ? Number(payload.status) : 1,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateCategory(id, schoolId, payload) {
+    const categoryName = String(payload.category_name || '').trim();
+    const categoryCode = String(payload.category_code || '').trim().toUpperCase();
+    if (!categoryName || !categoryCode) {
+      const err = new Error('Category name and category code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_categories',
+      schoolId,
+      field: 'category_code',
+      value: categoryCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Category code "${categoryCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `UPDATE inv_categories
+       SET branch_id = ?, parent_id = ?, category_name = ?, category_code = ?,
+           default_item_type = ?, description = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        payload.branch_id ? Number(payload.branch_id) : null,
+        payload.parent_id && Number(payload.parent_id) !== Number(id) ? Number(payload.parent_id) : null,
+        categoryName,
+        categoryCode,
+        payload.default_item_type || 'CONSUMABLE',
+        payload.description || null,
+        payload.status !== undefined ? Number(payload.status) : 1,
+        id,
+        schoolId,
+      ]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async deleteCategory(id, schoolId) {
+    const [items] = await pool.query(
+      `SELECT COUNT(*) AS cnt FROM inv_items WHERE category_id = ? AND school_id = ? AND status != 4`,
+      [id, schoolId]
+    );
+    if (Number(items[0]?.cnt || 0) > 0) {
+      const err = new Error('Cannot delete category because active items are linked to it.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_categories SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 2. UNITS OF MEASURE (inv_units)
+  // =========================================================
+  static async getUnits(schoolId, branchId = null) {
+    let sql = `SELECT * FROM inv_units WHERE school_id = ? AND status != 4`;
+    const params = [schoolId];
+    if (branchId) {
+      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+    sql += ` ORDER BY unit_name ASC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async createUnit(schoolId, payload) {
+    const unitName = String(payload.unit_name || '').trim();
+    const unitSymbol = String(payload.unit_symbol || '').trim().toUpperCase();
+    if (!unitName || !unitSymbol) {
+      const err = new Error('Unit name and symbol are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_units',
+      schoolId,
+      field: 'unit_symbol',
+      value: unitSymbol,
+    });
+    if (isDup) {
+      const err = new Error(`Unit symbol "${unitSymbol}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_units (school_id, branch_id, unit_name, unit_symbol, allow_decimal, status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        unitName,
+        unitSymbol,
+        Number(payload.allow_decimal) ? 1 : 0,
+        payload.status !== undefined ? Number(payload.status) : 1,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateUnit(id, schoolId, payload) {
+    const unitName = String(payload.unit_name || '').trim();
+    const unitSymbol = String(payload.unit_symbol || '').trim().toUpperCase();
+    if (!unitName || !unitSymbol) {
+      const err = new Error('Unit name and symbol are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_units',
+      schoolId,
+      field: 'unit_symbol',
+      value: unitSymbol,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Unit symbol "${unitSymbol}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `UPDATE inv_units
+       SET unit_name = ?, unit_symbol = ?, allow_decimal = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        unitName,
+        unitSymbol,
+        Number(payload.allow_decimal) ? 1 : 0,
+        payload.status !== undefined ? Number(payload.status) : 1,
+        id,
+        schoolId,
+      ]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async deleteUnit(id, schoolId) {
+    const [items] = await pool.query(
+      `SELECT COUNT(*) AS cnt FROM inv_items WHERE (base_unit_id = ? OR purchase_unit_id = ?) AND school_id = ? AND status != 4`,
+      [id, id, schoolId]
+    );
+    if (Number(items[0]?.cnt || 0) > 0) {
+      const err = new Error('Cannot delete UOM because active items use it.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_units SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 3. STORES (inv_stores - Strict Campus Ownership)
+  // =========================================================
+  static async getStores(schoolId, branchId = null, { search = '', status = '' } = {}) {
+    let sql = `
+      SELECT s.*,
+             bm.branch_name,
+             bm.branch_code,
+             CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, '')) AS keeper_name,
+             (SELECT COUNT(*) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id AND sb.on_hand_qty > 0) AS stocked_items_count,
+             (SELECT COALESCE(SUM(sb.on_hand_qty * sb.avg_unit_cost), 0) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id) AS total_stock_value
+      FROM inv_stores s
+      LEFT JOIN branch_master bm ON s.branch_id = bm.id
+      LEFT JOIN user_master u ON s.keeper_user_id = u.id
+      WHERE s.school_id = ?
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND s.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+
+    if (status !== undefined && status !== '') {
+      sql += ` AND s.status = ?`;
+      params.push(Number(status));
+    } else {
+      sql += ` AND s.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (s.store_name LIKE ? OR s.store_code LIKE ?)`;
+      params.push(q, q);
+    }
+
+    sql += ` ORDER BY s.is_default_store DESC, s.id DESC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async createStore(schoolId, resolvedBranchId, payload) {
+    const storeName = String(payload.store_name || '').trim();
+    const storeCode = String(payload.store_code || '').trim().toUpperCase();
+    if (!storeName || !storeCode || !resolvedBranchId) {
+      const err = new Error('Store name, store code, and campus branch are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_stores',
+      schoolId,
+      branchId: resolvedBranchId,
+      field: 'store_code',
+      value: storeCode,
+      allowLegacyNull: false,
+    });
+    if (isDup) {
+      const err = new Error(`Store code "${storeCode}" already exists in this campus.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    if (Number(payload.is_default_store) === 1) {
+      await pool.query(
+        `UPDATE inv_stores SET is_default_store = 0 WHERE school_id = ? AND branch_id = ?`,
+        [schoolId, resolvedBranchId]
+      );
+    }
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_stores (
+        school_id, branch_id, store_name, store_code, store_type, keeper_user_id, location_details, is_default_store, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        resolvedBranchId,
+        storeName,
+        storeCode,
+        payload.store_type || 'CENTRAL_WAREHOUSE',
+        payload.keeper_user_id ? Number(payload.keeper_user_id) : null,
+        payload.location_details || null,
+        Number(payload.is_default_store) ? 1 : 0,
+        payload.status !== undefined ? Number(payload.status) : 1,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateStore(id, schoolId, resolvedBranchId, payload) {
+    const storeName = String(payload.store_name || '').trim();
+    const storeCode = String(payload.store_code || '').trim().toUpperCase();
+    if (!storeName || !storeCode) {
+      const err = new Error('Store name and store code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_stores',
+      schoolId,
+      branchId: resolvedBranchId,
+      field: 'store_code',
+      value: storeCode,
+      excludeId: id,
+      allowLegacyNull: false,
+    });
+    if (isDup) {
+      const err = new Error(`Store code "${storeCode}" already exists in this campus.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    if (Number(payload.is_default_store) === 1 && resolvedBranchId) {
+      await pool.query(
+        `UPDATE inv_stores SET is_default_store = 0 WHERE school_id = ? AND branch_id = ? AND id != ?`,
+        [schoolId, resolvedBranchId, id]
+      );
+    }
+
+    const [res] = await pool.query(
+      `UPDATE inv_stores
+       SET store_name = ?, store_code = ?, store_type = ?, keeper_user_id = ?, location_details = ?, is_default_store = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        storeName,
+        storeCode,
+        payload.store_type || 'CENTRAL_WAREHOUSE',
+        payload.keeper_user_id ? Number(payload.keeper_user_id) : null,
+        payload.location_details || null,
+        Number(payload.is_default_store) ? 1 : 0,
+        payload.status !== undefined ? Number(payload.status) : 1,
+        id,
+        schoolId,
+      ]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async deleteStore(id, schoolId) {
+    const [stock] = await pool.query(
+      `SELECT COALESCE(SUM(on_hand_qty), 0) AS total_qty FROM inv_stock_balances WHERE store_id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    if (Number(stock[0]?.total_qty || 0) > 0) {
+      const err = new Error('Cannot delete store while it holds active on-hand stock. Transfer or write off stock first.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_stores SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 4. ITEMS CATALOG (inv_items)
+  // =========================================================
+  static async getItems(schoolId, branchId = null, { categoryId = '', itemType = '', search = '', status = '' } = {}) {
+    let sql = `
+      SELECT i.*,
+             c.category_name,
+             c.category_code,
+             bu.unit_name AS base_unit_name,
+             bu.unit_symbol AS base_unit_symbol,
+             pu.unit_name AS purchase_unit_name,
+             pu.unit_symbol AS purchase_unit_symbol,
+             fc.name AS fee_component_name,
+             bm.branch_name,
+             COALESCE((
+               SELECT SUM(sb.on_hand_qty)
+               FROM inv_stock_balances sb
+               WHERE sb.item_id = i.id AND sb.school_id = i.school_id
+               ${branchId ? 'AND sb.branch_id = ' + Number(branchId) : ''}
+             ), 0) AS total_on_hand,
+             COALESCE((
+               SELECT SUM(sb.available_qty)
+               FROM inv_stock_balances sb
+               WHERE sb.item_id = i.id AND sb.school_id = i.school_id
+               ${branchId ? 'AND sb.branch_id = ' + Number(branchId) : ''}
+             ), 0) AS total_available
+      FROM inv_items i
+      LEFT JOIN inv_categories c ON i.category_id = c.id
+      LEFT JOIN inv_units bu ON i.base_unit_id = bu.id
+      LEFT JOIN inv_units pu ON i.purchase_unit_id = pu.id
+      LEFT JOIN fee_components fc ON i.fee_component_id = fc.id
+      LEFT JOIN branch_master bm ON i.branch_id = bm.id
+      WHERE i.school_id = ?
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND (i.branch_id = ? OR i.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    if (categoryId) {
+      sql += ` AND i.category_id = ?`;
+      params.push(Number(categoryId));
+    }
+
+    if (itemType) {
+      sql += ` AND i.item_type = ?`;
+      params.push(String(itemType));
+    }
+
+    if (status !== undefined && status !== '') {
+      sql += ` AND i.status = ?`;
+      params.push(Number(status));
+    } else {
+      sql += ` AND i.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (i.item_name LIKE ? OR i.sku_code LIKE ? OR c.category_name LIKE ?)`;
+      params.push(q, q, q);
+    }
+
+    sql += ` ORDER BY i.id DESC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async createItem(schoolId, payload) {
+    const itemName = String(payload.item_name || '').trim();
+    const skuCode = String(payload.sku_code || '').trim().toUpperCase();
+    const categoryId = Number(payload.category_id);
+    const baseUnitId = Number(payload.base_unit_id);
+
+    if (!itemName || !skuCode || !categoryId || !baseUnitId) {
+      const err = new Error('Item name, SKU code, category, and base UOM are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isSerialized = Number(payload.is_serialized) ? 1 : 0;
+    const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
+    if (isSerialized && isBatchTracked) {
+      const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_items',
+      schoolId,
+      field: 'sku_code',
+      value: skuCode,
+    });
+    if (isDup) {
+      const err = new Error(`SKU code "${skuCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_items (
+        school_id, branch_id, category_id, base_unit_id, purchase_unit_id, uom_conversion_factor,
+        sku_code, item_name, description, item_type, is_serialized, is_batch_tracked,
+        standard_purchase_price, student_selling_price, tax_rate_pct, fee_component_id,
+        min_reorder_level, image_path, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        categoryId,
+        baseUnitId,
+        payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId,
+        uomFactor,
+        skuCode,
+        itemName,
+        payload.description || null,
+        payload.item_type || 'CONSUMABLE',
+        isSerialized,
+        isBatchTracked,
+        Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
+        Math.max(0, parseFloat(payload.student_selling_price) || 0),
+        Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
+        payload.fee_component_id ? Number(payload.fee_component_id) : null,
+        Math.max(0, parseFloat(payload.min_reorder_level) || 0),
+        payload.image_path || null,
+        payload.status !== undefined ? Number(payload.status) : 1,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateItem(id, schoolId, payload) {
+    const itemName = String(payload.item_name || '').trim();
+    const skuCode = String(payload.sku_code || '').trim().toUpperCase();
+    const categoryId = Number(payload.category_id);
+    const baseUnitId = Number(payload.base_unit_id);
+
+    if (!itemName || !skuCode || !categoryId || !baseUnitId) {
+      const err = new Error('Item name, SKU code, category, and base UOM are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isSerialized = Number(payload.is_serialized) ? 1 : 0;
+    const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
+    if (isSerialized && isBatchTracked) {
+      const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_items',
+      schoolId,
+      field: 'sku_code',
+      value: skuCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`SKU code "${skuCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
+
+    const [res] = await pool.query(
+      `UPDATE inv_items
+       SET branch_id = ?, category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
+           sku_code = ?, item_name = ?, description = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
+           standard_purchase_price = ?, student_selling_price = ?, tax_rate_pct = ?, fee_component_id = ?,
+           min_reorder_level = ?, image_path = COALESCE(?, image_path), status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        payload.branch_id ? Number(payload.branch_id) : null,
+        categoryId,
+        baseUnitId,
+        payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId,
+        uomFactor,
+        skuCode,
+        itemName,
+        payload.description || null,
+        payload.item_type || 'CONSUMABLE',
+        isSerialized,
+        isBatchTracked,
+        Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
+        Math.max(0, parseFloat(payload.student_selling_price) || 0),
+        Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
+        payload.fee_component_id ? Number(payload.fee_component_id) : null,
+        Math.max(0, parseFloat(payload.min_reorder_level) || 0),
+        payload.image_path || null,
+        payload.status !== undefined ? Number(payload.status) : 1,
+        id,
+        schoolId,
+      ]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async deleteItem(id, schoolId) {
+    const [stock] = await pool.query(
+      `SELECT COALESCE(SUM(on_hand_qty), 0) AS total_qty FROM inv_stock_balances WHERE item_id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    if (Number(stock[0]?.total_qty || 0) > 0) {
+      const err = new Error('Cannot delete item while on-hand stock exists.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_items SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 5. SUPPLIERS & VENDOR RATE CARDS (inv_suppliers, inv_item_suppliers)
+  // =========================================================
+  static async getSuppliers(schoolId, branchId = null, { search = '', status = '' } = {}) {
+    let sql = `
+      SELECT s.*,
+             bm.branch_name,
+             (SELECT COUNT(*) FROM inv_item_suppliers isup WHERE isup.supplier_id = s.id AND isup.school_id = s.school_id AND isup.status != 4) AS contracted_items_count,
+             (SELECT COUNT(*) FROM inv_purchase_orders po WHERE po.supplier_id = s.id AND po.school_id = s.school_id AND po.status != 4) AS po_count
+      FROM inv_suppliers s
+      LEFT JOIN branch_master bm ON s.branch_id = bm.id
+      WHERE s.school_id = ?
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    if (status !== undefined && status !== '') {
+      sql += ` AND s.status = ?`;
+      params.push(Number(status));
+    } else {
+      sql += ` AND s.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (s.company_name LIKE ? OR s.supplier_code LIKE ? OR s.contact_person LIKE ? OR s.phone LIKE ?)`;
+      params.push(q, q, q, q);
+    }
+
+    sql += ` ORDER BY s.id DESC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async createSupplier(schoolId, payload) {
+    const companyName = String(payload.company_name || '').trim();
+    const supplierCode = String(payload.supplier_code || '').trim().toUpperCase();
+    if (!companyName || !supplierCode) {
+      const err = new Error('Supplier code and company name are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_suppliers',
+      schoolId,
+      field: 'supplier_code',
+      value: supplierCode,
+    });
+    if (isDup) {
+      const err = new Error(`Supplier code "${supplierCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_suppliers (
+        school_id, branch_id, supplier_code, company_name, contact_person, phone, email,
+        tax_reg_no, pan_no, billing_address, payment_terms_days, bank_account_no, bank_ifsc_code, rating, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        supplierCode,
+        companyName,
+        payload.contact_person || null,
+        payload.phone || null,
+        payload.email || null,
+        payload.tax_reg_no || null,
+        payload.pan_no || null,
+        payload.billing_address || null,
+        parseInt(payload.payment_terms_days, 10) || 30,
+        payload.bank_account_no || null,
+        payload.bank_ifsc_code || null,
+        Math.min(5, Math.max(1, parseFloat(payload.rating) || 5.0)),
+        payload.status !== undefined ? Number(payload.status) : 1,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateSupplier(id, schoolId, payload) {
+    const companyName = String(payload.company_name || '').trim();
+    const supplierCode = String(payload.supplier_code || '').trim().toUpperCase();
+    if (!companyName || !supplierCode) {
+      const err = new Error('Supplier code and company name are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_suppliers',
+      schoolId,
+      field: 'supplier_code',
+      value: supplierCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Supplier code "${supplierCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `UPDATE inv_suppliers
+       SET branch_id = ?, supplier_code = ?, company_name = ?, contact_person = ?, phone = ?, email = ?,
+           tax_reg_no = ?, pan_no = ?, billing_address = ?, payment_terms_days = ?, bank_account_no = ?,
+           bank_ifsc_code = ?, rating = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        payload.branch_id ? Number(payload.branch_id) : null,
+        supplierCode,
+        companyName,
+        payload.contact_person || null,
+        payload.phone || null,
+        payload.email || null,
+        payload.tax_reg_no || null,
+        payload.pan_no || null,
+        payload.billing_address || null,
+        parseInt(payload.payment_terms_days, 10) || 30,
+        payload.bank_account_no || null,
+        payload.bank_ifsc_code || null,
+        Math.min(5, Math.max(1, parseFloat(payload.rating) || 5.0)),
+        payload.status !== undefined ? Number(payload.status) : 1,
+        id,
+        schoolId,
+      ]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async deleteSupplier(id, schoolId) {
+    const [res] = await pool.query(
+      `UPDATE inv_suppliers SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  static async getItemSuppliers(schoolId, { supplierId = '', itemId = '' } = {}) {
+    let sql = `
+      SELECT isup.*,
+             i.item_name,
+             i.sku_code,
+             s.company_name AS supplier_name,
+             s.supplier_code
+      FROM inv_item_suppliers isup
+      INNER JOIN inv_items i ON isup.item_id = i.id
+      INNER JOIN inv_suppliers s ON isup.supplier_id = s.id
+      WHERE isup.school_id = ? AND isup.status != 4 AND i.status != 4 AND s.status != 4
+    `;
+    const params = [schoolId];
+    if (supplierId) {
+      sql += ` AND isup.supplier_id = ?`;
+      params.push(Number(supplierId));
+    }
+    if (itemId) {
+      sql += ` AND isup.item_id = ?`;
+      params.push(Number(itemId));
+    }
+    sql += ` ORDER BY isup.is_preferred_vendor DESC, isup.id DESC`;
+    const [rows] = await pool.query(sql, params);
+    return rows;
+  }
+
+  static async upsertItemSupplier(schoolId, payload) {
+    const itemId = Number(payload.item_id);
+    const supplierId = Number(payload.supplier_id);
+    if (!itemId || !supplierId) {
+      const err = new Error('Item and supplier are required for rate-card mapping.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (Number(payload.is_preferred_vendor) === 1) {
+      await pool.query(
+        `UPDATE inv_item_suppliers SET is_preferred_vendor = 0 WHERE school_id = ? AND item_id = ?`,
+        [schoolId, itemId]
+      );
+    }
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_item_suppliers (
+        school_id, item_id, supplier_id, vendor_catalog_sku, contracted_unit_price,
+        min_order_qty, lead_time_days, is_preferred_vendor, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+      ON DUPLICATE KEY UPDATE
+        vendor_catalog_sku = VALUES(vendor_catalog_sku),
+        contracted_unit_price = VALUES(contracted_unit_price),
+        min_order_qty = VALUES(min_order_qty),
+        lead_time_days = VALUES(lead_time_days),
+        is_preferred_vendor = VALUES(is_preferred_vendor),
+        status = 1`,
+      [
+        schoolId,
+        itemId,
+        supplierId,
+        payload.vendor_catalog_sku || null,
+        Math.max(0, parseFloat(payload.contracted_unit_price) || 0),
+        Math.max(0.01, parseFloat(payload.min_order_qty) || 1),
+        Math.max(0, parseInt(payload.lead_time_days, 10) || 7),
+        Number(payload.is_preferred_vendor) ? 1 : 0,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async deleteItemSupplier(id, schoolId) {
+    const [res] = await pool.query(
+      `UPDATE inv_item_suppliers SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 6. ACADEMIC KIT BUNDLES (inv_kit_bundles & inv_kit_bundle_items)
+  // =========================================================
+  static async getKitBundles(schoolId, branchId = null, { classId = '', academicYearId = '', search = '' } = {}) {
+    let sql = `
+      SELECT kb.*,
+             cm.class_name,
+             sec.section_name,
+             ay.academic_year,
+             fc.name AS fee_component_name,
+             bm.branch_name
+      FROM inv_kit_bundles kb
+      LEFT JOIN class_master cm ON kb.class_id = cm.id
+      LEFT JOIN section_master sec ON kb.section_id = sec.id
+      LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
+      LEFT JOIN fee_components fc ON kb.fee_component_id = fc.id
+      LEFT JOIN branch_master bm ON kb.branch_id = bm.id
+      WHERE kb.school_id = ? AND kb.status != 4
+    `;
+    const params = [schoolId];
+
+    if (branchId) {
+      sql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+    if (classId) {
+      sql += ` AND (kb.class_id = ? OR kb.class_id IS NULL)`;
+      params.push(Number(classId));
+    }
+    if (academicYearId) {
+      sql += ` AND (kb.academic_year_id = ? OR kb.academic_year_id IS NULL)`;
+      params.push(Number(academicYearId));
+    }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      sql += ` AND (kb.bundle_name LIKE ? OR kb.bundle_code LIKE ?)`;
+      params.push(q, q);
+    }
+
+    sql += ` ORDER BY kb.id DESC`;
+    const [bundles] = await pool.query(sql, params);
+
+    if (bundles.length > 0) {
+      const bundleIds = bundles.map((b) => b.id);
+      const [items] = await pool.query(
+        `SELECT kbi.*, i.item_name, i.sku_code, i.student_selling_price, u.unit_symbol
+         FROM inv_kit_bundle_items kbi
+         INNER JOIN inv_items i ON kbi.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         WHERE kbi.bundle_id IN (?)`,
+        [bundleIds]
+      );
+      const itemMap = {};
+      for (const it of items) {
+        if (!itemMap[it.bundle_id]) itemMap[it.bundle_id] = [];
+        itemMap[it.bundle_id].push(it);
+      }
+      for (const b of bundles) {
+        b.items = itemMap[b.id] || [];
+      }
+    }
+
+    return bundles;
+  }
+
+  static async saveKitBundle(schoolId, payload, id = null) {
+    const bundleName = String(payload.bundle_name || '').trim();
+    const bundleCode = String(payload.bundle_code || '').trim().toUpperCase();
+    const items = Array.isArray(payload.items) ? payload.items : [];
+
+    if (!bundleName || !bundleCode) {
+      const err = new Error('Bundle code and bundle name are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_kit_bundles',
+      schoolId,
+      field: 'bundle_code',
+      value: bundleCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Kit bundle code "${bundleCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      let bundleId = id ? Number(id) : null;
+      const sellingPrice = Math.max(0, parseFloat(payload.bundle_selling_price) || 0);
+
+      if (bundleId) {
+        await conn.query(
+          `UPDATE inv_kit_bundles
+           SET branch_id = ?, bundle_code = ?, bundle_name = ?, academic_year_id = ?, class_id = ?,
+               section_id = ?, applicable_gender = ?, bundle_selling_price = ?, fee_component_id = ?,
+               description = ?, status = ?
+           WHERE id = ? AND school_id = ?`,
+          [
+            payload.branch_id ? Number(payload.branch_id) : null,
+            bundleCode,
+            bundleName,
+            payload.academic_year_id ? Number(payload.academic_year_id) : null,
+            payload.class_id ? Number(payload.class_id) : null,
+            payload.section_id ? Number(payload.section_id) : null,
+            payload.applicable_gender || 'ALL',
+            sellingPrice,
+            payload.fee_component_id ? Number(payload.fee_component_id) : null,
+            payload.description || null,
+            payload.status !== undefined ? Number(payload.status) : 1,
+            bundleId,
+            schoolId,
+          ]
+        );
+        await conn.query(`DELETE FROM inv_kit_bundle_items WHERE bundle_id = ? AND school_id = ?`, [
+          bundleId,
+          schoolId,
+        ]);
+      } else {
+        const [ins] = await conn.query(
+          `INSERT INTO inv_kit_bundles (
+            school_id, branch_id, bundle_code, bundle_name, academic_year_id, class_id,
+            section_id, applicable_gender, bundle_selling_price, fee_component_id, description, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            schoolId,
+            payload.branch_id ? Number(payload.branch_id) : null,
+            bundleCode,
+            bundleName,
+            payload.academic_year_id ? Number(payload.academic_year_id) : null,
+            payload.class_id ? Number(payload.class_id) : null,
+            payload.section_id ? Number(payload.section_id) : null,
+            payload.applicable_gender || 'ALL',
+            sellingPrice,
+            payload.fee_component_id ? Number(payload.fee_component_id) : null,
+            payload.description || null,
+            payload.status !== undefined ? Number(payload.status) : 1,
+          ]
+        );
+        bundleId = ins.insertId;
+      }
+
+      for (const it of items) {
+        const itemId = Number(it.item_id);
+        const qty = Math.max(0.01, parseFloat(it.quantity) || 1);
+        const priceAlloc = Math.max(0, parseFloat(it.unit_price_allocated) || 0);
+        if (itemId) {
+          await conn.query(
+            `INSERT INTO inv_kit_bundle_items (school_id, bundle_id, item_id, quantity, unit_price_allocated, is_optional)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [schoolId, bundleId, itemId, qty, priceAlloc, Number(it.is_optional) ? 1 : 0]
+          );
+        }
+      }
+
+      await conn.commit();
+      return bundleId;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async deleteKitBundle(id, schoolId) {
+    const [res] = await pool.query(
+      `UPDATE inv_kit_bundles SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+}
+
+module.exports = InventoryCatalogModel;

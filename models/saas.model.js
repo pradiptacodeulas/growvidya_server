@@ -661,6 +661,14 @@ class SaasModel {
         [mainBranchId, schoolId, lockedOrder.id]
       );
 
+      // Seed default multi-tenant Inventory settings, UOMs, categories, and primary campus store
+      try {
+        const InventorySettingModel = require('./inventorySetting.model');
+        await InventorySettingModel.ensureTenantDefaults(schoolId, mainBranchId, connection);
+      } catch (invSeedErr) {
+        console.warn('[SaasModel] Inventory default seed warning:', invSeedErr.message);
+      }
+
       await connection.commit();
 
       postCommitAlert = {
