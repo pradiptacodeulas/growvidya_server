@@ -732,6 +732,20 @@ class AdminLibraryController {
     }
   }
 
+  static async getAuditDetails(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const details = await LibraryFineAuditReportModel.getAuditDetails(
+        scope.schoolId,
+        req.params.id,
+        req.query
+      );
+      return ApiResponse.success(res, 'Library shelf audit details retrieved.', details);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async createAudit(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);

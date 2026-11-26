@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const LibrarySettingModel = require('./librarySetting.model');
+const { parsePagination, buildPagination } = require('../utils/pagination.util');
 
 class LibraryFineAuditReportModel {
   // =========================================================
@@ -235,6 +236,303 @@ class LibraryFineAuditReportModel {
     return rows;
   }
 
+  static async getAuditDetails(schoolId, auditId, query = {}) {
+    const sId = Number(schoolId);
+    const aId = Number(auditId);
+
+    const [[audit]] = await pool.query(
+      `SELECT sv.*,
+              sv.total_expected_copies AS total_expected,
+              sv.total_scanned_copies AS total_scanned,
+              sv.total_missing_copies AS total_missing,
+              l.library_name, l.library_code,
+              CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, '')) AS conducted_by_name
+       FROM lib_stock_verifications sv
+       INNER JOIN lib_libraries l ON sv.library_id = l.id
+       LEFT JOIN user_master u ON sv.conducted_by = u.id
+       WHERE sv.id = ? AND sv.school_id = ? AND sv.status != 4
+       LIMIT 1`,
+      [aId, sId]
+    );
+
+    if (!audit) {
+      const err = new Error('Shelf stock verification audit record not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    // Parse server-side pagination for Physical Copy Audit Breakdown (copy_*) and Circulation Ledger (circ_*)
+    const copyPag = parsePagination(
+      { page: query.copy_page || query.page, limit: query.copy_limit || query.limit },
+      { defaultLimit: 10, maxLimit: 100 }
+    );
+    const circPag = parsePagination(
+      { page: query.circ_page || query.page, limit: query.circ_limit || query.limit },
+      { defaultLimit: 10, maxLimit: 100 }
+    );
+
+    // 1. Build filters for Physical Copy Audit Breakdown
+    let copyFilterSql = '';
+    const copyFilterParams = [aId, sId];
+    if (query.copy_status && String(query.copy_status).trim()) {
+      const st = String(query.copy_status).trim();
+      if (['PRESENT', 'MISSING', 'DAMAGED_FOUND', 'MISPLACED_SHELF'].includes(st)) {
+        copyFilterSql += ' AND svi.scan_result = ?';
+        copyFilterParams.push(st);
+      } else {
+        copyFilterSql += ' AND bc.availability_status = ?';
+        copyFilterParams.push(st);
+      }
+    }
+    if (query.copy_search && String(query.copy_search).trim()) {
+      const q = `%${String(query.copy_search).trim()}%`;
+      copyFilterSql +=
+        ' AND (bc.accession_no LIKE ? OR bc.barcode_code LIKE ? OR bk.title LIKE ? OR c.category_name LIKE ?)';
+      copyFilterParams.push(q, q, q, q);
+    }
+
+    const [[copyCountRow]] = await pool.query(
+      `SELECT COUNT(*) AS total
+       FROM lib_stock_verification_items svi
+       INNER JOIN lib_book_copies bc ON svi.copy_id = bc.id
+       INNER JOIN lib_books bk ON bc.book_id = bk.id
+       INNER JOIN lib_categories c ON bk.category_id = c.id
+       WHERE svi.verification_id = ? AND svi.school_id = ? ${copyFilterSql}`,
+      copyFilterParams
+    );
+
+    const [copyItems] = await pool.query(
+      `SELECT svi.id,
+              svi.copy_id,
+              svi.expected_status,
+              svi.scan_result,
+              svi.scanned_at,
+              bc.accession_no,
+              bc.barcode_code,
+              bc.copy_condition,
+              bc.availability_status AS current_availability_status,
+              bc.purchase_price,
+              bk.id AS book_id,
+              bk.title AS book_title,
+              bk.isbn_13,
+              c.category_name,
+              c.category_code,
+              rs.rack_code,
+              rs.shelf_label AS shelf_code,
+              (SELECT COUNT(*)
+               FROM lib_circulations ci
+               WHERE ci.copy_id = bc.id AND ci.school_id = bc.school_id AND ci.status != 4) AS copy_borrow_count,
+              (SELECT COUNT(DISTINCT ci.member_id)
+               FROM lib_circulations ci
+               WHERE ci.copy_id = bc.id AND ci.school_id = bc.school_id AND ci.status != 4) AS copy_unique_members,
+              (SELECT COUNT(*)
+               FROM lib_circulations ci2
+               WHERE ci2.book_id = bk.id AND ci2.school_id = bk.school_id AND ci2.status != 4) AS book_total_borrows,
+              (SELECT COUNT(DISTINCT ci2.member_id)
+               FROM lib_circulations ci2
+               WHERE ci2.book_id = bk.id AND ci2.school_id = bk.school_id AND ci2.status != 4) AS book_unique_members,
+              (SELECT COALESCE(SUM(fn.assessed_amount), 0)
+               FROM lib_fines fn
+               INNER JOIN lib_circulations ci3 ON fn.circulation_id = ci3.id
+               WHERE ci3.copy_id = bc.id AND fn.school_id = bc.school_id AND fn.status != 4) AS copy_fines_assessed,
+              (SELECT COALESCE(SUM(fn.paid_amount), 0)
+               FROM lib_fines fn
+               INNER JOIN lib_circulations ci3 ON fn.circulation_id = ci3.id
+               WHERE ci3.copy_id = bc.id AND fn.school_id = bc.school_id AND fn.status != 4) AS copy_fines_paid
+       FROM lib_stock_verification_items svi
+       INNER JOIN lib_book_copies bc ON svi.copy_id = bc.id
+       INNER JOIN lib_books bk ON bc.book_id = bk.id
+       INNER JOIN lib_categories c ON bk.category_id = c.id
+       LEFT JOIN lib_racks_shelves rs ON bc.rack_shelf_id = rs.id
+       WHERE svi.verification_id = ? AND svi.school_id = ? ${copyFilterSql}
+       ORDER BY FIELD(svi.scan_result, 'MISSING', 'DAMAGED_FOUND', 'MISPLACED_SHELF', 'PRESENT'), bc.accession_no ASC
+       LIMIT ? OFFSET ?`,
+      [...copyFilterParams, copyPag.limit, copyPag.offset]
+    );
+
+    // 2. Build filters for Member Borrowing, Return, Lost & Fine Ledger
+    let circFilterSql = '';
+    const circFilterParams = [sId, Number(audit.library_id)];
+    if (query.circ_status && String(query.circ_status).trim()) {
+      circFilterSql += ' AND c.loan_status = ?';
+      circFilterParams.push(String(query.circ_status).trim());
+    }
+    if (query.circ_quick_filter && String(query.circ_quick_filter).trim()) {
+      const qf = String(query.circ_quick_filter).trim().toUpperCase();
+      if (qf === 'RETURNED') {
+        circFilterSql += " AND c.loan_status IN ('RETURNED', 'DAMAGED_RETURN')";
+      } else if (qf === 'ACTIVE') {
+        circFilterSql += " AND c.loan_status IN ('ISSUED', 'OVERDUE') AND c.returned_at IS NULL";
+      } else if (qf === 'OVERDUE') {
+        circFilterSql +=
+          " AND (c.loan_status = 'OVERDUE' OR DATEDIFF(COALESCE(DATE(c.returned_at), CURDATE()), c.due_date) > 0)";
+      } else if (qf === 'LOST') {
+        circFilterSql +=
+          " AND (c.loan_status = 'LOST_REPORTED' OR c.return_condition = 'LOST' OR bc.availability_status = 'LOST')";
+      } else if (qf === 'FINED') {
+        circFilterSql +=
+          ' AND EXISTS (SELECT 1 FROM lib_fines f WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4 AND f.assessed_amount > 0)';
+      }
+    }
+    if (query.circ_search && String(query.circ_search).trim()) {
+      const q = `%${String(query.circ_search).trim()}%`;
+      circFilterSql += ` AND (c.loan_no LIKE ? OR bc.accession_no LIKE ? OR bc.barcode_code LIKE ?
+                              OR bk.title LIKE ? OR cat.category_name LIKE ? OR m.library_card_no LIKE ?
+                              OR sm.first_name LIKE ? OR sm.last_name LIKE ?
+                              OR tm.first_name LIKE ? OR tm.last_name LIKE ?
+                              OR um.first_name LIKE ? OR um.last_name LIKE ?)`;
+      circFilterParams.push(q, q, q, q, q, q, q, q, q, q, q, q);
+    }
+
+    const [[circCountRow]] = await pool.query(
+      `SELECT COUNT(*) AS total
+       FROM lib_circulations c
+       INNER JOIN lib_book_copies bc ON c.copy_id = bc.id
+       INNER JOIN lib_books bk ON c.book_id = bk.id
+       INNER JOIN lib_categories cat ON bk.category_id = cat.id
+       INNER JOIN lib_members m ON c.member_id = m.id
+       LEFT JOIN student_master sm ON m.student_id = sm.id
+       LEFT JOIN teacher_master tm ON m.teacher_id = tm.id
+       LEFT JOIN user_master um ON m.user_id = um.id
+       WHERE c.school_id = ? AND c.library_id = ? AND c.status != 4 ${circFilterSql}`,
+      circFilterParams
+    );
+
+    const [[libraryTotalsRow]] = await pool.query(
+      `SELECT COUNT(DISTINCT c.id) AS total_loans_count,
+              COUNT(DISTINCT CASE WHEN c.loan_status IN ('RETURNED', 'DAMAGED_RETURN') THEN c.id END) AS returned_loans_count,
+              COUNT(DISTINCT CASE WHEN c.loan_status IN ('ISSUED', 'OVERDUE') AND c.returned_at IS NULL THEN c.id END) AS active_loans_count,
+              COUNT(DISTINCT CASE WHEN c.loan_status = 'OVERDUE' OR DATEDIFF(COALESCE(DATE(c.returned_at), CURDATE()), c.due_date) > 0 THEN c.id END) AS overdue_loans_count,
+              COUNT(DISTINCT CASE WHEN c.loan_status = 'LOST_REPORTED' OR c.return_condition = 'LOST' OR bc.availability_status = 'LOST' THEN c.id END) AS lost_loans_count,
+              COUNT(DISTINCT CASE WHEN EXISTS (
+                SELECT 1 FROM lib_fines f2
+                WHERE f2.circulation_id = c.id AND f2.school_id = c.school_id AND f2.status != 4 AND f2.assessed_amount > 0
+              ) THEN c.id END) AS fined_loans_count,
+              COALESCE((SELECT SUM(f.assessed_amount)
+                        FROM lib_fines f
+                        INNER JOIN lib_circulations cf ON f.circulation_id = cf.id
+                        WHERE cf.school_id = ? AND cf.library_id = ? AND f.status != 4), 0) AS total_fines_assessed,
+              COALESCE((SELECT SUM(f.paid_amount)
+                        FROM lib_fines f
+                        INNER JOIN lib_circulations cf ON f.circulation_id = cf.id
+                        WHERE cf.school_id = ? AND cf.library_id = ? AND f.status != 4), 0) AS total_fines_paid,
+              COALESCE((SELECT SUM(f.waived_amount)
+                        FROM lib_fines f
+                        INNER JOIN lib_circulations cf ON f.circulation_id = cf.id
+                        WHERE cf.school_id = ? AND cf.library_id = ? AND f.status != 4), 0) AS total_fines_waived,
+              COALESCE((SELECT SUM(f.balance_amount)
+                        FROM lib_fines f
+                        INNER JOIN lib_circulations cf ON f.circulation_id = cf.id
+                        WHERE cf.school_id = ? AND cf.library_id = ? AND f.status != 4), 0) AS total_fines_balance
+       FROM lib_circulations c
+       INNER JOIN lib_book_copies bc ON c.copy_id = bc.id
+       WHERE c.school_id = ? AND c.library_id = ? AND c.status != 4`,
+      [
+        sId,
+        Number(audit.library_id),
+        sId,
+        Number(audit.library_id),
+        sId,
+        Number(audit.library_id),
+        sId,
+        Number(audit.library_id),
+        sId,
+        Number(audit.library_id),
+      ]
+    );
+
+    const [circulationLogs] = await pool.query(
+      `SELECT c.id,
+              c.loan_no AS circulation_no,
+              c.issued_at,
+              c.due_date,
+              c.returned_at,
+              c.renewal_count,
+              c.return_condition,
+              c.loan_status,
+              c.remarks,
+              DATEDIFF(COALESCE(DATE(c.returned_at), CURDATE()), c.due_date) AS days_past_due,
+              bc.accession_no,
+              bc.barcode_code,
+              bc.availability_status AS copy_current_status,
+              bc.copy_condition AS copy_current_condition,
+              bk.id AS book_id,
+              bk.title AS book_title,
+              bk.isbn_13,
+              cat.category_name,
+              m.library_card_no,
+              m.member_type,
+              CASE
+                WHEN m.member_type = 'STUDENT' THEN CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))
+                WHEN m.member_type = 'TEACHER' THEN CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))
+                ELSE CONCAT(COALESCE(um.first_name, ''), ' ', COALESCE(um.last_name, ''))
+              END AS member_name,
+              cm.class_name,
+              sec.section_name,
+              (SELECT COUNT(*)
+               FROM lib_circulations cb
+               WHERE cb.book_id = bk.id AND cb.school_id = c.school_id AND cb.status != 4) AS book_total_borrows,
+              (SELECT COUNT(DISTINCT cb.member_id)
+               FROM lib_circulations cb
+               WHERE cb.book_id = bk.id AND cb.school_id = c.school_id AND cb.status != 4) AS book_unique_members,
+              (SELECT GROUP_CONCAT(f.fine_no ORDER BY f.id ASC SEPARATOR ', ')
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_nos,
+              (SELECT GROUP_CONCAT(DISTINCT f.fine_type ORDER BY f.id ASC SEPARATOR ', ')
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_types,
+              (SELECT COALESCE(SUM(f.assessed_amount), 0)
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_assessed,
+              (SELECT COALESCE(SUM(f.paid_amount), 0)
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_paid,
+              (SELECT COALESCE(SUM(f.waived_amount), 0)
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_waived,
+              (SELECT COALESCE(SUM(f.balance_amount), 0)
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_balance,
+              (SELECT GROUP_CONCAT(DISTINCT f.fine_status ORDER BY f.id ASC SEPARATOR ', ')
+               FROM lib_fines f
+               WHERE f.circulation_id = c.id AND f.school_id = c.school_id AND f.status != 4) AS fine_statuses
+       FROM lib_circulations c
+       INNER JOIN lib_book_copies bc ON c.copy_id = bc.id
+       INNER JOIN lib_books bk ON c.book_id = bk.id
+       INNER JOIN lib_categories cat ON bk.category_id = cat.id
+       INNER JOIN lib_members m ON c.member_id = m.id
+       LEFT JOIN student_master sm ON m.student_id = sm.id
+       LEFT JOIN class_master cm ON sm.class = cm.id
+       LEFT JOIN section_master sec ON sm.section = sec.id
+       LEFT JOIN teacher_master tm ON m.teacher_id = tm.id
+       LEFT JOIN user_master um ON m.user_id = um.id
+       WHERE c.school_id = ? AND c.library_id = ? AND c.status != 4 ${circFilterSql}
+       ORDER BY c.id DESC
+       LIMIT ? OFFSET ?`,
+      [...circFilterParams, circPag.limit, circPag.offset]
+    );
+
+    return {
+      audit,
+      summaryMetrics: {
+        totalLoansCount: Number(libraryTotalsRow?.total_loans_count || 0),
+        returnedLoansCount: Number(libraryTotalsRow?.returned_loans_count || 0),
+        activeLoansCount: Number(libraryTotalsRow?.active_loans_count || 0),
+        overdueLoansCount: Number(libraryTotalsRow?.overdue_loans_count || 0),
+        lostLoansCount: Number(libraryTotalsRow?.lost_loans_count || 0),
+        finedLoansCount: Number(libraryTotalsRow?.fined_loans_count || 0),
+        totalFinesAssessed: Number(libraryTotalsRow?.total_fines_assessed || 0),
+        totalFinesPaid: Number(libraryTotalsRow?.total_fines_paid || 0),
+        totalFinesWaived: Number(libraryTotalsRow?.total_fines_waived || 0),
+        totalFinesBalance: Number(libraryTotalsRow?.total_fines_balance || 0),
+      },
+      copyItems,
+      copyPagination: buildPagination(copyCountRow?.total || 0, copyPag.page, copyPag.limit),
+      circulationLogs,
+      circulationPagination: buildPagination(circCountRow?.total || 0, circPag.page, circPag.limit),
+    };
+  }
+
   static async createAudit(schoolId, data) {
     const conn = await pool.getConnection();
     try {
@@ -259,7 +557,7 @@ class LibraryFineAuditReportModel {
       }
 
       const [copies] = await conn.query(
-        `SELECT id, availability_status FROM lib_book_copies
+        `SELECT id, availability_status, copy_condition FROM lib_book_copies
          WHERE school_id = ? AND library_id = ? AND status = 1`,
         [Number(schoolId), Number(data.library_id)]
       );
@@ -272,7 +570,9 @@ class LibraryFineAuditReportModel {
       let totalMissing = 0;
 
       for (const copy of copies) {
-        if (missingIdsSet.has(copy.id)) {
+        const isLostOrMissing =
+          copy.availability_status === 'LOST' || missingIdsSet.has(Number(copy.id));
+        if (isLostOrMissing) {
           totalMissing += 1;
         } else {
           totalScanned += 1;
@@ -302,9 +602,16 @@ class LibraryFineAuditReportModel {
       const verificationId = res.insertId;
 
       for (const copy of copies) {
+        const isLostOrMissing =
+          copy.availability_status === 'LOST' || missingIdsSet.has(Number(copy.id));
+        const isDamaged =
+          copy.copy_condition === 'DAMAGED' ||
+          copy.availability_status === 'UNDER_REPAIR' ||
+          damagedIdsSet.has(Number(copy.id));
+
         let scanResult = 'PRESENT';
-        if (missingIdsSet.has(copy.id)) scanResult = 'MISSING';
-        else if (damagedIdsSet.has(copy.id)) scanResult = 'DAMAGED_FOUND';
+        if (isLostOrMissing) scanResult = 'MISSING';
+        else if (isDamaged) scanResult = 'DAMAGED_FOUND';
 
         await conn.query(
           `INSERT INTO lib_stock_verification_items
@@ -318,6 +625,13 @@ class LibraryFineAuditReportModel {
             scanResult,
           ]
         );
+
+        if (missingIdsSet.has(Number(copy.id)) && !['LOST', 'ISSUED'].includes(copy.availability_status)) {
+          await conn.query(
+            `UPDATE lib_book_copies SET availability_status = 'LOST' WHERE id = ? AND school_id = ?`,
+            [copy.id, Number(schoolId)]
+          );
+        }
       }
 
       await conn.commit();

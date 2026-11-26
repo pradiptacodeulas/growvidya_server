@@ -89,6 +89,7 @@ router.put('/fines/:id/settle', rbacMiddleware('library/fines', 'edit'), AdminLi
 router.get('/no-dues', rbacMiddleware(['library/fines', 'library/circulation', 'certificate/certificatecreate'], 'view'), AdminLibraryController.checkNoDues);
 
 router.get('/audits', rbacMiddleware('library/audits', 'view'), AdminLibraryController.getAudits);
+router.get('/audits/:id', rbacMiddleware(['library/audits', 'library/reports'], 'view'), AdminLibraryController.getAuditDetails);
 router.post('/audits', rbacMiddleware('library/audits', 'add'), AdminLibraryController.createAudit);
 
 router.get('/overview', rbacMiddleware(['library/reports', 'library/catalog', 'library/circulation'], 'view'), AdminLibraryController.getOverviewMetrics);
