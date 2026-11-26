@@ -218,7 +218,20 @@ class PermissionModel {
       'inventory/returns',
       'inventory/transfers',
       'inventory/audits',
-      'inventory/reports'
+      'inventory/reports',
+
+      // Library Management
+      'library/settings',
+      'library/policies',
+      'library/catalog',
+      'library/copies',
+      'library/acquisitions',
+      'library/members',
+      'library/circulation',
+      'library/reservations',
+      'library/fines',
+      'library/audits',
+      'library/reports'
     ];
 
     // Query any extra modules from the database
@@ -417,6 +430,17 @@ class PermissionModel {
         'inventory/transfers',
         'inventory/audits',
         'inventory/reports',
+        'library/settings',
+        'library/policies',
+        'library/catalog',
+        'library/copies',
+        'library/acquisitions',
+        'library/members',
+        'library/circulation',
+        'library/reservations',
+        'library/fines',
+        'library/audits',
+        'library/reports',
       ];
 
       const permRows = operationalModules.map((mod) => [roleId, mod, 1, 1, 1, 1]);

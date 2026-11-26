@@ -883,6 +883,20 @@ exports.createIssuedCertificate = async (req, res) => {
             400
           );
         }
+
+        const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
+        const libNoDues = await LibraryFineAuditReportModel.checkLibraryNoDues(schoolId, {
+          memberType: 'STUDENT',
+          memberRefId: student_id,
+        });
+        if (libNoDues.blockCertificateGeneration) {
+          return ApiResponse.error(
+            res,
+            `Transfer Certificate blocked by Library No-Dues Policy: Student has ${libNoDues.unreturnedBooksCount} unreturned library book(s) and ${libNoDues.unpaidFinesCount} unpaid library fine(s) totaling ₹${libNoDues.unpaidFinesTotal}. Please clear library dues first.`,
+            libNoDues,
+            400
+          );
+        }
       }
     } catch (ndErr) {
       console.warn('[Certificate No-Dues Check]:', ndErr.message);

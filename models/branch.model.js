@@ -87,6 +87,15 @@ class BranchModel {
         'inv_returns',
         'inv_stock_audits',
         'inv_stock_ledger',
+        'lib_libraries',
+        'lib_racks_shelves',
+        'lib_acquisitions',
+        'lib_book_copies',
+        'lib_members',
+        'lib_circulations',
+        'lib_reservations',
+        'lib_fines',
+        'lib_stock_verifications',
       ];
 
       for (const tableName of tablesToScope) {
@@ -133,6 +142,13 @@ class BranchModel {
         'inv_items',
         'inv_suppliers',
         'inv_kit_bundles',
+        'lib_member_policies',
+        'lib_categories',
+        'lib_authors',
+        'lib_publishers',
+        'lib_tags',
+        'lib_books',
+        'lib_vendors',
       ];
 
       for (const tableName of sharedMasterTables) {
@@ -782,6 +798,22 @@ class BranchModel {
         'inv_issues',
         'inv_returns',
         'inv_stock_audits',
+        'lib_member_policies',
+        'lib_libraries',
+        'lib_racks_shelves',
+        'lib_categories',
+        'lib_authors',
+        'lib_publishers',
+        'lib_tags',
+        'lib_books',
+        'lib_vendors',
+        'lib_acquisitions',
+        'lib_book_copies',
+        'lib_members',
+        'lib_circulations',
+        'lib_reservations',
+        'lib_fines',
+        'lib_stock_verifications',
       ];
 
       for (const table of cascadeTables) {

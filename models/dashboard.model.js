@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const InventoryAuditReportModel = require('./inventoryAuditReport.model');
+const LibraryFineAuditReportModel = require('./libraryFineAuditReport.model');
 
 class DashboardModel {
   static async getDashboardStats(schoolId, branchId = null) {
@@ -324,6 +325,31 @@ class DashboardModel {
         console.warn('[DashboardModel] Inventory summary warning:', invErr.message);
       }
 
+      // 13. Live Library Management Metrics (integrated into existing SMS Dashboard)
+      let librarySummary = {
+        totalLibraries: 0,
+        totalTitles: 0,
+        totalCopies: 0,
+        availableCopies: 0,
+        issuedCopies: 0,
+        reservedCopies: 0,
+        unavailableCopies: 0,
+        totalValuation: 0,
+        activeMembersCount: 0,
+        overdueLoansCount: 0,
+        activeReservationsCount: 0,
+        unpaidFinesCount: 0,
+        unpaidFinesAmount: 0,
+        collectedFinesAmount: 0,
+        byCategory: [],
+        overdueAlerts: [],
+      };
+      try {
+        librarySummary = await LibraryFineAuditReportModel.getLibraryOverviewMetrics(schoolId, branchId);
+      } catch (libErr) {
+        console.warn('[DashboardModel] Library summary warning:', libErr.message);
+      }
+
       return {
         branchInfo,
         students: { total: totalStudents, active: activeStudents, inactive: inactiveStudents },
@@ -345,6 +371,7 @@ class DashboardModel {
           byClass: invoicesByClass || [],
         },
         inventorySummary,
+        librarySummary,
         recentAlert,
       };
     } catch (err) {
