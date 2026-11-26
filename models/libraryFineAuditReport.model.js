@@ -268,7 +268,7 @@ class LibraryFineAuditReportModel {
     );
     const circPag = parsePagination(
       { page: query.circ_page || query.page, limit: query.circ_limit || query.limit },
-      { defaultLimit: 10, maxLimit: 100 }
+      { defaultLimit: 10, maxLimit: 5000 }
     );
 
     // 1. Build filters for Physical Copy Audit Breakdown
