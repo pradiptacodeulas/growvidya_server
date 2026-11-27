@@ -121,7 +121,6 @@ class LibrarySettingModel {
           category_code VARCHAR(50) NOT NULL,
           category_name VARCHAR(150) NOT NULL,
           ddc_prefix VARCHAR(30) DEFAULT NULL,
-          description TEXT DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -133,6 +132,14 @@ class LibrarySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
+      const [descCols] = await conn.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lib_categories' AND COLUMN_NAME = 'description'`
+      );
+      if (descCols.length > 0) {
+        await conn.query(`ALTER TABLE lib_categories DROP COLUMN description`);
+      }
+
       // 6. lib_authors
       await conn.query(`
         CREATE TABLE IF NOT EXISTS lib_authors (
@@ -140,7 +147,6 @@ class LibrarySettingModel {
           school_id INT(11) NOT NULL,
           branch_id INT(11) DEFAULT NULL,
           author_name VARCHAR(180) NOT NULL,
-          biography TEXT DEFAULT NULL,
           nationality VARCHAR(80) DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -150,6 +156,31 @@ class LibrarySettingModel {
           CONSTRAINT fk_lib_aut_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
+
+      const [bioCols] = await conn.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lib_authors' AND COLUMN_NAME = 'biography'`
+      );
+      if (bioCols.length > 0) {
+        await conn.query(`ALTER TABLE lib_authors DROP COLUMN biography`);
+      }
+
+      // Normalize any legacy country/demonym strings in lib_authors.nationality to countries.id
+      try {
+        await conn.query(`
+          UPDATE lib_authors a
+          INNER JOIN countries co
+            ON LOWER(TRIM(a.nationality)) = LOWER(co.name)
+            OR (LOWER(TRIM(a.nationality)) = 'indian' AND LOWER(co.name) = 'india')
+            OR (LOWER(TRIM(a.nationality)) IN ('british', 'uk') AND LOWER(co.name) = 'united kingdom')
+            OR (LOWER(TRIM(a.nationality)) IN ('american', 'usa', 'us') AND LOWER(co.name) = 'united states')
+          SET a.nationality = CAST(co.id AS CHAR)
+          WHERE a.nationality IS NOT NULL
+            AND a.nationality NOT REGEXP '^[0-9]+$'
+        `);
+      } catch (e) {
+        // Ignore if countries table is not yet populated
+      }
 
       // 7. lib_publishers
       await conn.query(`
@@ -169,6 +200,23 @@ class LibrarySettingModel {
           CONSTRAINT fk_lib_pub_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
+
+      // Normalize any legacy city names in lib_publishers.city to cities.id
+      try {
+        await conn.query(`
+          UPDATE lib_publishers p
+          INNER JOIN cities ct
+            ON LOWER(TRIM(p.city)) = LOWER(ct.name)
+            OR (LOWER(TRIM(p.city)) = 'new delhi / patna' AND LOWER(ct.name) = 'patna')
+            OR (LOWER(TRIM(p.city)) = 'gurugram' AND LOWER(ct.name) = 'gurgaon')
+          INNER JOIN states s ON ct.state_id = s.id_state AND s.country_id = 101
+          SET p.city = CAST(ct.id AS CHAR)
+          WHERE p.city IS NOT NULL
+            AND p.city NOT REGEXP '^[0-9]+$'
+        `);
+      } catch (e) {
+        // Ignore if cities table is not yet populated
+      }
 
       // 8. lib_tags
       await conn.query(`
@@ -653,6 +701,31 @@ class LibrarySettingModel {
     for (const tc of targetColumns) {
       const colType = colMap[`${tc.table}.${tc.column}`];
       result[tc.key] = parseEnumValues(colType);
+    }
+
+    try {
+      const [countryRows] = await pool.query(
+        `SELECT id, name, name AS country_name, shortname AS country_code
+         FROM countries
+         WHERE status = 1 OR status IS NULL
+         ORDER BY name ASC`
+      );
+      result.countries = countryRows;
+    } catch (err) {
+      result.countries = [];
+    }
+
+    try {
+      const [cityRows] = await pool.query(
+        `SELECT c.id, c.name, c.name AS city_name, c.state_id
+         FROM cities c
+         INNER JOIN states s ON c.state_id = s.id_state
+         WHERE s.country_id = 101
+         ORDER BY c.name ASC`
+      );
+      result.cities = cityRows;
+    } catch (err) {
+      result.cities = [];
     }
 
     return result;

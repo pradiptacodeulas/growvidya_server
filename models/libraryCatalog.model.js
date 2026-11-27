@@ -261,16 +261,15 @@ class LibraryCatalogModel {
   static async createCategory(schoolId, data) {
     const [result] = await pool.query(
       `INSERT INTO lib_categories
-        (school_id, branch_id, parent_id, category_code, category_name, ddc_prefix, description, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        (school_id, branch_id, parent_id, category_code, category_name, ddc_prefix, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         Number(schoolId),
         data.branch_id ? Number(data.branch_id) : null,
         data.parent_id ? Number(data.parent_id) : null,
         String(data.category_code || '').trim().toUpperCase(),
         String(data.category_name || '').trim(),
-        data.ddc_prefix || data.ddc_code || null,
-        data.description || null,
+        data.ddc_prefix || data.ddc_code ? String(data.ddc_prefix || data.ddc_code).trim() : null,
         data.status !== undefined ? Number(data.status) : 1,
       ]
     );
@@ -285,7 +284,6 @@ class LibraryCatalogModel {
            category_code = ?,
            category_name = ?,
            ddc_prefix = ?,
-           description = ?,
            status = ?
        WHERE id = ? AND school_id = ?`,
       [
@@ -293,8 +291,7 @@ class LibraryCatalogModel {
         data.parent_id ? Number(data.parent_id) : null,
         String(data.category_code || '').trim().toUpperCase(),
         String(data.category_name || '').trim(),
-        data.ddc_prefix || data.ddc_code || null,
-        data.description || null,
+        data.ddc_prefix || data.ddc_code ? String(data.ddc_prefix || data.ddc_code).trim() : null,
         data.status !== undefined ? Number(data.status) : 1,
         Number(id),
         Number(schoolId),
@@ -317,8 +314,11 @@ class LibraryCatalogModel {
   static async getAuthors(schoolId) {
     const [rows] = await pool.query(
       `SELECT a.*,
+              co.id AS country_id,
+              COALESCE(co.name, a.nationality) AS country_name,
               (SELECT COUNT(*) FROM lib_book_authors ba WHERE ba.author_id = a.id AND ba.school_id = a.school_id) AS books_count
        FROM lib_authors a
+       LEFT JOIN countries co ON a.nationality = CAST(co.id AS CHAR) OR a.nationality = co.id
        WHERE a.school_id = ? AND a.status != 4
        ORDER BY a.author_name ASC`,
       [Number(schoolId)]
@@ -327,15 +327,20 @@ class LibraryCatalogModel {
   }
 
   static async createAuthor(schoolId, data) {
+    const rawCountryId = data.country_id ?? data.nationality;
+    const countryIdVal =
+      rawCountryId !== undefined && rawCountryId !== null && String(rawCountryId).trim() !== ''
+        ? String(rawCountryId).trim()
+        : null;
+
     const [result] = await pool.query(
-      `INSERT INTO lib_authors (school_id, branch_id, author_name, biography, nationality, status)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO lib_authors (school_id, branch_id, author_name, nationality, status)
+       VALUES (?, ?, ?, ?, ?)`,
       [
         Number(schoolId),
         data.branch_id ? Number(data.branch_id) : null,
         String(data.author_name || '').trim(),
-        data.biography || null,
-        data.nationality || null,
+        countryIdVal,
         data.status !== undefined ? Number(data.status) : 1,
       ]
     );
@@ -343,14 +348,19 @@ class LibraryCatalogModel {
   }
 
   static async updateAuthor(schoolId, id, data) {
+    const rawCountryId = data.country_id ?? data.nationality;
+    const countryIdVal =
+      rawCountryId !== undefined && rawCountryId !== null && String(rawCountryId).trim() !== ''
+        ? String(rawCountryId).trim()
+        : null;
+
     const [result] = await pool.query(
       `UPDATE lib_authors
-       SET author_name = ?, biography = ?, nationality = ?, status = ?
+       SET author_name = ?, nationality = ?, status = ?
        WHERE id = ? AND school_id = ?`,
       [
         String(data.author_name || '').trim(),
-        data.biography || null,
-        data.nationality || null,
+        countryIdVal,
         data.status !== undefined ? Number(data.status) : 1,
         Number(id),
         Number(schoolId),
@@ -370,8 +380,11 @@ class LibraryCatalogModel {
   static async getPublishers(schoolId) {
     const [rows] = await pool.query(
       `SELECT p.*,
+              ct.id AS city_id,
+              COALESCE(ct.name, p.city) AS city_name,
               (SELECT COUNT(*) FROM lib_books bk WHERE bk.publisher_id = p.id AND bk.school_id = p.school_id AND bk.status = 1) AS books_count
        FROM lib_publishers p
+       LEFT JOIN cities ct ON p.city = CAST(ct.id AS CHAR) OR p.city = ct.id
        WHERE p.school_id = ? AND p.status != 4
        ORDER BY p.publisher_name ASC`,
       [Number(schoolId)]
@@ -380,6 +393,12 @@ class LibraryCatalogModel {
   }
 
   static async createPublisher(schoolId, data) {
+    const rawCityId = data.city_id ?? data.city ?? data.address;
+    const cityIdVal =
+      rawCityId !== undefined && rawCityId !== null && String(rawCityId).trim() !== ''
+        ? String(rawCityId).trim()
+        : null;
+
     const [result] = await pool.query(
       `INSERT INTO lib_publishers (school_id, branch_id, publisher_name, city, website, contact_email, status)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -387,9 +406,9 @@ class LibraryCatalogModel {
         Number(schoolId),
         data.branch_id ? Number(data.branch_id) : null,
         String(data.publisher_name || '').trim(),
-        data.city || data.address || null,
-        data.website || null,
-        data.contact_email || null,
+        cityIdVal,
+        data.website ? String(data.website).trim() : null,
+        data.contact_email ? String(data.contact_email).trim() : null,
         data.status !== undefined ? Number(data.status) : 1,
       ]
     );
@@ -397,15 +416,21 @@ class LibraryCatalogModel {
   }
 
   static async updatePublisher(schoolId, id, data) {
+    const rawCityId = data.city_id ?? data.city ?? data.address;
+    const cityIdVal =
+      rawCityId !== undefined && rawCityId !== null && String(rawCityId).trim() !== ''
+        ? String(rawCityId).trim()
+        : null;
+
     const [result] = await pool.query(
       `UPDATE lib_publishers
        SET publisher_name = ?, city = ?, website = ?, contact_email = ?, status = ?
        WHERE id = ? AND school_id = ?`,
       [
         String(data.publisher_name || '').trim(),
-        data.city || data.address || null,
-        data.website || null,
-        data.contact_email || null,
+        cityIdVal,
+        data.website ? String(data.website).trim() : null,
+        data.contact_email ? String(data.contact_email).trim() : null,
         data.status !== undefined ? Number(data.status) : 1,
         Number(id),
         Number(schoolId),

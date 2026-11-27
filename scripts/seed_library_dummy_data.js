@@ -249,123 +249,124 @@ async function seedSchoolLibrary(schoolId) {
     category_code: 'SCI-PHY',
     category_name: 'Physics & Natural Sciences',
     ddc_prefix: '530',
-    description: 'Core Physics, Mechanics, Optics, and Natural Science textbooks',
   });
   const catMath = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'SCI-MAT',
     category_name: 'Mathematics & Olympiad',
     ddc_prefix: '510',
-    description: 'Algebra, Geometry, Calculus, and Quantitative Aptitude',
   });
   const catComp = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'COMP-CS',
     category_name: 'Computer Science & AI',
     ddc_prefix: '004',
-    description: 'Programming, Algorithms, Data Structures, and Information Technology',
   });
   const catEngLit = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'LIT-ENG',
     category_name: 'English Literature & Fiction',
     ddc_prefix: '820',
-    description: 'Classic novels, short stories, poetry, and grammar',
   });
   const catBenLit = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'LIT-BEN',
     category_name: 'Bengali Literature & Classics',
     ddc_prefix: '891.44',
-    description: 'Bengali novels, detective fiction, poetry, and anthologies',
   });
   const catHist = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'HIST-BIO',
     category_name: 'History & Biographies',
     ddc_prefix: '920',
-    description: 'World history, Indian freedom movement, and inspiring biographies',
   });
   const catRef = await LibraryCatalogModel.createCategory(schoolId, {
     branch_id: mainBranchId,
     category_code: 'REF-ENC',
     category_name: 'Reference & Encyclopedias',
     ddc_prefix: '030',
-    description: 'In-library reference encyclopedias, dictionaries, and atlases',
   });
 
-  // 6. Create Authors
+  // 6. Create Authors (store country ID in nationality)
+  const [countryLookup] = await pool.query(
+    `SELECT id, LOWER(name) AS lname FROM countries WHERE LOWER(name) IN ('india', 'united kingdom')`
+  ).catch(() => [[]]);
+  const indiaId = String(countryLookup.find((c) => c.lname === 'india')?.id || 101);
+  const ukId = String(countryLookup.find((c) => c.lname === 'united kingdom')?.id || 230);
+
   const autVerma = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Dr. H.C. Verma',
-    nationality: 'Indian',
-    biography: 'Renowned Experimental Physicist and Professor at IIT Kanpur',
+    nationality: indiaId,
   });
   const autSharma = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Dr. R.D. Sharma',
-    nationality: 'Indian',
-    biography: 'Mathematics Educator and Author of Standard School Textbooks',
+    nationality: indiaId,
   });
   const autKalam = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Dr. A.P.J. Abdul Kalam',
-    nationality: 'Indian',
-    biography: 'Aerospace Scientist and 11th President of India',
+    nationality: indiaId,
   });
   const autTagore = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Rabindranath Tagore',
-    nationality: 'Indian',
-    biography: 'Nobel Laureate Poet, Writer, Playwright, and Philosopher',
+    nationality: indiaId,
   });
   const autRay = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Satyajit Ray',
-    nationality: 'Indian',
-    biography: 'Acclaimed Author of Feluda & Professor Shonku and Academy Award Filmmaker',
+    nationality: indiaId,
   });
   const autBala = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'E. Balagurusamy',
-    nationality: 'Indian',
-    biography: 'Computer Scientist, IT Consultant, and Former Vice Chancellor of Anna University',
+    nationality: indiaId,
   });
   const autBond = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Ruskin Bond',
-    nationality: 'Indian',
-    biography: 'Padma Bhushan Awardee Children and Nature Fiction Author',
+    nationality: indiaId,
   });
   const autHawking = await LibraryCatalogModel.createAuthor(schoolId, {
     author_name: 'Stephen Hawking',
-    nationality: 'British',
-    biography: 'Theoretical Physicist, Cosmologist, and Author of A Brief History of Time',
+    nationality: ukId,
   });
 
-  // 7. Create Publishers
+  // 7. Create Publishers (store City ID in city)
+  const [cityLookup] = await pool
+    .query(
+      `SELECT c.id, LOWER(c.name) AS lname
+       FROM cities c
+       INNER JOIN states s ON c.state_id = s.id_state
+       WHERE s.country_id = 101 AND LOWER(c.name) IN ('patna', 'new delhi', 'kolkata', 'noida', 'gurgaon')`
+    )
+    .catch(() => [[]]);
+  const getCityId = (name) => String(cityLookup.find((ct) => ct.lname === name)?.id || '');
+
   const pubBharati = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'Bharati Bhawan Publishers & Distributors',
-    city: 'New Delhi / Patna',
+    city: getCityId('patna'),
     contact_email: 'info@bharatibhawan.in',
     website: 'https://bharatibhawan.in',
   });
   const pubDhanpat = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'Dhanpat Rai Publications',
-    city: 'New Delhi',
+    city: getCityId('new delhi'),
     contact_email: 'sales@dhanpatrai.com',
   });
   const pubOup = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'Oxford University Press India',
-    city: 'New Delhi',
+    city: getCityId('new delhi'),
     contact_email: 'education.in@oup.com',
   });
   const pubAnanda = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'Ananda Publishers Pvt Ltd',
-    city: 'Kolkata',
+    city: getCityId('kolkata'),
     contact_email: 'contact@anandapub.in',
   });
   const pubMcGraw = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'McGraw Hill Education India',
-    city: 'Noida',
+    city: getCityId('noida'),
     contact_email: 'support.india@mheducation.com',
   });
   const pubPenguin = await LibraryCatalogModel.createPublisher(schoolId, {
     publisher_name: 'Penguin Random House India',
-    city: 'Gurugram',
+    city: getCityId('gurgaon'),
     contact_email: 'care@penguinrandomhouse.in',
   });
 
