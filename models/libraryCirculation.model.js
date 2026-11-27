@@ -37,6 +37,7 @@ class LibraryCirculationModel {
       `SELECT m.*,
               sch.school_name,
               sch.school_code,
+              sch.school_logo,
               sch.city AS school_city,
               sch.phone_number AS school_phone,
               p.policy_name, p.max_books_allowed,
@@ -53,6 +54,80 @@ class LibraryCirculationModel {
                 WHEN m.member_type = 'TEACHER' THEN tm.email_address
                 ELSE um.email
               END AS identifier_info,
+              CASE
+                WHEN m.member_type = 'STUDENT' THEN sm.primary_contact_number
+                WHEN m.member_type = 'TEACHER' THEN tm.primary_contact_number
+                ELSE um.phone
+              END AS member_phone,
+              CASE
+                WHEN m.member_type = 'STUDENT' THEN sm.picture
+                WHEN m.member_type = 'TEACHER' THEN tm.picture
+                ELSE um.picture
+              END AS member_picture,
+              CASE
+                WHEN m.member_type = 'STUDENT' THEN (
+                  SELECT CONCAT_WS(', ',
+                    NULLIF(TRIM(sa.address1), ''),
+                    NULLIF(TRIM(sa.address2), ''),
+                    ct.name,
+                    st.state,
+                    CASE WHEN NULLIF(TRIM(sa.postal_code), '') IS NOT NULL THEN CONCAT('PIN - ', TRIM(sa.postal_code)) ELSE NULL END
+                  )
+                  FROM student_address sa
+                  LEFT JOIN cities ct ON sa.city = ct.id
+                  LEFT JOIN states st ON sa.state = st.id_state AND st.country_id = COALESCE(sa.country, 101)
+                  WHERE sa.student_id = m.student_id
+                  ORDER BY sa.id ASC
+                  LIMIT 1
+                )
+                WHEN m.member_type = 'TEACHER' THEN COALESCE(
+                  (
+                    SELECT CONCAT_WS(', ',
+                      NULLIF(TRIM(ta.address1), ''),
+                      NULLIF(TRIM(ta.address2), ''),
+                      ct.name,
+                      st.state,
+                      CASE WHEN NULLIF(TRIM(ta.postal_code), '') IS NOT NULL THEN CONCAT('PIN - ', TRIM(ta.postal_code)) ELSE NULL END
+                    )
+                    FROM teacher_address ta
+                    LEFT JOIN cities ct ON ta.city = ct.id
+                    LEFT JOIN states st ON ta.state = st.id_state AND st.country_id = COALESCE(ta.country, 101)
+                    WHERE ta.teacher_id = m.teacher_id AND ta.status != 4
+                    ORDER BY ta.id ASC
+                    LIMIT 1
+                  ),
+                  CONCAT_WS(', ',
+                    NULLIF(TRIM(tm.address1), ''),
+                    NULLIF(TRIM(tm.address2), ''),
+                    CASE WHEN NULLIF(TRIM(tm.postal_code), '') IS NOT NULL THEN CONCAT('PIN - ', TRIM(tm.postal_code)) ELSE NULL END
+                  )
+                )
+                ELSE (
+                  SELECT CONCAT_WS(', ', ct.name, st.state)
+                  FROM user_master um2
+                  LEFT JOIN cities ct ON um2.city = ct.id
+                  LEFT JOIN states st ON um2.state_id = st.id_state AND st.country_id = COALESCE(um2.country_id, 101)
+                  WHERE um2.id = m.user_id
+                  LIMIT 1
+                )
+              END AS member_address,
+              CASE
+                WHEN m.member_type = 'STUDENT' THEN (
+                  SELECT COALESCE(
+                    NULLIF(TRIM(pg.phone), ''),
+                    NULLIF(TRIM(pf.phone), ''),
+                    NULLIF(TRIM(pm.phone), '')
+                  )
+                  FROM student_to_parent stp
+                  LEFT JOIN parent_master pg ON stp.guardian_id = pg.id
+                  LEFT JOIN parent_master pf ON stp.father_id = pf.id
+                  LEFT JOIN parent_master pm ON stp.mother_id = pm.id
+                  WHERE stp.student_id = m.student_id AND stp.status != 4
+                  ORDER BY stp.id ASC
+                  LIMIT 1
+                )
+                ELSE NULL
+              END AS guardian_phone,
               cm.class_name,
               sec.section_name,
               (SELECT COUNT(*) FROM lib_active_loans al WHERE al.member_id = m.id AND al.school_id = m.school_id) AS active_loans_count,

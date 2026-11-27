@@ -70,6 +70,7 @@ router.post('/acquisitions', rbacMiddleware('library/acquisitions', 'add'), Admi
 
 // 6. Library Members, Circulations (Issue, Renew, Return) & Reservations
 router.get('/members', rbacMiddleware(['library/members', 'library/circulation', 'library/reservations', 'library/fines'], 'view'), AdminLibraryController.getMembers);
+router.get('/members/:id/id-card-pdf', rbacMiddleware(['library/members', 'library/circulation'], 'view'), AdminLibraryController.downloadMemberIdCardPdf);
 router.post('/members', rbacMiddleware('library/members', 'add'), AdminLibraryController.enrollMember);
 router.put('/members/:id', rbacMiddleware('library/members', 'edit'), AdminLibraryController.updateMember);
 

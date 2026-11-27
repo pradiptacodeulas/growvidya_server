@@ -5,6 +5,7 @@ const LibraryCatalogModel = require('../models/libraryCatalog.model');
 const LibraryAcquisitionModel = require('../models/libraryAcquisition.model');
 const LibraryCirculationModel = require('../models/libraryCirculation.model');
 const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
+const LibraryIdCardPdfService = require('../services/libraryIdCardPdf.service');
 
 class AdminLibraryController {
   // =========================================================
@@ -573,6 +574,34 @@ class AdminLibraryController {
       const scope = DataScope.getDataScope(req);
       await LibraryCirculationModel.updateMember(scope.schoolId, req.params.id, req.body);
       return ApiResponse.success(res, 'Library member updated.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async downloadMemberIdCardPdf(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const memberId = Number(req.params.id);
+      const list = await LibraryCirculationModel.getMembers(scope.schoolId, {
+        branchId: scope.branchId,
+      });
+      const member = list.find((m) => Number(m.id) === memberId);
+      if (!member) {
+        return ApiResponse.error(res, 'Library member not found.', null, 404);
+      }
+
+      const pdfBuffer = await LibraryIdCardPdfService.generateLibraryIdCardPdfBuffer(member);
+      const safeCardNo = String(member.library_card_no || member.id).replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
+      const fileName = `Library_ID_Card_${safeCardNo}.pdf`;
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', pdfBuffer.length);
+      return res.end(pdfBuffer);
     } catch (err) {
       next(err);
     }
