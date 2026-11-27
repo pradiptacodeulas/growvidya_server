@@ -22,7 +22,7 @@ class LibraryCatalogModel {
        LEFT JOIN branch_master b ON l.branch_id = b.id
        LEFT JOIN user_master u ON l.librarian_user_id = u.id
        WHERE l.school_id = ? AND l.status != 4 ${branchSql}
-       ORDER BY l.library_name ASC`,
+       ORDER BY l.is_default_library DESC, l.library_name ASC`,
       params
     );
     return rows;
@@ -37,10 +37,31 @@ class LibraryCatalogModel {
       );
       branchId = bRow?.id || 1;
     }
+
+    const seatingCapacity =
+      data.seating_capacity !== undefined && data.seating_capacity !== ''
+        ? Math.max(0, parseInt(data.seating_capacity, 10) || 0)
+        : 0;
+    const isDefault =
+      Number(data.is_default_library) === 1 ||
+      data.is_default_library === true ||
+      data.is_default_library === 'true'
+        ? 1
+        : 0;
+
+    if (isDefault === 1) {
+      await pool.query(
+        `UPDATE lib_libraries
+         SET is_default_library = 0
+         WHERE school_id = ? AND branch_id = ? AND is_default_library = 1`,
+        [Number(schoolId), branchId]
+      );
+    }
+
     const [result] = await pool.query(
       `INSERT INTO lib_libraries
-        (school_id, branch_id, library_code, library_name, building_floor, librarian_user_id, seating_capacity, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        (school_id, branch_id, library_code, library_name, building_floor, librarian_user_id, seating_capacity, is_default_library, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         Number(schoolId),
         branchId,
@@ -48,7 +69,8 @@ class LibraryCatalogModel {
         String(data.library_name || '').trim(),
         data.building_floor || data.location_details || null,
         data.librarian_user_id ? Number(data.librarian_user_id) : null,
-        data.seating_capacity ? Number(data.seating_capacity) : 0,
+        seatingCapacity,
+        isDefault,
         data.status !== undefined ? Number(data.status) : 1,
       ]
     );
@@ -56,6 +78,40 @@ class LibraryCatalogModel {
   }
 
   static async updateLibrary(schoolId, id, data) {
+    const [[existing]] = await pool.query(
+      `SELECT branch_id, seating_capacity, is_default_library
+       FROM lib_libraries
+       WHERE id = ? AND school_id = ? LIMIT 1`,
+      [Number(id), Number(schoolId)]
+    );
+
+    const targetBranchId = data.branch_id
+      ? Number(data.branch_id)
+      : existing?.branch_id || null;
+
+    const seatingCapacity =
+      data.seating_capacity !== undefined && data.seating_capacity !== ''
+        ? Math.max(0, parseInt(data.seating_capacity, 10) || 0)
+        : Number(existing?.seating_capacity || 0);
+
+    const isDefault =
+      data.is_default_library !== undefined
+        ? Number(data.is_default_library) === 1 ||
+          data.is_default_library === true ||
+          data.is_default_library === 'true'
+          ? 1
+          : 0
+        : Number(existing?.is_default_library || 0);
+
+    if (isDefault === 1 && targetBranchId) {
+      await pool.query(
+        `UPDATE lib_libraries
+         SET is_default_library = 0
+         WHERE school_id = ? AND branch_id = ? AND id != ?`,
+        [Number(schoolId), targetBranchId, Number(id)]
+      );
+    }
+
     const [result] = await pool.query(
       `UPDATE lib_libraries
        SET branch_id = COALESCE(?, branch_id),
@@ -63,6 +119,8 @@ class LibraryCatalogModel {
            library_name = ?,
            building_floor = ?,
            librarian_user_id = ?,
+           seating_capacity = ?,
+           is_default_library = ?,
            status = ?
        WHERE id = ? AND school_id = ?`,
       [
@@ -71,6 +129,8 @@ class LibraryCatalogModel {
         String(data.library_name || '').trim(),
         data.building_floor || data.location_details || null,
         data.librarian_user_id ? Number(data.librarian_user_id) : null,
+        seatingCapacity,
+        isDefault,
         data.status !== undefined ? Number(data.status) : 1,
         Number(id),
         Number(schoolId),

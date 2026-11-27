@@ -171,6 +171,7 @@ async function seedSchoolLibrary(schoolId) {
     building_floor: 'Main Academic Block - 1st Floor',
     librarian_user_id: librarianUserId,
     seating_capacity: 80,
+    is_default_library: 1,
   });
 
   const sciLibId = await LibraryCatalogModel.createLibrary(schoolId, {
