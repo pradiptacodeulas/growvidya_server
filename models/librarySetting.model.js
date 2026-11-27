@@ -76,6 +76,7 @@ class LibrarySettingModel {
           building_floor VARCHAR(150) DEFAULT NULL,
           librarian_role_type VARCHAR(20) DEFAULT NULL,
           librarian_user_id INT(11) DEFAULT NULL,
+          librarian_user_ids VARCHAR(500) DEFAULT NULL,
           seating_capacity INT(11) NOT NULL DEFAULT 0,
           is_default_library TINYINT(1) NOT NULL DEFAULT 0,
           status INT(11) NOT NULL DEFAULT 1,
@@ -98,6 +99,16 @@ class LibrarySettingModel {
         );
       }
 
+      const [libIdsCols] = await conn.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lib_libraries' AND COLUMN_NAME = 'librarian_user_ids'`
+      );
+      if (libIdsCols.length === 0) {
+        await conn.query(
+          `ALTER TABLE lib_libraries ADD COLUMN librarian_user_ids VARCHAR(500) DEFAULT NULL AFTER librarian_user_id`
+        );
+      }
+
       const [libFks] = await conn.query(
         `SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'lib_libraries' AND CONSTRAINT_NAME = 'fk_lib_lib_librarian'`
@@ -110,6 +121,12 @@ class LibrarySettingModel {
         `UPDATE lib_libraries
          SET librarian_role_type = 'STAFF'
          WHERE librarian_user_id IS NOT NULL AND (librarian_role_type IS NULL OR librarian_role_type = '')`
+      );
+
+      await conn.query(
+        `UPDATE lib_libraries
+         SET librarian_user_ids = CAST(librarian_user_id AS CHAR)
+         WHERE librarian_user_id IS NOT NULL AND (librarian_user_ids IS NULL OR librarian_user_ids = '')`
       );
 
       // 4. lib_racks_shelves (Rack & Shelf Locations inside a Library)

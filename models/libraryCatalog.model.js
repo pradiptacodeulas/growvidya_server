@@ -14,24 +14,45 @@ class LibraryCatalogModel {
     const [rows] = await pool.query(
       `SELECT l.*,
               l.building_floor AS location_details,
-              COALESCE(l.librarian_role_type, CASE WHEN l.librarian_user_id IS NOT NULL THEN 'STAFF' ELSE NULL END) AS librarian_role_type,
-              COALESCE(l.librarian_role_type, CASE WHEN l.librarian_user_id IS NOT NULL THEN 'STAFF' ELSE NULL END) AS member_role_type,
+              COALESCE(
+                l.librarian_role_type,
+                CASE WHEN l.librarian_user_id IS NOT NULL OR NULLIF(l.librarian_user_ids, '') IS NOT NULL THEN 'STAFF' ELSE NULL END
+              ) AS librarian_role_type,
+              COALESCE(
+                l.librarian_role_type,
+                CASE WHEN l.librarian_user_id IS NOT NULL OR NULLIF(l.librarian_user_ids, '') IS NOT NULL THEN 'STAFF' ELSE NULL END
+              ) AS member_role_type,
+              COALESCE(NULLIF(l.librarian_user_ids, ''), CAST(l.librarian_user_id AS CHAR)) AS librarian_user_ids_csv,
               b.branch_name,
               CASE
-                WHEN l.librarian_role_type = 'TEACHER' THEN CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))
-                ELSE CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))
+                WHEN l.librarian_role_type = 'TEACHER' THEN (
+                  SELECT GROUP_CONCAT(TRIM(CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))) ORDER BY tm.first_name ASC SEPARATOR ', ')
+                  FROM teacher_master tm
+                  WHERE FIND_IN_SET(tm.id, COALESCE(NULLIF(l.librarian_user_ids, ''), CAST(l.librarian_user_id AS CHAR))) > 0
+                )
+                ELSE (
+                  SELECT GROUP_CONCAT(TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) ORDER BY u.first_name ASC SEPARATOR ', ')
+                  FROM user_master u
+                  WHERE FIND_IN_SET(u.id, COALESCE(NULLIF(l.librarian_user_ids, ''), CAST(l.librarian_user_id AS CHAR))) > 0
+                )
               END AS librarian_name,
               (SELECT COUNT(*) FROM lib_racks_shelves rs WHERE rs.library_id = l.id AND rs.school_id = l.school_id AND rs.status = 1) AS total_racks,
               (SELECT COUNT(*) FROM lib_book_copies bc WHERE bc.library_id = l.id AND bc.school_id = l.school_id AND bc.status = 1) AS total_copies
        FROM lib_libraries l
        LEFT JOIN branch_master b ON l.branch_id = b.id
-       LEFT JOIN user_master u ON l.librarian_user_id = u.id AND (l.librarian_role_type = 'STAFF' OR l.librarian_role_type IS NULL)
-       LEFT JOIN teacher_master tm ON l.librarian_user_id = tm.id AND l.librarian_role_type = 'TEACHER'
        WHERE l.school_id = ? AND l.status != 4 ${branchSql}
        ORDER BY l.is_default_library DESC, l.library_name ASC`,
       params
     );
-    return rows;
+    return rows.map((r) => ({
+      ...r,
+      librarian_user_ids: r.librarian_user_ids_csv
+        ? String(r.librarian_user_ids_csv)
+            .split(',')
+            .map((idStr) => Number(idStr.trim()))
+            .filter(Boolean)
+        : [],
+    }));
   }
 
   static async createLibrary(schoolId, data) {
@@ -64,21 +85,33 @@ class LibraryCatalogModel {
       );
     }
 
+    const rawIds = Array.isArray(data.librarian_user_ids)
+      ? data.librarian_user_ids
+      : typeof data.librarian_user_ids === 'string' && data.librarian_user_ids.trim()
+      ? data.librarian_user_ids.split(',')
+      : data.librarian_user_id
+      ? [data.librarian_user_id]
+      : [];
+    const cleanIds = [...new Set(rawIds.map((x) => Number(String(x).trim())).filter(Boolean))];
+
     const rawRoleType = String(data.librarian_role_type || data.member_role_type || '')
       .trim()
       .toUpperCase();
-    const librarianRoleType = ['TEACHER', 'STAFF'].includes(rawRoleType)
-      ? rawRoleType
-      : data.librarian_user_id
-      ? 'STAFF'
-      : null;
-    const librarianUserId =
-      librarianRoleType && data.librarian_user_id ? Number(data.librarian_user_id) : null;
+    const librarianRoleType =
+      cleanIds.length > 0
+        ? ['TEACHER', 'STAFF'].includes(rawRoleType)
+          ? rawRoleType
+          : 'STAFF'
+        : ['TEACHER', 'STAFF'].includes(rawRoleType)
+        ? rawRoleType
+        : null;
+    const librarianUserId = librarianRoleType && cleanIds.length > 0 ? cleanIds[0] : null;
+    const librarianUserIdsCsv = librarianRoleType && cleanIds.length > 0 ? cleanIds.join(',') : null;
 
     const [result] = await pool.query(
       `INSERT INTO lib_libraries
-        (school_id, branch_id, library_code, library_name, building_floor, librarian_role_type, librarian_user_id, seating_capacity, is_default_library, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (school_id, branch_id, library_code, library_name, building_floor, librarian_role_type, librarian_user_id, librarian_user_ids, seating_capacity, is_default_library, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         Number(schoolId),
         branchId,
@@ -87,6 +120,7 @@ class LibraryCatalogModel {
         data.building_floor || data.location_details || null,
         librarianRoleType,
         librarianUserId,
+        librarianUserIdsCsv,
         seatingCapacity,
         isDefault,
         data.status !== undefined ? Number(data.status) : 1,
@@ -130,16 +164,28 @@ class LibraryCatalogModel {
       );
     }
 
+    const rawIds = Array.isArray(data.librarian_user_ids)
+      ? data.librarian_user_ids
+      : typeof data.librarian_user_ids === 'string' && data.librarian_user_ids.trim()
+      ? data.librarian_user_ids.split(',')
+      : data.librarian_user_id
+      ? [data.librarian_user_id]
+      : [];
+    const cleanIds = [...new Set(rawIds.map((x) => Number(String(x).trim())).filter(Boolean))];
+
     const rawRoleType = String(data.librarian_role_type ?? data.member_role_type ?? '')
       .trim()
       .toUpperCase();
-    const librarianRoleType = ['TEACHER', 'STAFF'].includes(rawRoleType)
-      ? rawRoleType
-      : data.librarian_user_id
-      ? existing?.librarian_role_type || 'STAFF'
-      : null;
-    const librarianUserId =
-      librarianRoleType && data.librarian_user_id ? Number(data.librarian_user_id) : null;
+    const librarianRoleType =
+      cleanIds.length > 0
+        ? ['TEACHER', 'STAFF'].includes(rawRoleType)
+          ? rawRoleType
+          : existing?.librarian_role_type || 'STAFF'
+        : ['TEACHER', 'STAFF'].includes(rawRoleType)
+        ? rawRoleType
+        : null;
+    const librarianUserId = librarianRoleType && cleanIds.length > 0 ? cleanIds[0] : null;
+    const librarianUserIdsCsv = librarianRoleType && cleanIds.length > 0 ? cleanIds.join(',') : null;
 
     const [result] = await pool.query(
       `UPDATE lib_libraries
@@ -149,6 +195,7 @@ class LibraryCatalogModel {
            building_floor = ?,
            librarian_role_type = ?,
            librarian_user_id = ?,
+           librarian_user_ids = ?,
            seating_capacity = ?,
            is_default_library = ?,
            status = ?
@@ -160,6 +207,7 @@ class LibraryCatalogModel {
         data.building_floor || data.location_details || null,
         librarianRoleType,
         librarianUserId,
+        librarianUserIdsCsv,
         seatingCapacity,
         isDefault,
         data.status !== undefined ? Number(data.status) : 1,
