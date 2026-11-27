@@ -29,8 +29,13 @@ class LibraryCirculationModel {
 
     const [rows] = await pool.query(
       `SELECT m.*,
+              sch.school_name,
+              sch.school_code,
+              sch.city AS school_city,
+              sch.phone_number AS school_phone,
               p.policy_name, p.max_books_allowed,
               p.loan_duration_days AS max_loan_days,
+              p.max_renewals,
               p.fine_per_day,
               CASE
                 WHEN m.member_type = 'STUDENT' THEN CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))
@@ -50,6 +55,7 @@ class LibraryCirculationModel {
                WHERE f.member_id = m.id AND f.school_id = m.school_id AND f.fine_status IN ('UNPAID', 'PARTIAL')) AS unpaid_fine_balance
        FROM lib_members m
        INNER JOIN lib_member_policies p ON m.policy_id = p.id
+       LEFT JOIN school_master sch ON m.school_id = sch.id
        LEFT JOIN student_master sm ON m.student_id = sm.id
        LEFT JOIN class_master cm ON sm.class = cm.id
        LEFT JOIN section_master sec ON sm.section = sec.id
