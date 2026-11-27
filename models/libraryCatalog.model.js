@@ -14,13 +14,19 @@ class LibraryCatalogModel {
     const [rows] = await pool.query(
       `SELECT l.*,
               l.building_floor AS location_details,
+              COALESCE(l.librarian_role_type, CASE WHEN l.librarian_user_id IS NOT NULL THEN 'STAFF' ELSE NULL END) AS librarian_role_type,
+              COALESCE(l.librarian_role_type, CASE WHEN l.librarian_user_id IS NOT NULL THEN 'STAFF' ELSE NULL END) AS member_role_type,
               b.branch_name,
-              CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, '')) AS librarian_name,
+              CASE
+                WHEN l.librarian_role_type = 'TEACHER' THEN CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))
+                ELSE CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))
+              END AS librarian_name,
               (SELECT COUNT(*) FROM lib_racks_shelves rs WHERE rs.library_id = l.id AND rs.school_id = l.school_id AND rs.status = 1) AS total_racks,
               (SELECT COUNT(*) FROM lib_book_copies bc WHERE bc.library_id = l.id AND bc.school_id = l.school_id AND bc.status = 1) AS total_copies
        FROM lib_libraries l
        LEFT JOIN branch_master b ON l.branch_id = b.id
-       LEFT JOIN user_master u ON l.librarian_user_id = u.id
+       LEFT JOIN user_master u ON l.librarian_user_id = u.id AND (l.librarian_role_type = 'STAFF' OR l.librarian_role_type IS NULL)
+       LEFT JOIN teacher_master tm ON l.librarian_user_id = tm.id AND l.librarian_role_type = 'TEACHER'
        WHERE l.school_id = ? AND l.status != 4 ${branchSql}
        ORDER BY l.is_default_library DESC, l.library_name ASC`,
       params
@@ -58,17 +64,29 @@ class LibraryCatalogModel {
       );
     }
 
+    const rawRoleType = String(data.librarian_role_type || data.member_role_type || '')
+      .trim()
+      .toUpperCase();
+    const librarianRoleType = ['TEACHER', 'STAFF'].includes(rawRoleType)
+      ? rawRoleType
+      : data.librarian_user_id
+      ? 'STAFF'
+      : null;
+    const librarianUserId =
+      librarianRoleType && data.librarian_user_id ? Number(data.librarian_user_id) : null;
+
     const [result] = await pool.query(
       `INSERT INTO lib_libraries
-        (school_id, branch_id, library_code, library_name, building_floor, librarian_user_id, seating_capacity, is_default_library, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (school_id, branch_id, library_code, library_name, building_floor, librarian_role_type, librarian_user_id, seating_capacity, is_default_library, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         Number(schoolId),
         branchId,
         String(data.library_code || '').trim().toUpperCase(),
         String(data.library_name || '').trim(),
         data.building_floor || data.location_details || null,
-        data.librarian_user_id ? Number(data.librarian_user_id) : null,
+        librarianRoleType,
+        librarianUserId,
         seatingCapacity,
         isDefault,
         data.status !== undefined ? Number(data.status) : 1,
@@ -79,7 +97,7 @@ class LibraryCatalogModel {
 
   static async updateLibrary(schoolId, id, data) {
     const [[existing]] = await pool.query(
-      `SELECT branch_id, seating_capacity, is_default_library
+      `SELECT branch_id, seating_capacity, is_default_library, librarian_role_type
        FROM lib_libraries
        WHERE id = ? AND school_id = ? LIMIT 1`,
       [Number(id), Number(schoolId)]
@@ -112,12 +130,24 @@ class LibraryCatalogModel {
       );
     }
 
+    const rawRoleType = String(data.librarian_role_type ?? data.member_role_type ?? '')
+      .trim()
+      .toUpperCase();
+    const librarianRoleType = ['TEACHER', 'STAFF'].includes(rawRoleType)
+      ? rawRoleType
+      : data.librarian_user_id
+      ? existing?.librarian_role_type || 'STAFF'
+      : null;
+    const librarianUserId =
+      librarianRoleType && data.librarian_user_id ? Number(data.librarian_user_id) : null;
+
     const [result] = await pool.query(
       `UPDATE lib_libraries
        SET branch_id = COALESCE(?, branch_id),
            library_code = ?,
            library_name = ?,
            building_floor = ?,
+           librarian_role_type = ?,
            librarian_user_id = ?,
            seating_capacity = ?,
            is_default_library = ?,
@@ -128,7 +158,8 @@ class LibraryCatalogModel {
         String(data.library_code || '').trim().toUpperCase(),
         String(data.library_name || '').trim(),
         data.building_floor || data.location_details || null,
-        data.librarian_user_id ? Number(data.librarian_user_id) : null,
+        librarianRoleType,
+        librarianUserId,
         seatingCapacity,
         isDefault,
         data.status !== undefined ? Number(data.status) : 1,
