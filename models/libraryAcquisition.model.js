@@ -160,7 +160,9 @@ class LibraryAcquisitionModel {
 
       const items = Array.isArray(data.items) ? data.items : [];
       if (items.length === 0) {
-        throw new Error('At least one book item is required for an acquisition.');
+        const err = new Error('At least one book item is required for an acquisition.');
+        err.statusCode = 400;
+        throw err;
       }
 
       let totalAmount = 0;

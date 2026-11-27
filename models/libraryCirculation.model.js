@@ -1,6 +1,12 @@
 const { pool } = require('../config/db.config');
 const LibrarySettingModel = require('./librarySetting.model');
 
+const createValidationError = (message, statusCode = 400) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+};
+
 class LibraryCirculationModel {
   // =========================================================
   // 1. LIBRARY MEMBERS (lib_members)
@@ -78,17 +84,17 @@ class LibraryCirculationModel {
     if (memberType === 'STUDENT') {
       studentId = Number(data.student_id || data.member_ref_id);
       refId = studentId;
-      if (!studentId) throw new Error('student_id is required for STUDENT member enrollment.');
+      if (!studentId) throw createValidationError('student_id is required for STUDENT member enrollment.');
     } else if (memberType === 'TEACHER') {
       teacherId = Number(data.teacher_id || data.member_ref_id);
       refId = teacherId;
-      if (!teacherId) throw new Error('teacher_id is required for TEACHER member enrollment.');
+      if (!teacherId) throw createValidationError('teacher_id is required for TEACHER member enrollment.');
     } else if (memberType === 'STAFF') {
       userId = Number(data.user_id || data.member_ref_id);
       refId = userId;
-      if (!userId) throw new Error('user_id is required for STAFF member enrollment.');
+      if (!userId) throw createValidationError('user_id is required for STAFF member enrollment.');
     } else {
-      throw new Error('Invalid member_type.');
+      throw createValidationError('Invalid member_type.');
     }
 
     const prefix = memberType === 'STUDENT' ? 'LIB-STU' : memberType === 'TEACHER' ? 'LIB-TCH' : 'LIB-STF';
@@ -212,6 +218,9 @@ class LibraryCirculationModel {
       await conn.beginTransaction();
 
       // 1. Lock Member + Policy
+      if (!data.member_id) {
+        throw createValidationError('Please select a library member to issue a book.');
+      }
       const [[member]] = await conn.query(
         `SELECT m.*, p.max_books_allowed, p.loan_duration_days
          FROM lib_members m
@@ -219,43 +228,71 @@ class LibraryCirculationModel {
          WHERE m.id = ? AND m.school_id = ? FOR UPDATE`,
         [Number(data.member_id), Number(schoolId)]
       );
-      if (!member) throw new Error('Library member not found.');
+      if (!member) throw createValidationError('Library member not found.', 404);
       if (member.membership_status !== 'ACTIVE') {
-        throw new Error(`Member status is ${member.membership_status}. Only ACTIVE members can borrow books.`);
+        throw createValidationError(`Member status is ${member.membership_status}. Only ACTIVE members can borrow books.`);
       }
 
-      // 2. Check active loans quota
-      const [[loanCountRow]] = await conn.query(
-        `SELECT COUNT(*) AS cnt FROM lib_active_loans WHERE school_id = ? AND member_id = ?`,
-        [Number(schoolId), Number(member.id)]
-      );
-      if (Number(loanCountRow?.cnt || 0) >= Number(member.max_books_allowed)) {
-        throw new Error(
-          `Borrowing limit reached (${member.max_books_allowed} books max allowed for this member's policy).`
-        );
-      }
-
-      // 3. Lock Physical Book Copy
+      // 2. Lock Physical Book Copy & Validate Scan Accession No. / Barcode
+      const scannedCode = data.accession_no_or_barcode
+        ? String(data.accession_no_or_barcode).trim()
+        : '';
       let copyQuery = `SELECT bc.*, bk.title, bk.resource_type
                        FROM lib_book_copies bc
                        INNER JOIN lib_books bk ON bc.book_id = bk.id
                        WHERE bc.school_id = ? AND bc.status = 1 `;
       const copyParams = [Number(schoolId)];
-      if (data.copy_id) {
+
+      if (scannedCode) {
+        copyQuery += `AND (bc.accession_no = ? OR bc.barcode_code = ?) FOR UPDATE`;
+        copyParams.push(scannedCode, scannedCode);
+      } else if (data.copy_id) {
         copyQuery += `AND bc.id = ? FOR UPDATE`;
         copyParams.push(Number(data.copy_id));
-      } else if (data.accession_no_or_barcode) {
-        const code = String(data.accession_no_or_barcode).trim();
-        copyQuery += `AND (bc.accession_no = ? OR bc.barcode_code = ?) FOR UPDATE`;
-        copyParams.push(code, code);
       } else {
-        throw new Error('copy_id or accession_no_or_barcode is required to issue a book.');
+        throw createValidationError('Please select an available physical copy or enter/scan an Accession No. or Barcode.');
       }
 
       const [[copy]] = await conn.query(copyQuery, copyParams);
-      if (!copy) throw new Error('Physical book copy not found.');
+      if (!copy) {
+        if (scannedCode) {
+          throw createValidationError(
+            `No physical book copy found with Accession No. or Barcode "${scannedCode}". Please check the code and try again.`
+          );
+        }
+        throw createValidationError('Physical book copy not found.', 404);
+      }
+
       if (copy.is_reference_only || copy.resource_type === 'REFERENCE_ONLY') {
-        throw new Error('Reference-only copies cannot be issued out of the library.');
+        throw createValidationError(
+          `Book copy "${copy.accession_no}" (${copy.title}) is a reference-only copy and cannot be issued out of the library.`
+        );
+      }
+
+      // Check if this copy is already issued in lib_active_loans or marked ISSUED
+      const [[activeLoan]] = await conn.query(
+        `SELECT al.circulation_id, al.member_id, al.due_date, c.loan_no, m.library_card_no
+         FROM lib_active_loans al
+         LEFT JOIN lib_circulations c ON al.circulation_id = c.id
+         LEFT JOIN lib_members m ON al.member_id = m.id
+         WHERE al.school_id = ? AND al.copy_id = ?
+         LIMIT 1 FOR UPDATE`,
+        [Number(schoolId), copy.id]
+      );
+
+      if (activeLoan || copy.availability_status === 'ISSUED') {
+        if (activeLoan && Number(activeLoan.member_id) === Number(member.id)) {
+          throw createValidationError(
+            `Book copy "${copy.accession_no}" (${copy.title}) is already issued to this member${
+              activeLoan.loan_no ? ` (Voucher: ${activeLoan.loan_no})` : ''
+            } and has not been returned yet.`
+          );
+        }
+        throw createValidationError(
+          `Book copy "${copy.accession_no}" (${copy.title}) is already issued${
+            activeLoan?.library_card_no ? ` to member ${activeLoan.library_card_no}` : ''
+          }${activeLoan?.loan_no ? ` (Voucher: ${activeLoan.loan_no})` : ''} and cannot be issued again until it is returned.`
+        );
       }
 
       if (copy.availability_status === 'RESERVED_HOLD') {
@@ -266,14 +303,29 @@ class LibraryCirculationModel {
           [Number(schoolId), copy.id, member.id]
         );
         if (!holdRes) {
-          throw new Error('This copy is currently on reservation hold for another library member.');
+          throw createValidationError(
+            `Book copy "${copy.accession_no}" (${copy.title}) is currently on reservation hold for another library member.`
+          );
         }
         await conn.query(
           `UPDATE lib_reservations SET reservation_status = 'FULFILLED' WHERE id = ?`,
           [holdRes.id]
         );
       } else if (copy.availability_status !== 'AVAILABLE') {
-        throw new Error(`Book copy ${copy.accession_no} is currently ${copy.availability_status} and cannot be issued.`);
+        throw createValidationError(
+          `Book copy "${copy.accession_no}" (${copy.title}) is currently marked as ${copy.availability_status} and cannot be issued.`
+        );
+      }
+
+      // 3. Check active loans quota for the member
+      const [[loanCountRow]] = await conn.query(
+        `SELECT COUNT(*) AS cnt FROM lib_active_loans WHERE school_id = ? AND member_id = ?`,
+        [Number(schoolId), Number(member.id)]
+      );
+      if (Number(loanCountRow?.cnt || 0) >= Number(member.max_books_allowed)) {
+        throw createValidationError(
+          `Borrowing limit reached (${member.max_books_allowed} books max allowed for this member's policy).`
+        );
       }
 
       await conn.query(
@@ -361,12 +413,12 @@ class LibraryCirculationModel {
          WHERE c.id = ? AND c.school_id = ? FOR UPDATE`,
         [Number(circulationId), Number(schoolId)]
       );
-      if (!circ) throw new Error('Circulation loan record not found.');
+      if (!circ) throw createValidationError('Circulation loan record not found.', 404);
       if (!['ISSUED', 'OVERDUE'].includes(circ.loan_status)) {
-        throw new Error(`Cannot renew a loan with status ${circ.loan_status}.`);
+        throw createValidationError(`Cannot renew a loan with status ${circ.loan_status}.`);
       }
       if (Number(circ.renewal_count) >= Number(circ.max_renewals)) {
-        throw new Error(`Maximum renewals limit (${circ.max_renewals}) already reached for this loan.`);
+        throw createValidationError(`Maximum renewals limit (${circ.max_renewals}) already reached for this loan.`);
       }
 
       const [[queuedRow]] = await conn.query(
@@ -375,7 +427,7 @@ class LibraryCirculationModel {
         [Number(schoolId), circ.book_id, circ.member_id]
       );
       if (Number(queuedRow?.cnt || 0) > 0) {
-        throw new Error('Renewal denied: Another member is waiting in the reservation queue for this book.');
+        throw createValidationError('Renewal denied: Another member is waiting in the reservation queue for this book.');
       }
 
       const baseDate = new Date(circ.due_date) > new Date() ? new Date(circ.due_date) : new Date();
@@ -497,9 +549,9 @@ class LibraryCirculationModel {
          WHERE c.id = ? AND c.school_id = ? FOR UPDATE`,
         [Number(circulationId), Number(schoolId)]
       );
-      if (!circ) throw new Error('Circulation loan record not found.');
+      if (!circ) throw createValidationError('Circulation loan record not found.', 404);
       if (!['ISSUED', 'OVERDUE'].includes(circ.loan_status)) {
-        throw new Error(`This loan is already marked as ${circ.loan_status}.`);
+        throw createValidationError(`This loan is already marked as ${circ.loan_status}.`);
       }
 
       await conn.query(
@@ -757,9 +809,9 @@ class LibraryCirculationModel {
        WHERE m.id = ? AND m.school_id = ?`,
       [Number(data.member_id), Number(schoolId)]
     );
-    if (!member) throw new Error('Library member not found.');
+    if (!member) throw createValidationError('Library member not found.', 404);
     if (member.membership_status !== 'ACTIVE') {
-      throw new Error('Only ACTIVE library members can reserve books.');
+      throw createValidationError('Only ACTIVE library members can reserve books.');
     }
 
     const [[activeResCount]] = await pool.query(
@@ -768,7 +820,7 @@ class LibraryCirculationModel {
       [Number(schoolId), member.id]
     );
     if (Number(activeResCount?.cnt || 0) >= Number(member.max_active_reservations)) {
-      throw new Error(`Maximum active reservations limit (${member.max_active_reservations}) reached.`);
+      throw createValidationError(`Maximum active reservations limit (${member.max_active_reservations}) reached.`);
     }
 
     const [[queuePosRow]] = await pool.query(
@@ -813,7 +865,7 @@ class LibraryCirculationModel {
         `SELECT * FROM lib_reservations WHERE id = ? AND school_id = ? FOR UPDATE`,
         [Number(id), Number(schoolId)]
       );
-      if (!resRow) throw new Error('Reservation not found.');
+      if (!resRow) throw createValidationError('Reservation not found.', 404);
 
       await conn.query(
         `UPDATE lib_reservations SET reservation_status = 'CANCELLED' WHERE id = ? AND school_id = ?`,

@@ -60,9 +60,15 @@ class LibraryFineAuditReportModel {
         `SELECT * FROM lib_fines WHERE id = ? AND school_id = ? FOR UPDATE`,
         [Number(fineId), Number(schoolId)]
       );
-      if (!fine) throw new Error('Library fine record not found.');
+      if (!fine) {
+        const err = new Error('Library fine record not found.');
+        err.statusCode = 404;
+        throw err;
+      }
       if (['PAID', 'WAIVED'].includes(fine.fine_status)) {
-        throw new Error(`This fine is already ${fine.fine_status}.`);
+        const err = new Error(`This fine is already ${fine.fine_status}.`);
+        err.statusCode = 400;
+        throw err;
       }
 
       const action = String(data.action || 'PAY').toUpperCase();
