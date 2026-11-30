@@ -223,7 +223,9 @@ class LibraryAcquisitionModel {
       );
       let nextSeq = Number(copyCountRow?.cnt || 0) + 1;
       const prefix = (settings?.accession_prefix || 'ACC').replace(/-+$/, '');
+      const LibraryCirculationModel = require('./libraryCirculation.model');
       let copiesGenerated = 0;
+      let reservationsAllocated = 0;
 
       for (const item of items) {
         const orderedQty = Math.max(1, Number(item.ordered_qty || item.received_qty || 1));
@@ -263,7 +265,7 @@ class LibraryAcquisitionModel {
             nextSeq += 1;
             copiesGenerated += 1;
 
-            await conn.query(
+            const [copyInsertRes] = await conn.query(
               `INSERT INTO lib_book_copies
                 (school_id, branch_id, library_id, rack_shelf_id, book_id, acquisition_item_id,
                  accession_no, barcode_code, acquired_date, purchase_price, copy_condition,
@@ -282,6 +284,23 @@ class LibraryAcquisitionModel {
                 netUnitCost,
               ]
             );
+
+            const alloc = await LibraryCirculationModel.allocateCopyToNextQueuedReservation(
+              conn,
+              schoolId,
+              {
+                id: copyInsertRes.insertId,
+                book_id: Number(item.book_id),
+                library_id: Number(data.library_id),
+                branch_id: branchId || 1,
+                accession_no: accNo,
+                availability_status: 'AVAILABLE',
+                is_reference_only: 0,
+              }
+            );
+            if (alloc.allocated) {
+              reservationsAllocated += 1;
+            }
           }
         }
       }
@@ -291,6 +310,7 @@ class LibraryAcquisitionModel {
         id: acquisitionId,
         accession_batch_no: batchNo,
         copies_generated: copiesGenerated,
+        reservations_allocated: reservationsAllocated,
       };
     } catch (err) {
       await conn.rollback();

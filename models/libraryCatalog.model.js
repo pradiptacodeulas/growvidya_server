@@ -843,82 +843,184 @@ class LibraryCatalogModel {
 
   static async createBookCopy(schoolId, data) {
     const LibrarySettingModel = require('./librarySetting.model');
-    let accessionNo = data.accession_no ? String(data.accession_no).trim().toUpperCase() : '';
-    if (!accessionNo) {
-      accessionNo = await LibrarySettingModel.generateVoucherNumber(
-        schoolId,
-        'lib_book_copies',
-        'accession_no',
-        'accession_prefix',
-        'ACC'
-      );
-    }
-    const barcodeCode = data.barcode_code
-      ? String(data.barcode_code).trim().toUpperCase()
-      : `BC-${accessionNo}`;
+    const LibraryCirculationModel = require('./libraryCirculation.model');
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
 
-    let branchId = data.branch_id ? Number(data.branch_id) : null;
-    if (!branchId && data.library_id) {
-      const [[lib]] = await pool.query(
-        `SELECT branch_id FROM lib_libraries WHERE id = ? AND school_id = ? LIMIT 1`,
-        [Number(data.library_id), Number(schoolId)]
-      );
-      branchId = lib?.branch_id || 1;
-    }
+      let accessionNo = data.accession_no ? String(data.accession_no).trim().toUpperCase() : '';
+      if (!accessionNo) {
+        accessionNo = await LibrarySettingModel.generateVoucherNumber(
+          schoolId,
+          'lib_book_copies',
+          'accession_no',
+          'accession_prefix',
+          'ACC',
+          conn
+        );
+      }
+      const barcodeCode = data.barcode_code
+        ? String(data.barcode_code).trim().toUpperCase()
+        : `BC-${accessionNo}`;
 
-    const [result] = await pool.query(
-      `INSERT INTO lib_book_copies
-        (school_id, branch_id, library_id, book_id, rack_shelf_id, acquisition_item_id,
-         accession_no, barcode_code, rfid_epc, copy_condition, availability_status,
-         is_reference_only, purchase_price, acquired_date, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        Number(schoolId),
-        branchId || 1,
-        Number(data.library_id),
-        Number(data.book_id),
-        data.rack_shelf_id ? Number(data.rack_shelf_id) : null,
-        data.acquisition_item_id ? Number(data.acquisition_item_id) : null,
-        accessionNo,
-        barcodeCode,
-        data.rfid_epc || null,
-        data.copy_condition || 'NEW',
-        data.availability_status || 'AVAILABLE',
-        data.is_reference_only ?? data.is_reference_copy ? 1 : 0,
-        data.purchase_price ?? data.cost_price ? Number(data.purchase_price ?? data.cost_price) : 0,
-        data.acquired_date || data.accession_date || new Date().toISOString().slice(0, 10),
-        data.status !== undefined ? Number(data.status) : 1,
-      ]
-    );
-    return result.insertId;
+      let branchId = data.branch_id ? Number(data.branch_id) : null;
+      if (!branchId && data.library_id) {
+        const [[lib]] = await conn.query(
+          `SELECT branch_id FROM lib_libraries WHERE id = ? AND school_id = ? LIMIT 1`,
+          [Number(data.library_id), Number(schoolId)]
+        );
+        branchId = lib?.branch_id || 1;
+      }
+
+      const availabilityStatus = data.availability_status || 'AVAILABLE';
+      const isReferenceOnly = data.is_reference_only ?? data.is_reference_copy ? 1 : 0;
+      const copyStatus = data.status !== undefined ? Number(data.status) : 1;
+
+      const [result] = await conn.query(
+        `INSERT INTO lib_book_copies
+          (school_id, branch_id, library_id, book_id, rack_shelf_id, acquisition_item_id,
+           accession_no, barcode_code, rfid_epc, copy_condition, availability_status,
+           is_reference_only, purchase_price, acquired_date, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          Number(schoolId),
+          branchId || 1,
+          Number(data.library_id),
+          Number(data.book_id),
+          data.rack_shelf_id ? Number(data.rack_shelf_id) : null,
+          data.acquisition_item_id ? Number(data.acquisition_item_id) : null,
+          accessionNo,
+          barcodeCode,
+          data.rfid_epc || null,
+          data.copy_condition || 'NEW',
+          availabilityStatus,
+          isReferenceOnly,
+          data.purchase_price ?? data.cost_price ? Number(data.purchase_price ?? data.cost_price) : 0,
+          data.acquired_date || data.accession_date || new Date().toISOString().slice(0, 10),
+          copyStatus,
+        ]
+      );
+
+      const copyId = result.insertId;
+      let allocatedReservation = null;
+
+      if (copyStatus === 1 && availabilityStatus === 'AVAILABLE' && isReferenceOnly === 0) {
+        const alloc = await LibraryCirculationModel.allocateCopyToNextQueuedReservation(
+          conn,
+          schoolId,
+          {
+            id: copyId,
+            book_id: Number(data.book_id),
+            library_id: Number(data.library_id),
+            branch_id: branchId || 1,
+            accession_no: accessionNo,
+            availability_status: 'AVAILABLE',
+            is_reference_only: 0,
+          }
+        );
+        if (alloc.allocated) {
+          allocatedReservation = alloc;
+        }
+      }
+
+      await conn.commit();
+      return {
+        id: copyId,
+        accession_no: accessionNo,
+        availability_status: allocatedReservation ? 'RESERVED_HOLD' : availabilityStatus,
+        allocated_reservation: allocatedReservation,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async updateBookCopy(schoolId, id, data) {
-    const [result] = await pool.query(
-      `UPDATE lib_book_copies
-       SET library_id = ?,
-           rack_shelf_id = ?,
-           rfid_epc = ?,
-           copy_condition = ?,
-           availability_status = ?,
-           is_reference_only = ?,
-           purchase_price = ?,
-           status = ?
-       WHERE id = ? AND school_id = ?`,
-      [
-        Number(data.library_id),
-        data.rack_shelf_id ? Number(data.rack_shelf_id) : null,
-        data.rfid_epc || null,
-        data.copy_condition || 'GOOD',
-        data.availability_status || 'AVAILABLE',
-        data.is_reference_only ?? data.is_reference_copy ? 1 : 0,
-        data.purchase_price ?? data.cost_price ? Number(data.purchase_price ?? data.cost_price) : 0,
-        data.status !== undefined ? Number(data.status) : 1,
-        Number(id),
-        Number(schoolId),
-      ]
-    );
-    return result.affectedRows > 0;
+    const LibraryCirculationModel = require('./libraryCirculation.model');
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [[existing]] = await conn.query(
+        `SELECT id, book_id, library_id, branch_id, accession_no, availability_status
+         FROM lib_book_copies
+         WHERE id = ? AND school_id = ? FOR UPDATE`,
+        [Number(id), Number(schoolId)]
+      );
+      if (!existing) {
+        await conn.rollback();
+        return { updated: false, allocated_reservation: null };
+      }
+
+      const nextLibraryId = Number(data.library_id || existing.library_id);
+      const nextAvailability = data.availability_status || 'AVAILABLE';
+      const nextIsRef = data.is_reference_only ?? data.is_reference_copy ? 1 : 0;
+      const nextStatus = data.status !== undefined ? Number(data.status) : 1;
+
+      const [result] = await conn.query(
+        `UPDATE lib_book_copies
+         SET library_id = ?,
+             rack_shelf_id = ?,
+             rfid_epc = ?,
+             copy_condition = ?,
+             availability_status = ?,
+             is_reference_only = ?,
+             purchase_price = ?,
+             status = ?
+         WHERE id = ? AND school_id = ?`,
+        [
+          nextLibraryId,
+          data.rack_shelf_id ? Number(data.rack_shelf_id) : null,
+          data.rfid_epc || null,
+          data.copy_condition || 'GOOD',
+          nextAvailability,
+          nextIsRef,
+          data.purchase_price ?? data.cost_price ? Number(data.purchase_price ?? data.cost_price) : 0,
+          nextStatus,
+          Number(id),
+          Number(schoolId),
+        ]
+      );
+
+      let allocatedReservation = null;
+      if (
+        result.affectedRows > 0 &&
+        nextStatus === 1 &&
+        nextAvailability === 'AVAILABLE' &&
+        nextIsRef === 0
+      ) {
+        const alloc = await LibraryCirculationModel.allocateCopyToNextQueuedReservation(
+          conn,
+          schoolId,
+          {
+            id: existing.id,
+            book_id: existing.book_id,
+            library_id: nextLibraryId,
+            branch_id: data.branch_id ? Number(data.branch_id) : existing.branch_id,
+            accession_no: existing.accession_no,
+            availability_status: 'AVAILABLE',
+            is_reference_only: 0,
+          }
+        );
+        if (alloc.allocated) {
+          allocatedReservation = alloc;
+        }
+      }
+
+      await conn.commit();
+      return {
+        updated: result.affectedRows > 0,
+        allocated_reservation: allocatedReservation,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async deleteBookCopy(schoolId, id) {

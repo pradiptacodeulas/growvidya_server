@@ -81,6 +81,8 @@ router.put('/circulations/:id/return', rbacMiddleware('library/circulation', 'ed
 
 router.get('/reservations', rbacMiddleware(['library/reservations', 'library/circulation'], 'view'), AdminLibraryController.getReservations);
 router.post('/reservations', rbacMiddleware('library/reservations', 'add'), AdminLibraryController.createReservation);
+router.put('/reservations/:id/allocate', rbacMiddleware('library/reservations', 'edit'), AdminLibraryController.allocateReservation);
+router.post('/reservations/:id/fulfill', rbacMiddleware(['library/reservations', 'library/circulation'], 'add'), AdminLibraryController.fulfillReservation);
 router.put('/reservations/:id/cancel', rbacMiddleware('library/reservations', 'edit'), AdminLibraryController.cancelReservation);
 
 // 7. Fines, No-Dues Clearance, Stock Audits & Overview Reports

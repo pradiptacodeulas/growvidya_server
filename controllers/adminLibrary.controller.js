@@ -419,11 +419,14 @@ class AdminLibraryController {
     try {
       const scope = DataScope.getDataScope(req);
       const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      const id = await LibraryCatalogModel.createBookCopy(scope.schoolId, {
+      const result = await LibraryCatalogModel.createBookCopy(scope.schoolId, {
         ...req.body,
         branch_id: resolvedBranchId,
       });
-      return ApiResponse.success(res, 'Physical book copy accessioned.', { id }, 201);
+      const msg = result.allocated_reservation
+        ? `Physical book copy (${result.accession_no}) accessioned and auto-allocated to reservation ${result.allocated_reservation.reservation_no} (READY FOR PICKUP).`
+        : 'Physical book copy accessioned.';
+      return ApiResponse.success(res, msg, result, 201);
     } catch (err) {
       next(err);
     }
@@ -433,11 +436,14 @@ class AdminLibraryController {
     try {
       const scope = DataScope.getDataScope(req);
       const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      await LibraryCatalogModel.updateBookCopy(scope.schoolId, req.params.id, {
+      const result = await LibraryCatalogModel.updateBookCopy(scope.schoolId, req.params.id, {
         ...req.body,
         branch_id: resolvedBranchId,
       });
-      return ApiResponse.success(res, 'Physical book copy updated.');
+      const msg = result.allocated_reservation
+        ? `Physical book copy updated and auto-allocated to reservation ${result.allocated_reservation.reservation_no} (READY FOR PICKUP).`
+        : 'Physical book copy updated.';
+      return ApiResponse.success(res, msg, result);
     } catch (err) {
       next(err);
     }
@@ -526,9 +532,13 @@ class AdminLibraryController {
         branch_id: resolvedBranchId,
         received_by: scope.userId,
       });
+      const allocSuffix =
+        result.reservations_allocated > 0
+          ? ` ${result.reservations_allocated} queued reservation(s) promoted to READY FOR PICKUP.`
+          : '';
       return ApiResponse.success(
         res,
-        `Acquisition recorded (${result.copies_generated} physical copies auto-accessioned).`,
+        `Acquisition recorded (${result.copies_generated} physical copies auto-accessioned).${allocSuffix}`,
         result,
         201
       );
@@ -687,7 +697,47 @@ class AdminLibraryController {
         ...req.body,
         branch_id: resolvedBranchId,
       });
-      return ApiResponse.success(res, 'Book reservation queued.', result, 201);
+      const msg =
+        result.reservation_status === 'READY_FOR_PICKUP'
+          ? `Book copy (${result.allocated_accession_no}) allocated — reservation ${result.reservation_no} is READY FOR PICKUP.`
+          : `Book reservation queued at position #${result.queue_position}.`;
+      return ApiResponse.success(res, msg, result, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async allocateReservation(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const result = await LibraryCirculationModel.allocateAvailableCopyToReservation(
+        scope.schoolId,
+        req.params.id
+      );
+      return ApiResponse.success(
+        res,
+        `Copy ${result.allocated_accession_no || ''} allocated — reservation is READY FOR PICKUP.`,
+        result
+      );
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async fulfillReservation(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const result = await LibraryCirculationModel.fulfillReservation(scope.schoolId, req.params.id, {
+        issued_by: scope.userId,
+        due_date: req.body?.due_date || null,
+        remarks: req.body?.remarks || null,
+      });
+      return ApiResponse.success(
+        res,
+        `Reservation ${result.reservation_no} fulfilled! Loan voucher: ${result.circulation_no}.`,
+        result,
+        201
+      );
     } catch (err) {
       next(err);
     }
@@ -696,8 +746,11 @@ class AdminLibraryController {
   static async cancelReservation(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);
-      await LibraryCirculationModel.cancelReservation(scope.schoolId, req.params.id);
-      return ApiResponse.success(res, 'Reservation cancelled.');
+      const result = await LibraryCirculationModel.cancelReservation(scope.schoolId, req.params.id);
+      const msg = result?.reassigned_reservation
+        ? `Reservation cancelled and held copy auto-allocated to next queued reservation (${result.reassigned_reservation.reservation_no}).`
+        : 'Reservation cancelled.';
+      return ApiResponse.success(res, msg, result);
     } catch (err) {
       next(err);
     }

@@ -782,28 +782,6 @@ class LibraryCirculationModel {
       } else if (returnCondition === 'DAMAGED') {
         nextAvailability = 'UNDER_REPAIR';
         nextCondition = 'DAMAGED';
-      } else {
-        const [[nextRes]] = await conn.query(
-          `SELECT id, member_id FROM lib_reservations
-           WHERE school_id = ? AND book_id = ? AND reservation_status = 'QUEUED'
-           ORDER BY queue_position ASC, id ASC
-           LIMIT 1 FOR UPDATE`,
-          [Number(schoolId), circ.book_id]
-        );
-        if (nextRes) {
-          const holdHours = Number(settings?.reservation_hold_hours || 48);
-          await conn.query(
-            `UPDATE lib_reservations
-             SET reservation_status = 'READY_FOR_PICKUP',
-                 assigned_copy_id = ?,
-                 ready_at = NOW(),
-                 hold_expires_at = DATE_ADD(NOW(), INTERVAL ? HOUR)
-             WHERE id = ?`,
-            [circ.copy_id, holdHours, nextRes.id]
-          );
-          nextAvailability = 'RESERVED_HOLD';
-          promotedReservationId = nextRes.id;
-        }
       }
 
       await conn.query(
@@ -812,6 +790,26 @@ class LibraryCirculationModel {
          WHERE id = ? AND school_id = ?`,
         [nextAvailability, nextCondition, circ.copy_id, Number(schoolId)]
       );
+
+      if (nextAvailability === 'AVAILABLE') {
+        const [[copyMeta]] = await conn.query(
+          `SELECT id, book_id, library_id, branch_id, accession_no, availability_status, is_reference_only
+           FROM lib_book_copies
+           WHERE id = ? AND school_id = ? LIMIT 1`,
+          [circ.copy_id, Number(schoolId)]
+        );
+        if (copyMeta) {
+          const alloc = await LibraryCirculationModel.allocateCopyToNextQueuedReservation(
+            conn,
+            schoolId,
+            copyMeta
+          );
+          if (alloc.allocated) {
+            nextAvailability = 'RESERVED_HOLD';
+            promotedReservationId = alloc.reservation_id;
+          }
+        }
+      }
 
       await conn.commit();
       return {
@@ -834,6 +832,84 @@ class LibraryCirculationModel {
   // =========================================================
   // 3. RESERVATIONS HOLD QUEUE (lib_reservations)
   // =========================================================
+
+  /**
+   * Shared transactional helper: given an AVAILABLE non-reference physical copy,
+   * allocate it to the next FIFO QUEUED reservation for the same book (preferring same library).
+   */
+  static async allocateCopyToNextQueuedReservation(conn, schoolId, copy) {
+    if (!copy || !copy.id || !copy.book_id) return { allocated: false };
+    if (copy.availability_status && copy.availability_status !== 'AVAILABLE') {
+      return { allocated: false };
+    }
+    if (Number(copy.is_reference_only) === 1) {
+      return { allocated: false };
+    }
+
+    const [[bookRow]] = await conn.query(
+      `SELECT id, resource_type FROM lib_books WHERE id = ? AND school_id = ? LIMIT 1`,
+      [Number(copy.book_id), Number(schoolId)]
+    );
+    if (!bookRow || bookRow.resource_type === 'REFERENCE_ONLY') {
+      return { allocated: false };
+    }
+
+    const params = [Number(schoolId), Number(copy.book_id)];
+    let branchSql = '';
+    if (copy.branch_id) {
+      branchSql = ' AND (r.branch_id = ? OR r.branch_id IS NULL)';
+      params.push(Number(copy.branch_id));
+    }
+    params.push(Number(copy.library_id || 0));
+
+    const [[nextRes]] = await conn.query(
+      `SELECT r.id, r.reservation_no, r.member_id, r.library_id, r.queue_position
+       FROM lib_reservations r
+       WHERE r.school_id = ?
+         AND r.book_id = ?
+         AND r.reservation_status = 'QUEUED'
+         AND r.status != 4
+         ${branchSql}
+       ORDER BY (r.library_id = ?) DESC, r.queue_position ASC, r.id ASC
+       LIMIT 1 FOR UPDATE`,
+      params
+    );
+
+    if (!nextRes) {
+      return { allocated: false };
+    }
+
+    const settings = await LibrarySettingModel.getSettings(schoolId, conn);
+    const holdHours = Number(settings?.reservation_hold_hours || 48);
+
+    await conn.query(
+      `UPDATE lib_reservations
+       SET reservation_status = 'READY_FOR_PICKUP',
+           assigned_copy_id = ?,
+           ready_at = NOW(),
+           hold_expires_at = DATE_ADD(NOW(), INTERVAL ? HOUR)
+       WHERE id = ? AND school_id = ?`,
+      [Number(copy.id), holdHours, nextRes.id, Number(schoolId)]
+    );
+
+    await conn.query(
+      `UPDATE lib_book_copies
+       SET availability_status = 'RESERVED_HOLD'
+       WHERE id = ? AND school_id = ?`,
+      [Number(copy.id), Number(schoolId)]
+    );
+
+    return {
+      allocated: true,
+      reservation_id: nextRes.id,
+      reservation_no: nextRes.reservation_no,
+      member_id: nextRes.member_id,
+      copy_id: Number(copy.id),
+      accession_no: copy.accession_no || null,
+      hold_hours: holdHours,
+    };
+  }
+
   static async getReservations(schoolId, { branchId = null, memberId = null, status = null } = {}) {
     const params = [Number(schoolId)];
     let filterSql = '';
@@ -860,7 +936,16 @@ class LibraryCirculationModel {
                 WHEN m.member_type = 'STUDENT' THEN CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))
                 WHEN m.member_type = 'TEACHER' THEN CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))
                 ELSE CONCAT(COALESCE(um.first_name, ''), ' ', COALESCE(um.last_name, ''))
-              END AS member_name
+              END AS member_name,
+              (SELECT COUNT(*)
+               FROM lib_book_copies bc_av
+               WHERE bc_av.school_id = r.school_id
+                 AND bc_av.book_id = r.book_id
+                 AND bc_av.availability_status = 'AVAILABLE'
+                 AND bc_av.is_reference_only = 0
+                 AND bc_av.status = 1
+                 AND (r.branch_id IS NULL OR bc_av.branch_id = r.branch_id OR bc_av.branch_id IS NULL)
+              ) AS available_copies_count
        FROM lib_reservations r
        INNER JOIN lib_books bk ON r.book_id = bk.id
        INNER JOIN lib_libraries l ON r.library_id = l.id
@@ -877,59 +962,291 @@ class LibraryCirculationModel {
   }
 
   static async createReservation(schoolId, data) {
-    const [[member]] = await pool.query(
-      `SELECT m.*, p.max_active_reservations
-       FROM lib_members m
-       INNER JOIN lib_member_policies p ON m.policy_id = p.id
-       WHERE m.id = ? AND m.school_id = ?`,
-      [Number(data.member_id), Number(schoolId)]
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [[member]] = await conn.query(
+        `SELECT m.*, p.max_active_reservations
+         FROM lib_members m
+         INNER JOIN lib_member_policies p ON m.policy_id = p.id
+         WHERE m.id = ? AND m.school_id = ? FOR UPDATE`,
+        [Number(data.member_id), Number(schoolId)]
+      );
+      if (!member) throw createValidationError('Library member not found.', 404);
+      if (member.membership_status !== 'ACTIVE') {
+        throw createValidationError('Only ACTIVE library members can reserve books.');
+      }
+
+      const [[activeResCount]] = await conn.query(
+        `SELECT COUNT(*) AS cnt FROM lib_reservations
+         WHERE school_id = ? AND member_id = ? AND reservation_status IN ('QUEUED', 'READY_FOR_PICKUP') AND status != 4`,
+        [Number(schoolId), member.id]
+      );
+      if (Number(activeResCount?.cnt || 0) >= Number(member.max_active_reservations)) {
+        throw createValidationError(`Maximum active reservations limit (${member.max_active_reservations}) reached.`);
+      }
+
+      const resolvedBranchId = Number(data.branch_id || member.branch_id || 1);
+      const bookId = Number(data.book_id);
+      const libraryId = Number(data.library_id);
+
+      const [[queuePosRow]] = await conn.query(
+        `SELECT COALESCE(MAX(queue_position), 0) + 1 AS next_pos, COUNT(*) AS queued_cnt
+         FROM lib_reservations
+         WHERE school_id = ? AND book_id = ? AND reservation_status = 'QUEUED' AND status != 4 FOR UPDATE`,
+        [Number(schoolId), bookId]
+      );
+      const nextPos = Number(queuePosRow?.next_pos || 1);
+      const existingQueuedCount = Number(queuePosRow?.queued_cnt || 0);
+
+      const reservationNo = await LibrarySettingModel.generateVoucherNumber(
+        schoolId,
+        'lib_reservations',
+        'reservation_no',
+        'res_prefix',
+        'RES',
+        conn
+      );
+
+      // If no one is currently waiting ahead in the queue, check if an AVAILABLE non-reference copy exists right now
+      let allocatedCopy = null;
+      if (existingQueuedCount === 0) {
+        const [[availCopy]] = await conn.query(
+          `SELECT bc.id, bc.accession_no, bc.library_id, bc.branch_id
+           FROM lib_book_copies bc
+           INNER JOIN lib_books bk ON bc.book_id = bk.id
+           WHERE bc.school_id = ?
+             AND bc.book_id = ?
+             AND bc.availability_status = 'AVAILABLE'
+             AND bc.is_reference_only = 0
+             AND bk.resource_type != 'REFERENCE_ONLY'
+             AND bc.status = 1
+             AND (bc.branch_id = ? OR bc.branch_id IS NULL)
+           ORDER BY (bc.library_id = ?) DESC, bc.id ASC
+           LIMIT 1 FOR UPDATE`,
+          [Number(schoolId), bookId, resolvedBranchId, libraryId]
+        );
+        if (availCopy) {
+          allocatedCopy = availCopy;
+        }
+      }
+
+      let finalStatus = 'QUEUED';
+      let assignedCopyId = null;
+      let holdHours = null;
+
+      if (allocatedCopy) {
+        const settings = await LibrarySettingModel.getSettings(schoolId, conn);
+        holdHours = Number(settings?.reservation_hold_hours || 48);
+        finalStatus = 'READY_FOR_PICKUP';
+        assignedCopyId = allocatedCopy.id;
+
+        const [result] = await conn.query(
+          `INSERT INTO lib_reservations
+            (school_id, branch_id, library_id, reservation_no, book_id, member_id,
+             assigned_copy_id, queue_position, ready_at, hold_expires_at,
+             reservation_status, remarks, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), DATE_ADD(NOW(), INTERVAL ? HOUR), 'READY_FOR_PICKUP', ?, 1)`,
+          [
+            Number(schoolId),
+            resolvedBranchId,
+            libraryId,
+            reservationNo,
+            bookId,
+            member.id,
+            assignedCopyId,
+            nextPos,
+            holdHours,
+            data.notes || data.remarks || null,
+          ]
+        );
+
+        await conn.query(
+          `UPDATE lib_book_copies SET availability_status = 'RESERVED_HOLD' WHERE id = ? AND school_id = ?`,
+          [assignedCopyId, Number(schoolId)]
+        );
+
+        await conn.commit();
+        return {
+          id: result.insertId,
+          reservation_no: reservationNo,
+          queue_position: nextPos,
+          reservation_status: finalStatus,
+          assigned_copy_id: assignedCopyId,
+          allocated_accession_no: allocatedCopy.accession_no,
+        };
+      }
+
+      const [result] = await conn.query(
+        `INSERT INTO lib_reservations
+          (school_id, branch_id, library_id, reservation_no, book_id, member_id,
+           queue_position, reservation_status, remarks, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, 1)`,
+        [
+          Number(schoolId),
+          resolvedBranchId,
+          libraryId,
+          reservationNo,
+          bookId,
+          member.id,
+          nextPos,
+          data.notes || data.remarks || null,
+        ]
+      );
+
+      await conn.commit();
+      return {
+        id: result.insertId,
+        reservation_no: reservationNo,
+        queue_position: nextPos,
+        reservation_status: 'QUEUED',
+        assigned_copy_id: null,
+        allocated_accession_no: null,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async allocateAvailableCopyToReservation(schoolId, reservationId) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [[resRow]] = await conn.query(
+        `SELECT * FROM lib_reservations WHERE id = ? AND school_id = ? AND status != 4 FOR UPDATE`,
+        [Number(reservationId), Number(schoolId)]
+      );
+      if (!resRow) throw createValidationError('Reservation not found.', 404);
+
+      if (resRow.reservation_status === 'READY_FOR_PICKUP' && resRow.assigned_copy_id) {
+        const [[cp]] = await conn.query(
+          `SELECT id, accession_no FROM lib_book_copies WHERE id = ? AND school_id = ? LIMIT 1`,
+          [resRow.assigned_copy_id, Number(schoolId)]
+        );
+        await conn.commit();
+        return {
+          id: resRow.id,
+          reservation_no: resRow.reservation_no,
+          reservation_status: 'READY_FOR_PICKUP',
+          assigned_copy_id: resRow.assigned_copy_id,
+          allocated_accession_no: cp?.accession_no || null,
+        };
+      }
+
+      if (resRow.reservation_status !== 'QUEUED') {
+        throw createValidationError(
+          `Cannot allocate a copy to a reservation with status ${resRow.reservation_status}.`
+        );
+      }
+
+      const copyParams = [Number(schoolId), Number(resRow.book_id)];
+      let branchSql = '';
+      if (resRow.branch_id) {
+        branchSql = ' AND (bc.branch_id = ? OR bc.branch_id IS NULL)';
+        copyParams.push(Number(resRow.branch_id));
+      }
+      copyParams.push(Number(resRow.library_id || 0));
+
+      const [[availCopy]] = await conn.query(
+        `SELECT bc.id, bc.accession_no, bc.library_id, bc.branch_id
+         FROM lib_book_copies bc
+         INNER JOIN lib_books bk ON bc.book_id = bk.id
+         WHERE bc.school_id = ?
+           AND bc.book_id = ?
+           AND bc.availability_status = 'AVAILABLE'
+           AND bc.is_reference_only = 0
+           AND bk.resource_type != 'REFERENCE_ONLY'
+           AND bc.status = 1
+           ${branchSql}
+         ORDER BY (bc.library_id = ?) DESC, bc.id ASC
+         LIMIT 1 FOR UPDATE`,
+        copyParams
+      );
+
+      if (!availCopy) {
+        throw createValidationError(
+          'No available physical copy found for this book right now. Add a new copy or return a borrowed copy first.'
+        );
+      }
+
+      const settings = await LibrarySettingModel.getSettings(schoolId, conn);
+      const holdHours = Number(settings?.reservation_hold_hours || 48);
+
+      await conn.query(
+        `UPDATE lib_reservations
+         SET reservation_status = 'READY_FOR_PICKUP',
+             assigned_copy_id = ?,
+             ready_at = NOW(),
+             hold_expires_at = DATE_ADD(NOW(), INTERVAL ? HOUR)
+         WHERE id = ? AND school_id = ?`,
+        [availCopy.id, holdHours, resRow.id, Number(schoolId)]
+      );
+
+      await conn.query(
+        `UPDATE lib_book_copies
+         SET availability_status = 'RESERVED_HOLD'
+         WHERE id = ? AND school_id = ?`,
+        [availCopy.id, Number(schoolId)]
+      );
+
+      await conn.commit();
+      return {
+        id: resRow.id,
+        reservation_no: resRow.reservation_no,
+        reservation_status: 'READY_FOR_PICKUP',
+        assigned_copy_id: availCopy.id,
+        allocated_accession_no: availCopy.accession_no,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async fulfillReservation(schoolId, reservationId, { issued_by = null, due_date = null, remarks = null } = {}) {
+    const [[resRow]] = await pool.query(
+      `SELECT * FROM lib_reservations WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [Number(reservationId), Number(schoolId)]
     );
-    if (!member) throw createValidationError('Library member not found.', 404);
-    if (member.membership_status !== 'ACTIVE') {
-      throw createValidationError('Only ACTIVE library members can reserve books.');
+    if (!resRow) throw createValidationError('Reservation not found.', 404);
+
+    if (!['QUEUED', 'READY_FOR_PICKUP'].includes(resRow.reservation_status)) {
+      throw createValidationError(
+        `Cannot fulfill a reservation with status ${resRow.reservation_status}.`
+      );
     }
 
-    const [[activeResCount]] = await pool.query(
-      `SELECT COUNT(*) AS cnt FROM lib_reservations
-       WHERE school_id = ? AND member_id = ? AND reservation_status IN ('QUEUED', 'READY_FOR_PICKUP')`,
-      [Number(schoolId), member.id]
-    );
-    if (Number(activeResCount?.cnt || 0) >= Number(member.max_active_reservations)) {
-      throw createValidationError(`Maximum active reservations limit (${member.max_active_reservations}) reached.`);
+    let copyId = resRow.assigned_copy_id;
+    if (resRow.reservation_status === 'QUEUED' || !copyId) {
+      const allocated = await LibraryCirculationModel.allocateAvailableCopyToReservation(
+        schoolId,
+        reservationId
+      );
+      copyId = allocated.assigned_copy_id;
     }
 
-    const [[queuePosRow]] = await pool.query(
-      `SELECT COALESCE(MAX(queue_position), 0) + 1 AS next_pos
-       FROM lib_reservations
-       WHERE school_id = ? AND book_id = ? AND reservation_status = 'QUEUED'`,
-      [Number(schoolId), Number(data.book_id)]
-    );
+    const loanResult = await LibraryCirculationModel.issueBook(schoolId, {
+      branch_id: resRow.branch_id,
+      member_id: resRow.member_id,
+      copy_id: copyId,
+      due_date: due_date || undefined,
+      issued_by: issued_by || null,
+      remarks: remarks || `Fulfilled reservation ${resRow.reservation_no}`,
+    });
 
-    const reservationNo = await LibrarySettingModel.generateVoucherNumber(
-      schoolId,
-      'lib_reservations',
-      'reservation_no',
-      'res_prefix',
-      'RES'
-    );
-
-    const [result] = await pool.query(
-      `INSERT INTO lib_reservations
-        (school_id, branch_id, library_id, reservation_no, book_id, member_id,
-         queue_position, reservation_status, remarks, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, 1)`,
-      [
-        Number(schoolId),
-        Number(data.branch_id || member.branch_id || 1),
-        Number(data.library_id),
-        reservationNo,
-        Number(data.book_id),
-        member.id,
-        Number(queuePosRow?.next_pos || 1),
-        data.notes || data.remarks || null,
-      ]
-    );
-    return { id: result.insertId, reservation_no: reservationNo, queue_position: Number(queuePosRow?.next_pos || 1) };
+    return {
+      reservation_id: resRow.id,
+      reservation_no: resRow.reservation_no,
+      reservation_status: 'FULFILLED',
+      ...loanResult,
+    };
   }
 
   static async cancelReservation(schoolId, id) {
@@ -947,15 +1264,34 @@ class LibraryCirculationModel {
         [Number(id), Number(schoolId)]
       );
 
+      let reassigned = null;
       if (resRow.assigned_copy_id && resRow.reservation_status === 'READY_FOR_PICKUP') {
-        await conn.query(
-          `UPDATE lib_book_copies SET availability_status = 'AVAILABLE' WHERE id = ? AND school_id = ? AND availability_status = 'RESERVED_HOLD'`,
+        const [releaseRes] = await conn.query(
+          `UPDATE lib_book_copies SET availability_status = 'AVAILABLE'
+           WHERE id = ? AND school_id = ? AND availability_status = 'RESERVED_HOLD'`,
           [resRow.assigned_copy_id, Number(schoolId)]
         );
+        if (releaseRes.affectedRows > 0) {
+          const [[releasedCopy]] = await conn.query(
+            `SELECT id, book_id, library_id, branch_id, accession_no, availability_status, is_reference_only
+             FROM lib_book_copies WHERE id = ? AND school_id = ? LIMIT 1`,
+            [resRow.assigned_copy_id, Number(schoolId)]
+          );
+          if (releasedCopy) {
+            const alloc = await LibraryCirculationModel.allocateCopyToNextQueuedReservation(
+              conn,
+              schoolId,
+              releasedCopy
+            );
+            if (alloc.allocated) {
+              reassigned = alloc;
+            }
+          }
+        }
       }
 
       await conn.commit();
-      return true;
+      return { cancelled: true, reassigned_reservation: reassigned };
     } catch (err) {
       await conn.rollback();
       throw err;
