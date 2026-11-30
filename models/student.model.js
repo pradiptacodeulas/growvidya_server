@@ -3365,18 +3365,32 @@ class StudentModel {
               [studentId, schoolId]
             ).catch(() => {});
 
-            // Migrate student push tokens and chat messages to newStudentId
+            // Migrate student push tokens, chat messages, and library membership to newStudentId
             await connection.query(
-              `UPDATE user_device_tokens SET user_id = ? WHERE user_id = ? AND role = 'student' AND school_id = ?`,
+              `UPDATE user_device_tokens
+               SET user_id = ?, branch_id = COALESCE(?, branch_id)
+               WHERE user_id = ? AND role = 'student' AND school_id = ?`,
+              [newStudentId, effectiveBranchId, studentId, schoolId]
+            ).catch(() => {});
+            await connection.query(
+              `UPDATE message SET sender = ? WHERE sender = ? AND sender_role = 'student' AND school_id = ?`,
               [newStudentId, studentId, schoolId]
             ).catch(() => {});
             await connection.query(
-              `UPDATE message SET sender_id = ? WHERE sender_id = ? AND sender_role = 'student' AND school_id = ?`,
+              `UPDATE message SET reciver = ? WHERE reciver = ? AND receiver_role = 'student' AND school_id = ?`,
               [newStudentId, studentId, schoolId]
             ).catch(() => {});
             await connection.query(
-              `UPDATE message SET receiver_id = ? WHERE receiver_id = ? AND receiver_role = 'student' AND school_id = ?`,
-              [newStudentId, studentId, schoolId]
+              `UPDATE lib_members
+               SET student_id = ?, branch_id = COALESCE(?, branch_id)
+               WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4
+                 AND NOT EXISTS (
+                   SELECT 1 FROM (
+                     SELECT id FROM lib_members
+                     WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4
+                   ) AS existing_lm
+                 )`,
+              [newStudentId, effectiveBranchId, studentId, schoolId, newStudentId, schoolId]
             ).catch(() => {});
 
             // Auto-allocate active fee structures for the target class, academic year, and validated branch_id

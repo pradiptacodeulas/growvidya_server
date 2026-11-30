@@ -23,6 +23,12 @@ const isAssignmentExpired = (dueDateStr) => {
   return !isNaN(deadline.getTime()) && Date.now() > deadline.getTime();
 };
 
+const sanitizeStudentProfile = (student) => {
+  if (!student) return null;
+  const { password: _, passcode: __, otp: ___, otp_expires_at: ____, ...safeStudent } = student;
+  return safeStudent;
+};
+
 class StudentPortalController {
   static getStudentId(req) {
     return req.user?.studentId || req.user?.userId || req.user?.id;
@@ -223,7 +229,7 @@ class StudentPortalController {
       }
 
       return ApiResponse.success(res, 'Student dashboard fetched successfully.', {
-        student,
+        student: sanitizeStudentProfile(student),
         metrics: {
           attendancePercentage,
           presentDays,
@@ -261,7 +267,11 @@ class StudentPortalController {
         return ApiResponse.error(res, 'Student profile not found.', null, 404);
       }
 
-      return ApiResponse.success(res, 'Student profile fetched successfully.', student);
+      return ApiResponse.success(
+        res,
+        'Student profile fetched successfully.',
+        sanitizeStudentProfile(student)
+      );
     } catch (error) {
       next(error);
     }
@@ -290,7 +300,11 @@ class StudentPortalController {
         allowedUpdates
       );
 
-      return ApiResponse.success(res, 'Profile updated successfully.', updated);
+      return ApiResponse.success(
+        res,
+        'Profile updated successfully.',
+        sanitizeStudentProfile(updated)
+      );
     } catch (error) {
       next(error);
     }

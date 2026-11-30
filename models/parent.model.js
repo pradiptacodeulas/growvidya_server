@@ -712,6 +712,7 @@ class ParentModel {
         CONCAT(s.first_name, ' ', s.last_name) AS full_name,
         cm.class_name,
         sec.section_name,
+        ay.academic_year AS academic_year_name,
         g.gender AS gender_name,
         COALESCE(bg.blood_group, s.blood_group) AS blood_group_name,
         COALESCE(r.religion, s.religion) AS religion_name,
@@ -728,6 +729,7 @@ class ParentModel {
       FROM student_master s
       LEFT JOIN class_master cm ON s.class = cm.id
       LEFT JOIN section_master sec ON s.section = sec.id
+      LEFT JOIN academic_year_master ay ON s.academic_year = ay.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN blood_group_master bg ON (s.blood_group = bg.id OR s.blood_group = bg.blood_group)
       LEFT JOIN religion_master r ON (s.religion = r.id OR s.religion = r.religion)

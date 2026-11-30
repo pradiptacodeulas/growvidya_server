@@ -5,6 +5,7 @@ const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
+const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 /**
  * Generate all common Date of Birth string representations.
@@ -130,6 +131,7 @@ class StudentAuthController {
          s.admission_number = ? OR 
          s.email_address = ?
        ) AND s.status = 1
+       ORDER BY s.id DESC
        LIMIT 1`,
       [cleanIdent, cleanIdent]
     );
@@ -487,18 +489,13 @@ class StudentAuthController {
       }
 
       const StudentModel = require('../models/student.model');
-      let student = await StudentModel.getById(studentId, schoolId);
-
-      // If the student was promoted to a new session record, seamlessly resolve their active record
-      if (student && Number(student.status) !== 1 && student.admission_number) {
-        const [activeRows] = await pool.query(
-          `SELECT id FROM student_master WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?)) AND status = 1 ORDER BY id DESC LIMIT 1`,
-          [schoolId, student.admission_number]
-        );
-        if (activeRows && activeRows.length > 0) {
-          student = await StudentModel.getById(activeRows[0].id, schoolId);
-        }
-      }
+      const resolved = await resolveActiveStudentRecord(
+        studentId,
+        schoolId,
+        req.user?.admissionNumber || req.user?.admission_number || null
+      );
+      const activeId = resolved.status === 'active' && resolved.student ? resolved.student.id : studentId;
+      const student = await StudentModel.getById(activeId, schoolId);
 
       if (!student || Number(student.status) !== 1) {
         return ApiResponse.error(res, 'Student account not found or is inactive.', null, 401);

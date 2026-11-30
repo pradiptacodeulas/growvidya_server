@@ -1,6 +1,7 @@
 const { verifyToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
+const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 /**
  * Universal Authentication Middleware
@@ -141,7 +142,54 @@ async function authMiddleware(req, res, next) {
         roleStr === 'teacher' ||
         req.user.portalType === 'TeacherPortal' ||
         Boolean(req.user.teacherId);
+      const isStudentUser =
+        roleStr === 'student' ||
+        req.user.portalType === 'StudentPortal' ||
+        Boolean(req.user.studentId);
       let userAssignedBranch = Number(req.user.branchId ?? req.user.branch_id) || null;
+
+      // For students, always resolve the live active student_master record so cross-year
+      // promotions (old id status=2 -> new id status=1) seamlessly remap the JWT without re-login.
+      if (isStudentUser && (req.user.studentId || req.user.userId || req.user.id)) {
+        const rawStudentId = req.user.studentId || req.user.userId || req.user.id;
+        const resolved = await resolveActiveStudentRecord(
+          rawStudentId,
+          req.user.schoolId,
+          req.user.admissionNumber || req.user.admission_number || null
+        );
+        if (resolved.status === 'not_found') {
+          return ApiResponse.error(res, 'Student account not found or has been removed.', null, 401);
+        }
+        if (resolved.status !== 'active' || !resolved.student) {
+          return ApiResponse.error(
+            res,
+            'Your student account is currently inactive. Please contact the school administrator.',
+            null,
+            403
+          );
+        }
+
+        const activeStudent = resolved.student;
+        req.user.id = activeStudent.id;
+        req.user.userId = activeStudent.id;
+        req.user.studentId = activeStudent.id;
+        req.user.schoolId = Number(activeStudent.school_id);
+        req.user.school_id = Number(activeStudent.school_id);
+        req.user.classId = activeStudent.class;
+        req.user.sectionId = activeStudent.section;
+        req.user.className = activeStudent.class_name || null;
+        req.user.sectionName = activeStudent.section_name || null;
+        req.user.firstName = activeStudent.first_name || '';
+        req.user.lastName = activeStudent.last_name || '';
+        req.user.fullName = `${activeStudent.first_name || ''} ${activeStudent.last_name || ''}`.trim();
+        req.user.admissionNumber = activeStudent.admission_number || null;
+        if (activeStudent.email_address) {
+          req.user.email = activeStudent.email_address;
+        }
+        if (activeStudent.branch_id) {
+          userAssignedBranch = Number(activeStudent.branch_id);
+        }
+      }
 
       // For teachers, always ensure teacher account is active and school_id/branch_id are synchronized with teacher_master
       if (isTeacherUser && (req.user.teacherId || req.user.id)) {

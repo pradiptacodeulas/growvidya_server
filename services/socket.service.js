@@ -4,6 +4,7 @@ const { pool } = require('../config/db.config');
 const SubscriptionModel = require('../models/subscription.model');
 const MessageModel = require('../models/message.model');
 const PushNotificationService = require('./pushNotification.service');
+const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 let io = null;
 
@@ -122,7 +123,7 @@ function initSocket(server, config = {}) {
       else if (rawRole.includes('student')) role = 'student';
       else role = 'admin';
 
-      const userId = Number(
+      let userId = Number(
         decoded.userId || decoded.teacherId || decoded.parentId || decoded.studentId || decoded.id
       );
 
@@ -148,15 +149,41 @@ function initSocket(server, config = {}) {
         return next(new Error('Subscription inactive: Real-time messaging is paused'));
       }
 
-      const branchId = Number(decoded.branchId || decoded.branch_id) || null;
+      let branchId = Number(decoded.branchId || decoded.branch_id) || null;
+      let email = decoded.email || decoded.email_address || '';
+      let name = `${decoded.firstName || decoded.first_name || ''} ${decoded.lastName || decoded.last_name || ''}`.trim();
+
+      // For students, remap promoted JWTs to the latest active student_master record
+      // so reconnecting Socket.IO joins the new active student room immediately.
+      if (role === 'student') {
+        const resolved = await resolveActiveStudentRecord(
+          decoded.studentId || userId,
+          schoolId,
+          decoded.admissionNumber || decoded.admission_number || null
+        );
+        if (resolved.status !== 'active' || !resolved.student) {
+          return next(new Error('Access denied: Student account is inactive or not found'));
+        }
+        userId = Number(resolved.student.id);
+        if (resolved.student.branch_id) {
+          branchId = Number(resolved.student.branch_id);
+        }
+        if (resolved.student.email_address) {
+          email = resolved.student.email_address;
+        }
+        const liveName = `${resolved.student.first_name || ''} ${resolved.student.last_name || ''}`.trim();
+        if (liveName) {
+          name = liveName;
+        }
+      }
 
       socket.user = {
         userId,
         role,
         schoolId,
         branchId,
-        email: decoded.email || decoded.email_address || '',
-        name: `${decoded.firstName || decoded.first_name || ''} ${decoded.lastName || decoded.last_name || ''}`.trim(),
+        email,
+        name,
       };
 
       next();
