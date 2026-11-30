@@ -1378,6 +1378,8 @@ class AdminExaminationModel {
         sm.roll_number AS roll_no,
         sm.first_name,
         sm.last_name,
+        sm.picture,
+        sm.section AS section_id,
         cm.class_name,
         sec.section_name,
         sub_master.subject_name
@@ -1410,8 +1412,8 @@ class AdminExaminationModel {
     }
     if (search && String(search).trim()) {
       const sp = `%${String(search).trim()}%`;
-      attQuery += ` AND (sm.first_name LIKE ? OR sm.last_name LIKE ? OR CONCAT(sm.first_name, ' ', sm.last_name) LIKE ? OR sm.admission_number LIKE ? OR sm.roll_number LIKE ?)`;
-      attParams.push(sp, sp, sp, sp, sp);
+      attQuery += ` AND (sm.first_name LIKE ? OR sm.last_name LIKE ? OR CONCAT(sm.first_name, ' ', sm.last_name) LIKE ? OR sm.admission_number LIKE ? OR sm.roll_number LIKE ? OR cm.class_name LIKE ? OR sec.section_name LIKE ?)`;
+      attParams.push(sp, sp, sp, sp, sp, sp, sp);
     }
     attQuery += ` ORDER BY sec.sort_order ASC, sec.section_name ASC, CAST(sm.roll_number AS UNSIGNED) ASC, sm.first_name ASC`;
     const [attRows] = await pool.query(attQuery, attParams);
@@ -1465,6 +1467,7 @@ class AdminExaminationModel {
           s.school_id,
           s.first_name,
           s.last_name,
+          s.picture,
           s.admission_number AS admission_no,
           s.roll_number AS roll_no,
           s.class AS class_id,
@@ -1557,7 +1560,7 @@ class AdminExaminationModel {
         });
       }
 
-      const studentMap = {};
+      const studentMap = new Map();
 
       attRows.forEach((row) => {
         if (row.subject_id && !subjectMap[row.subject_id]) {
@@ -1567,23 +1570,26 @@ class AdminExaminationModel {
           };
         }
 
-        if (!studentMap[row.student_id]) {
-          studentMap[row.student_id] = {
+        if (!studentMap.has(row.student_id)) {
+          studentMap.set(row.student_id, {
             student_id: row.student_id,
             admission_no: row.admission_no || '',
             roll_no: row.roll_no || '',
             first_name: row.first_name || '',
             last_name: row.last_name || '',
+            picture: row.picture || null,
             class_name: row.class_name || '',
+            section_id: row.section_id || null,
+            section_name: row.section_name || '',
             attendance_status: row.attendance_status,
             subjectAttendance: {},
-          };
+          });
         }
 
-        studentMap[row.student_id].subjectAttendance[row.subject_id] = row.attendance_status;
+        studentMap.get(row.student_id).subjectAttendance[row.subject_id] = row.attendance_status;
       });
 
-      const allStudents = Object.values(studentMap);
+      const allStudents = Array.from(studentMap.values());
       const total = allStudents.length;
       const numLimit = Math.max(1, Number(limit) || 10);
       const numPage = Math.max(1, Number(page) || 1);
