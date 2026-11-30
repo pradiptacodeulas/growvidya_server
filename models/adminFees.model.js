@@ -2128,6 +2128,10 @@ class AdminFeesModel {
         [newTotalPaid, newDueAmount, newStatus, invoiceId]
       );
 
+      if (paymentStatus !== 'Pending Verification') {
+        await this.syncLinkedLibraryFine(connection, schoolId, invoiceId, newTotalPaid);
+      }
+
       await connection.commit();
       return {
         paymentId,
@@ -2273,6 +2277,8 @@ class AdminFeesModel {
             [totalApproved, newDue, newInvoiceStatus, invoiceId]
           );
 
+          await this.syncLinkedLibraryFine(connection, schoolId, invoiceId, totalApproved);
+
           updatedInvoice = {
             id: invoiceId,
             paidAmount: totalApproved,
@@ -2293,6 +2299,51 @@ class AdminFeesModel {
       throw error;
     } finally {
       connection.release();
+    }
+  }
+
+  /**
+   * Keep any lib_fines record linked via fee_invoice_id in sync when a fee invoice
+   * is paid directly (Admin / Online) or approved via receipt verification.
+   */
+  static async syncLinkedLibraryFine(connection, schoolId, invoiceId, totalPaidAmount) {
+    if (!invoiceId || !schoolId) return;
+    try {
+      const [fineRows] = await connection.query(
+        `SELECT id, assessed_amount, waived_amount, paid_amount, fine_status
+         FROM lib_fines
+         WHERE fee_invoice_id = ? AND school_id = ? AND status != 4 AND fine_status != 'WAIVED'
+         FOR UPDATE`,
+        [Number(invoiceId), Number(schoolId)]
+      );
+      if (!fineRows || fineRows.length === 0) return;
+
+      for (const fine of fineRows) {
+        const assessed = Number(fine.assessed_amount || 0);
+        const waived = Number(fine.waived_amount || 0);
+        const maxPayable = Math.max(0, Number((assessed - waived).toFixed(2)));
+        const syncedPaid = Math.min(maxPayable, Math.max(0, Number(Number(totalPaidAmount || 0).toFixed(2))));
+
+        let syncedStatus = 'UNPAID';
+        if (syncedPaid + waived >= assessed - 0.009) {
+          syncedStatus = 'PAID';
+        } else if (syncedPaid > 0 || waived > 0) {
+          syncedStatus = 'PARTIAL';
+        }
+
+        await connection.query(
+          `UPDATE lib_fines
+           SET paid_amount = ?,
+               fine_status = ?
+           WHERE id = ? AND school_id = ?`,
+          [syncedPaid, syncedStatus, fine.id, Number(schoolId)]
+        );
+      }
+    } catch (err) {
+      if (err?.code === 'ER_NO_SUCH_TABLE') {
+        return;
+      }
+      throw err;
     }
   }
 }

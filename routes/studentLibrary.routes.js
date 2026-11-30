@@ -8,7 +8,5 @@ router.use(authenticateToken);
 router.use(rbacMiddleware(['Student', 'Parent', 'Admin', 'Super Admin']));
 
 router.get('/overview', StudentLibraryController.getMyLibraryOverview);
-router.put('/circulations/:id/renew', StudentLibraryController.selfRenewLoan);
-router.post('/reservations', StudentLibraryController.createReservation);
 
 module.exports = router;

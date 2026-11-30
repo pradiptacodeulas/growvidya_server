@@ -25,7 +25,8 @@ class LibraryFineAuditReportModel {
     const [rows] = await pool.query(
       `SELECT f.*,
               f.assessed_amount AS fine_amount,
-              c.loan_no AS circulation_no, c.due_date, c.returned_at AS return_date,
+              c.loan_no AS circulation_no, c.issued_at AS issue_date, c.due_date, c.returned_at AS return_date,
+              c.return_condition, c.loan_status, c.remarks AS circulation_remarks,
               bc.accession_no,
               bk.title AS book_title,
               m.library_card_no, m.member_type,
@@ -34,7 +35,8 @@ class LibraryFineAuditReportModel {
                 WHEN m.member_type = 'TEACHER' THEN CONCAT(COALESCE(tm.first_name, ''), ' ', COALESCE(tm.last_name, ''))
                 ELSE CONCAT(COALESCE(um.first_name, ''), ' ', COALESCE(um.last_name, ''))
               END AS member_name,
-              fi.invoice_no, fi.title AS invoice_title, fi.status AS invoice_status
+              fi.invoice_no, fi.title AS invoice_title, fi.status AS invoice_status,
+              fi.total_amount AS invoice_total_amount, fi.paid_amount AS invoice_paid_amount, fi.due_amount AS invoice_due_amount
        FROM lib_fines f
        INNER JOIN lib_circulations c ON f.circulation_id = c.id
        INNER JOIN lib_book_copies bc ON c.copy_id = bc.id

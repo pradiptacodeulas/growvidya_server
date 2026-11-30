@@ -1,7 +1,6 @@
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
 const StudentInventoryController = require('./studentInventory.controller');
-const LibraryCatalogModel = require('../models/libraryCatalog.model');
 const LibraryCirculationModel = require('../models/libraryCirculation.model');
 const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
 
@@ -23,16 +22,14 @@ class StudentLibraryController {
   static async getMyLibraryOverview(req, res, next) {
     try {
       const ctx = await StudentInventoryController.resolveStudentContext(req);
-      const member = await StudentLibraryController.getStudentMemberRecord(ctx.schoolId, ctx.studentId);
+      const isParentPortal = Boolean(
+        req.user?.portalType === 'ParentPortal' ||
+          req.user?.parentId ||
+          String(req.user?.roleName || '').toLowerCase() === 'parent'
+      );
 
-      const [libraries, categories, books, noDues] = await Promise.all([
-        LibraryCatalogModel.getLibraries(ctx.schoolId, ctx.branchId),
-        LibraryCatalogModel.getCategories(ctx.schoolId, ctx.branchId),
-        LibraryCatalogModel.getBooks(ctx.schoolId, {
-          branchId: ctx.branchId,
-          categoryId: req.query.category_id,
-          search: req.query.search,
-        }),
+      const [member, noDues] = await Promise.all([
+        StudentLibraryController.getStudentMemberRecord(ctx.schoolId, ctx.studentId),
         LibraryFineAuditReportModel.checkLibraryNoDues(ctx.schoolId, {
           memberType: 'STUDENT',
           memberRefId: ctx.studentId,
@@ -40,67 +37,29 @@ class StudentLibraryController {
       ]);
 
       let circulations = [];
-      let reservations = [];
       let fines = [];
 
       if (member) {
-        [circulations, reservations, fines] = await Promise.all([
+        [circulations, fines] = await Promise.all([
           LibraryCirculationModel.getCirculations(ctx.schoolId, { memberId: member.id }),
-          LibraryCirculationModel.getReservations(ctx.schoolId, { memberId: member.id }),
           LibraryFineAuditReportModel.getFines(ctx.schoolId, { memberId: member.id }),
         ]);
       }
 
+      const activeStatuses = new Set(['ISSUED', 'OVERDUE']);
+      const activeCirculations = circulations.filter((c) => activeStatuses.has(c.loan_status));
+      const historyCirculations = circulations.filter((c) => !activeStatuses.has(c.loan_status));
+
       return ApiResponse.success(res, 'Student library portal data loaded.', {
         studentId: ctx.studentId,
+        isParentPortal,
         member,
-        libraries,
-        categories,
-        books,
         circulations,
-        reservations,
+        activeCirculations,
+        historyCirculations,
         fines,
         noDues,
       });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async selfRenewLoan(req, res, next) {
-    try {
-      const ctx = await StudentInventoryController.resolveStudentContext(req);
-      const result = await LibraryCirculationModel.renewLoan(ctx.schoolId, req.params.id, {
-        renewedByUserId: null,
-        isSelfRenewal: true,
-        remarks: 'Student/Parent portal self-renewal',
-      });
-      return ApiResponse.success(res, 'Loan renewed successfully.', result);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async createReservation(req, res, next) {
-    try {
-      const ctx = await StudentInventoryController.resolveStudentContext(req);
-      const member = await StudentLibraryController.getStudentMemberRecord(ctx.schoolId, ctx.studentId);
-      if (!member) {
-        return ApiResponse.error(
-          res,
-          'Student does not have an active library card yet. Please contact the school Librarian.',
-          null,
-          400
-        );
-      }
-      const result = await LibraryCirculationModel.createReservation(ctx.schoolId, {
-        branch_id: member.branch_id,
-        library_id: req.body.library_id,
-        book_id: req.body.book_id,
-        member_id: member.id,
-        notes: req.body.notes,
-      });
-      return ApiResponse.success(res, 'Book reserved successfully.', result, 201);
     } catch (err) {
       next(err);
     }
