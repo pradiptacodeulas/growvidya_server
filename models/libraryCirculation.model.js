@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const LibrarySettingModel = require('./librarySetting.model');
+const LibraryFineAuditReportModel = require('./libraryFineAuditReport.model');
 
 const createValidationError = (message, statusCode = 400) => {
   const err = new Error(message);
@@ -702,44 +703,18 @@ class LibraryCirculationModel {
         let feeInvoiceId = null;
 
         if (circ.member_type === 'STUDENT' && circ.student_id && settings?.auto_create_student_fee_invoice) {
-          const [[stuRow]] = await conn.query(
-            `SELECT class, section FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
-            [circ.student_id, Number(schoolId)]
-          );
-          let ayId = circ.academic_year_id;
-          if (!ayId) {
-            const [[ayRow]] = await conn.query(
-              `SELECT id FROM academic_year_master WHERE school_id = ? AND status = 1 ORDER BY is_current DESC, id DESC LIMIT 1`,
-              [Number(schoolId)]
-            );
-            ayId = ayRow?.id || 1;
-          }
-          if (stuRow?.class) {
-            const invNo = `INV-LIB-${fineNo}`;
-            const [invRes] = await conn.query(
-              `INSERT INTO fee_invoices
-                (invoice_no, school_id, branch_id, student_id, class_id, section_id, academic_year_id, title,
-                 subtotal, concession_amount, late_fee_amount, total_amount, paid_amount, due_amount,
-                 issue_date, due_date, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, ?, 'unpaid')`,
-              [
-                invNo,
-                Number(schoolId),
-                circ.branch_id,
-                circ.student_id,
-                stuRow.class,
-                stuRow.section || null,
-                ayId,
-                `Library ${fineType === 'OVERDUE' ? 'Overdue' : fineType === 'LOST_BOOK' ? 'Lost Book' : 'Damage'} Fine (${circ.accession_no})`,
-                amount,
-                amount,
-                amount,
-                returnDateStr,
-                returnDateStr,
-              ]
-            );
-            feeInvoiceId = invRes.insertId;
-          }
+          feeInvoiceId = await LibraryFineAuditReportModel.createStudentFineInvoice(conn, {
+            schoolId,
+            branchId: circ.branch_id,
+            studentId: circ.student_id,
+            academicYearId: circ.academic_year_id,
+            fineNo,
+            fineType,
+            accessionNo: circ.accession_no,
+            amount,
+            issueDate: returnDateStr,
+            dueDate: returnDateStr,
+          });
         }
 
         const [fRes] = await conn.query(

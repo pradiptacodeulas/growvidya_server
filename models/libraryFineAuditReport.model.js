@@ -38,9 +38,9 @@ class LibraryFineAuditReportModel {
               fi.invoice_no, fi.title AS invoice_title, fi.status AS invoice_status,
               fi.total_amount AS invoice_total_amount, fi.paid_amount AS invoice_paid_amount, fi.due_amount AS invoice_due_amount
        FROM lib_fines f
-       INNER JOIN lib_circulations c ON f.circulation_id = c.id
-       INNER JOIN lib_book_copies bc ON c.copy_id = bc.id
-       INNER JOIN lib_books bk ON bc.book_id = bk.id
+       LEFT JOIN lib_circulations c ON f.circulation_id = c.id
+       LEFT JOIN lib_book_copies bc ON c.copy_id = bc.id
+       LEFT JOIN lib_books bk ON bc.book_id = bk.id
        INNER JOIN lib_members m ON f.member_id = m.id
        LEFT JOIN student_master sm ON m.student_id = sm.id
        LEFT JOIN teacher_master tm ON m.teacher_id = tm.id
@@ -51,6 +51,194 @@ class LibraryFineAuditReportModel {
       params
     );
     return rows;
+  }
+
+  static async createStudentFineInvoice(
+    conn,
+    {
+      schoolId,
+      branchId,
+      studentId,
+      academicYearId = null,
+      fineNo,
+      fineType,
+      accessionNo = null,
+      amount,
+      issueDate,
+      dueDate = null,
+    }
+  ) {
+    const [[stuRow]] = await conn.query(
+      `SELECT class, section FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
+      [Number(studentId), Number(schoolId)]
+    );
+    if (!stuRow?.class) return null;
+
+    let ayId = academicYearId ? Number(academicYearId) : null;
+    if (!ayId) {
+      const [[ayRow]] = await conn.query(
+        `SELECT id FROM academic_year_master WHERE school_id = ? AND status = 1 ORDER BY is_current DESC, id DESC LIMIT 1`,
+        [Number(schoolId)]
+      );
+      ayId = ayRow?.id || null;
+    }
+    if (!ayId) return null;
+
+    const [[libComp]] = await conn.query(
+      `SELECT id, name
+       FROM fee_components
+       WHERE school_id = ? AND status = 1
+         AND (UPPER(code) = 'LF' OR LOWER(name) LIKE '%library%')
+       ORDER BY (branch_id = ?) DESC, id ASC
+       LIMIT 1`,
+      [Number(schoolId), branchId ? Number(branchId) : 0]
+    );
+
+    const fineTypeLabel =
+      fineType === 'OVERDUE'
+        ? 'Overdue Fine'
+        : fineType === 'LOST_BOOK'
+        ? 'Lost Book Fine'
+        : 'Damage Fine';
+    const suffix = accessionNo ? ` (${accessionNo})` : '';
+    const invTitle = `Library ${fineTypeLabel}${suffix}`.slice(0, 150);
+    const componentName = (
+      libComp?.name ? `${libComp.name} - ${fineTypeLabel}${suffix}` : invTitle
+    ).slice(0, 150);
+
+    const invNo = `INV-LIB-${fineNo}`;
+    const finalDueDate = dueDate || issueDate;
+
+    const [invRes] = await conn.query(
+      `INSERT INTO fee_invoices
+        (invoice_no, school_id, branch_id, student_id, class_id, section_id, academic_year_id, title,
+         subtotal, concession_amount, late_fee_amount, total_amount, paid_amount, due_amount,
+         issue_date, due_date, status, allow_partial_payment)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, ?, 'Unpaid', 1)`,
+      [
+        invNo,
+        Number(schoolId),
+        branchId ? Number(branchId) : null,
+        Number(studentId),
+        stuRow.class,
+        stuRow.section || null,
+        ayId,
+        invTitle,
+        amount,
+        amount,
+        amount,
+        issueDate,
+        finalDueDate,
+      ]
+    );
+    const feeInvoiceId = invRes.insertId;
+
+    await conn.query(
+      `INSERT INTO fee_invoice_items (branch_id, invoice_id, fee_component_id, component_name, amount)
+       VALUES (?, ?, ?, ?, ?)`,
+      [branchId ? Number(branchId) : null, feeInvoiceId, libComp?.id || null, componentName, amount]
+    );
+
+    return feeInvoiceId;
+  }
+
+  static async createManualFine(schoolId, data) {
+    const memberId = Number(data.member_id);
+    const fineType = String(data.fine_type || '').toUpperCase();
+    const amount = Number(Number(data.amount).toFixed(2));
+    const allowedTypes = ['OVERDUE', 'DAMAGE', 'LOST_BOOK'];
+
+    if (!memberId) {
+      const err = new Error('Please select a library member.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!allowedTypes.includes(fineType)) {
+      const err = new Error('Please select a valid fine type.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      const err = new Error('Fine amount must be greater than zero.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [[member]] = await conn.query(
+        `SELECT id, branch_id, member_type, student_id
+         FROM lib_members
+         WHERE id = ? AND school_id = ? AND status != 4
+         LIMIT 1`,
+        [memberId, Number(schoolId)]
+      );
+      if (!member) {
+        const err = new Error('Library member not found.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const branchId = data.branch_id ? Number(data.branch_id) : member.branch_id;
+      const fineNo = await LibrarySettingModel.generateVoucherNumber(
+        schoolId,
+        'lib_fines',
+        'fine_no',
+        'fine_prefix',
+        'FINE',
+        conn
+      );
+
+      const now = new Date();
+      const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const dueDate = data.due_date || todayStr;
+
+      let feeInvoiceId = null;
+      if (member.member_type === 'STUDENT' && member.student_id) {
+        feeInvoiceId = await this.createStudentFineInvoice(conn, {
+          schoolId,
+          branchId,
+          studentId: member.student_id,
+          fineNo,
+          fineType,
+          amount,
+          issueDate: todayStr,
+          dueDate,
+        });
+      }
+
+      const [fRes] = await conn.query(
+        `INSERT INTO lib_fines
+          (school_id, branch_id, fine_no, circulation_id, member_id, fine_type,
+           overdue_days, assessed_amount, waived_amount, paid_amount, fine_status,
+           fee_invoice_id, remarks, status)
+         VALUES (?, ?, ?, NULL, ?, ?, 0, ?, 0, 0, 'UNPAID', ?, ?, 1)`,
+        [
+          Number(schoolId),
+          branchId,
+          fineNo,
+          member.id,
+          fineType,
+          amount,
+          feeInvoiceId,
+          data.remarks ? String(data.remarks).trim() : null,
+        ]
+      );
+
+      await conn.commit();
+      return {
+        id: fRes.insertId,
+        fine_no: fineNo,
+        fee_invoice_id: feeInvoiceId,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async settleOrWaiveFine(schoolId, fineId, data) {
@@ -102,7 +290,7 @@ class LibraryFineAuditReportModel {
 
         if (fine.fee_invoice_id && newStatus === 'WAIVED') {
           await conn.query(
-            `UPDATE fee_invoices SET concession_amount = subtotal, total_amount = 0, due_amount = 0, status = 'paid' WHERE id = ? AND school_id = ?`,
+            `UPDATE fee_invoices SET concession_amount = subtotal, total_amount = 0, due_amount = 0, status = 'Paid' WHERE id = ? AND school_id = ?`,
             [fine.fee_invoice_id, Number(schoolId)]
           );
         }
@@ -125,7 +313,7 @@ class LibraryFineAuditReportModel {
             `UPDATE fee_invoices
              SET paid_amount = ?,
                  due_amount = GREATEST(0, total_amount - ?),
-                 status = CASE WHEN total_amount - ? <= 0 THEN 'paid' ELSE 'partial' END
+                 status = CASE WHEN total_amount - ? <= 0 THEN 'Paid' ELSE 'Partial' END
              WHERE id = ? AND school_id = ?`,
             [newPaid, newPaid, newPaid, fine.fee_invoice_id, Number(schoolId)]
           );
@@ -187,9 +375,9 @@ class LibraryFineAuditReportModel {
               f.balance_amount AS balance_due,
               f.fine_status, bc.accession_no, bk.title AS book_title
        FROM lib_fines f
-       INNER JOIN lib_circulations c ON f.circulation_id = c.id
-       INNER JOIN lib_book_copies bc ON c.copy_id = bc.id
-       INNER JOIN lib_books bk ON bc.book_id = bk.id
+       LEFT JOIN lib_circulations c ON f.circulation_id = c.id
+       LEFT JOIN lib_book_copies bc ON c.copy_id = bc.id
+       LEFT JOIN lib_books bk ON bc.book_id = bk.id
        WHERE f.school_id = ? AND f.member_id = ? AND f.fine_status IN ('UNPAID', 'PARTIAL') AND f.status != 4`,
       [Number(schoolId), member.id]
     );

@@ -595,7 +595,7 @@ class LibrarySettingModel {
           school_id INT(11) NOT NULL,
           branch_id INT(11) NOT NULL,
           fine_no VARCHAR(50) NOT NULL,
-          circulation_id BIGINT(20) NOT NULL,
+          circulation_id BIGINT(20) DEFAULT NULL,
           member_id BIGINT(20) NOT NULL,
           fine_type ENUM('OVERDUE','DAMAGE','LOST_BOOK') NOT NULL DEFAULT 'OVERDUE',
           overdue_days INT(11) NOT NULL DEFAULT 0,

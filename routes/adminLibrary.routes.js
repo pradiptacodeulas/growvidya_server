@@ -87,6 +87,7 @@ router.put('/reservations/:id/cancel', rbacMiddleware('library/reservations', 'e
 
 // 7. Fines, No-Dues Clearance, Stock Audits & Overview Reports
 router.get('/fines', rbacMiddleware('library/fines', 'view'), AdminLibraryController.getFines);
+router.post('/fines', rbacMiddleware('library/fines', 'add'), AdminLibraryController.createManualFine);
 router.put('/fines/:id/settle', rbacMiddleware('library/fines', 'edit'), AdminLibraryController.settleOrWaiveFine);
 
 router.get('/no-dues', rbacMiddleware(['library/fines', 'library/circulation', 'certificate/certificatecreate'], 'view'), AdminLibraryController.checkNoDues);

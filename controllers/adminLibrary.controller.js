@@ -773,6 +773,19 @@ class AdminLibraryController {
     }
   }
 
+  static async createManualFine(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const result = await LibraryFineAuditReportModel.createManualFine(scope.schoolId, {
+        ...req.body,
+        branch_id: req.body.branch_id || scope.branchId,
+      });
+      return ApiResponse.success(res, 'Library fine added successfully.', result, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async settleOrWaiveFine(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);
