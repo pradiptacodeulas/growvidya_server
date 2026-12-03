@@ -329,16 +329,12 @@
 
           <div class="phones-group">
             <div class="phone-row">
-              <div class="phone-label">Student's Phone</div>
+              <div class="phone-label">{{primary_phone_label}}</div>
               <div class="field-colon">:</div>
               <div class="phone-value">{{member_phone}}</div>
             </div>
 
-            <div class="phone-row">
-              <div class="phone-label">Guardian's Phone</div>
-              <div class="field-colon">:</div>
-              <div class="phone-value">{{guardian_phone}}</div>
-            </div>
+            {{guardian_phone_row_html}}
           </div>
         </div>
 
@@ -347,7 +343,7 @@
           <div class="passport-photo-frame">{{photo_html}}</div>
 
           <div class="signatures-box">
-            <div class="signature-line">Signature of Student</div>
+            <div class="signature-line">{{signature_label}}</div>
             <div class="authority-label">Issuing Authority</div>
           </div>
         </div>

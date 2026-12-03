@@ -862,20 +862,22 @@ exports.createIssuedCertificate = async (req, res) => {
       );
     }
 
-    // Inventory No-Dues Clearance check when issuing a Transfer Certificate (TC)
-    try {
-      const [catRows] = await pool.query(
-        `SELECT category_name FROM certificate_category WHERE id = ? AND school_id = ? LIMIT 1`,
-        [certificate_category_id, schoolId]
-      );
-      const catName = String(catRows[0]?.category_name || '').toLowerCase();
-      if (catName.includes('transfer') || catName === 'tc' || catName.includes('leaving')) {
+    // Inventory & Library No-Dues Clearance check when issuing a Transfer Certificate (TC)
+    const [catRows] = await pool.query(
+      `SELECT category_name FROM certificate_category WHERE id = ? AND school_id = ? LIMIT 1`,
+      [certificate_category_id, schoolId]
+    );
+    const catName = String(catRows[0]?.category_name || '').trim().toLowerCase();
+    const isTransferCertificate = /\btc\b|t\.c\.|transfer|leaving/i.test(catName);
+
+    if (isTransferCertificate) {
+      try {
         const InventoryIssueModel = require('../models/inventoryIssue.model');
         const noDues = await InventoryIssueModel.checkNoDues(schoolId, {
           recipientType: 'STUDENT',
           recipientId: student_id,
         });
-        if (noDues.blockCertificateGeneration) {
+        if (noDues?.blockCertificateGeneration) {
           return ApiResponse.error(
             res,
             `Transfer Certificate blocked by Inventory No-Dues Policy: Student has ${noDues.unreturnedAssetsCount} unreturned asset(s) and ${noDues.unpaidInventoryInvoicesCount} unpaid inventory invoice(s). Please clear inventory dues first.`,
@@ -883,23 +885,35 @@ exports.createIssuedCertificate = async (req, res) => {
             400
           );
         }
+      } catch (invNdErr) {
+        console.warn('[Certificate Inventory No-Dues Check]:', invNdErr.message);
+      }
 
+      // Library No-Dues check fails CLOSED so unreturned books / unpaid fines cannot bypass TC clearance on DB errors
+      let libNoDues;
+      try {
         const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
-        const libNoDues = await LibraryFineAuditReportModel.checkLibraryNoDues(schoolId, {
+        libNoDues = await LibraryFineAuditReportModel.checkLibraryNoDues(schoolId, {
           memberType: 'STUDENT',
           memberRefId: student_id,
         });
-        if (libNoDues.blockCertificateGeneration) {
-          return ApiResponse.error(
-            res,
-            `Transfer Certificate blocked by Library No-Dues Policy: Student has ${libNoDues.unreturnedBooksCount} unreturned library book(s) and ${libNoDues.unpaidFinesCount} unpaid library fine(s) totaling ₹${libNoDues.unpaidFinesTotal}. Please clear library dues first.`,
-            libNoDues,
-            400
-          );
-        }
+      } catch (libNdErr) {
+        console.error('[Certificate Library No-Dues Check Failed]:', libNdErr.message);
+        return ApiResponse.error(
+          res,
+          'Unable to verify Library No-Dues clearance right now. Please try again.',
+          null,
+          503
+        );
       }
-    } catch (ndErr) {
-      console.warn('[Certificate No-Dues Check]:', ndErr.message);
+      if (libNoDues?.blockCertificateGeneration) {
+        return ApiResponse.error(
+          res,
+          `Transfer Certificate blocked by Library No-Dues Policy: Student has ${libNoDues.unreturnedBooksCount} unreturned library book(s) and ${libNoDues.unpaidFinesCount} unpaid library fine(s) totaling ₹${libNoDues.unpaidFinesTotal}. Please clear library dues first.`,
+          libNoDues,
+          400
+        );
+      }
     }
 
     // Check if certificate in same category is already issued to this student

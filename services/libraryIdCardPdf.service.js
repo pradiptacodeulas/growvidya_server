@@ -13,9 +13,14 @@ const escapeHtml = (val) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+const SAFE_DATA_URI_RE = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i;
+
 const toBase64DataUri = async (imgUrlOrPath) => {
   if (!imgUrlOrPath || typeof imgUrlOrPath !== 'string') return '';
-  if (imgUrlOrPath.startsWith('data:')) return imgUrlOrPath;
+  const trimmed = imgUrlOrPath.trim();
+  if (trimmed.startsWith('data:')) {
+    return SAFE_DATA_URI_RE.test(trimmed) ? trimmed.replace(/\s+/g, '') : '';
+  }
 
   try {
     const cleanPath = imgUrlOrPath
@@ -72,11 +77,24 @@ class LibraryIdCardPdfService {
     ]);
 
     const schoolLogoHtml = rawSchoolLogo
-      ? `<img src="${rawSchoolLogo}" alt="" class="school-logo" />`
+      ? `<img src="${escapeHtml(rawSchoolLogo)}" alt="" class="school-logo" />`
       : '';
     const photoHtml = rawMemberPhoto
-      ? `<img src="${rawMemberPhoto}" alt="" class="passport-photo-img" />`
+      ? `<img src="${escapeHtml(rawMemberPhoto)}" alt="" class="passport-photo-img" />`
       : '';
+
+    const memberType = String(member.member_type || 'STUDENT').trim().toUpperCase();
+    const isStudent = memberType === 'STUDENT';
+    const primaryPhoneLabel = isStudent
+      ? "Student's Phone"
+      : memberType === 'TEACHER'
+      ? "Teacher's Phone"
+      : "Member's Phone";
+    const signatureLabel = isStudent
+      ? 'Signature of Student'
+      : memberType === 'TEACHER'
+      ? 'Signature of Teacher'
+      : 'Signature of Member';
 
     const schoolName = escapeHtml(String(member.school_name || '').trim());
     const libraryCardNo = escapeHtml(String(member.library_card_no || '').trim());
@@ -85,15 +103,26 @@ class LibraryIdCardPdfService {
     const memberPhone = escapeHtml(String(member.member_phone || '').trim());
     const guardianPhone = escapeHtml(String(member.guardian_phone || '').trim());
 
+    const guardianRowHtml =
+      isStudent || guardianPhone
+        ? `<div class="phone-row">
+              <div class="phone-label">${escapeHtml(isStudent ? "Guardian's Phone" : 'Emergency Phone')}</div>
+              <div class="field-colon">:</div>
+              <div class="phone-value">${guardianPhone}</div>
+            </div>`
+        : '';
+
     const fullHtml = rawTemplate
-      .replace(/\{\{school_logo_html\}\}/g, schoolLogoHtml)
-      .replace(/\{\{school_name\}\}/g, schoolName)
-      .replace(/\{\{library_card_no\}\}/g, libraryCardNo)
-      .replace(/\{\{member_name\}\}/g, memberName)
-      .replace(/\{\{member_address\}\}/g, memberAddress)
-      .replace(/\{\{member_phone\}\}/g, memberPhone)
-      .replace(/\{\{guardian_phone\}\}/g, guardianPhone)
-      .replace(/\{\{photo_html\}\}/g, photoHtml);
+      .replace(/\{\{school_logo_html\}\}/g, () => schoolLogoHtml)
+      .replace(/\{\{school_name\}\}/g, () => schoolName)
+      .replace(/\{\{library_card_no\}\}/g, () => libraryCardNo)
+      .replace(/\{\{member_name\}\}/g, () => memberName)
+      .replace(/\{\{member_address\}\}/g, () => memberAddress)
+      .replace(/\{\{primary_phone_label\}\}/g, () => escapeHtml(primaryPhoneLabel))
+      .replace(/\{\{member_phone\}\}/g, () => memberPhone)
+      .replace(/\{\{guardian_phone_row_html\}\}/g, () => guardianRowHtml)
+      .replace(/\{\{signature_label\}\}/g, () => escapeHtml(signatureLabel))
+      .replace(/\{\{photo_html\}\}/g, () => photoHtml);
 
     const browser = await puppeteer.launch({
       headless: 'new',
@@ -123,7 +152,7 @@ class LibraryIdCardPdfService {
 
       return Buffer.from(pdfBuffer);
     } finally {
-      await browser.close();
+      await browser.close().catch(() => {});
     }
   }
 }

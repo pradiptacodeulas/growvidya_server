@@ -1651,6 +1651,10 @@ class AdminFeesModel {
 
       await connection.query(`UPDATE fee_invoice_items SET status = 4 WHERE invoice_id = ?`, [id]);
       await connection.query(`UPDATE fee_payments SET status = 4 WHERE invoice_id = ?`, [id]);
+      await connection.query(
+        `UPDATE lib_fines SET fee_invoice_id = NULL WHERE school_id = ? AND fee_invoice_id = ? AND status != 4`,
+        [Number(schoolId), Number(id)]
+      );
 
       let updateSql = `UPDATE fee_invoices SET status = '4', updated_at = NOW() WHERE id = ? AND school_id = ?`;
       const updateParams = [id, schoolId];

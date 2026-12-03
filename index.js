@@ -22,7 +22,6 @@ const InventorySettingModel = require('./models/inventorySetting.model');
 const LibrarySettingModel = require('./models/librarySetting.model');
 const SubscriptionLifecycleJob = require('./jobs/subscriptionLifecycle.job');
 const InventoryLifecycleJob = require('./jobs/inventoryLifecycle.job');
-const LibraryLifecycleJob = require('./jobs/libraryLifecycle.job');
 
 // Middleware & Router Imports
 const errorMiddleware = require('./middlewares/error.middleware');
@@ -146,7 +145,6 @@ async function startServer() {
     if (dbStatus?.ok) {
       SubscriptionLifecycleJob.start();
       InventoryLifecycleJob.start();
-      LibraryLifecycleJob.start();
     }
 
     console.log(`\n  \x1b[1m\x1b[36mGrowvidya Core API Server\x1b[0m \x1b[90mv1.0.0\x1b[0m`);

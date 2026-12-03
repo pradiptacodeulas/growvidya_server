@@ -3380,18 +3380,43 @@ class StudentModel {
               `UPDATE message SET reciver = ? WHERE reciver = ? AND receiver_role = 'student' AND school_id = ?`,
               [newStudentId, studentId, schoolId]
             ).catch(() => {});
-            await connection.query(
-              `UPDATE lib_members
-               SET student_id = ?, branch_id = COALESCE(?, branch_id)
-               WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4
-                 AND NOT EXISTS (
-                   SELECT 1 FROM (
-                     SELECT id FROM lib_members
-                     WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4
-                   ) AS existing_lm
-                 )`,
-              [newStudentId, effectiveBranchId, studentId, schoolId, newStudentId, schoolId]
-            ).catch(() => {});
+            try {
+              const [[oldLibMem]] = await connection.query(
+                `SELECT id, branch_id, policy_id FROM lib_members
+                 WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4 LIMIT 1`,
+                [studentId, schoolId]
+              );
+              if (oldLibMem) {
+                const [[alreadyNewMem]] = await connection.query(
+                  `SELECT id FROM lib_members
+                   WHERE student_id = ? AND member_type = 'STUDENT' AND school_id = ? AND status != 4 LIMIT 1`,
+                  [newStudentId, schoolId]
+                );
+                if (!alreadyNewMem) {
+                  const targetLibBranchId = effectiveBranchId || oldLibMem.branch_id;
+                  let nextPolicyId = oldLibMem.policy_id;
+                  const [[matchedPolicy]] = await connection.query(
+                    `SELECT id FROM lib_member_policies
+                     WHERE school_id = ? AND branch_id = ? AND member_type = 'STUDENT' AND status = 1
+                       AND (class_id = ? OR class_id IS NULL)
+                     ORDER BY (class_id = ?) DESC, id ASC
+                     LIMIT 1`,
+                    [schoolId, targetLibBranchId, nextClassId || 0, nextClassId || 0]
+                  );
+                  if (matchedPolicy) {
+                    nextPolicyId = matchedPolicy.id;
+                  }
+                  await connection.query(
+                    `UPDATE lib_members
+                     SET student_id = ?, branch_id = ?, policy_id = ?
+                     WHERE id = ? AND school_id = ? AND status != 4`,
+                    [newStudentId, targetLibBranchId, nextPolicyId, oldLibMem.id, schoolId]
+                  );
+                }
+              }
+            } catch (libPromErr) {
+              console.warn('[Student Promotion lib_members migration warning]:', libPromErr.message);
+            }
 
             // Auto-allocate active fee structures for the target class, academic year, and validated branch_id
             if (nextClassId && nextAcademicYear) {

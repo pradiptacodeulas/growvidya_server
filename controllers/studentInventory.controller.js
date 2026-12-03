@@ -12,13 +12,46 @@ class StudentInventoryController {
       throw err;
     }
 
-    let studentId = Number(req.query.student_id || req.user?.studentId || req.user?.userId || req.user?.id) || null;
-    if (req.user?.portalType === 'ParentPortal' || req.user?.parentId) {
+    const roleLower = String(req.user?.roleName || req.user?.userType || req.user?.role || '').toLowerCase().trim();
+    const isParentPortal = Boolean(
+      req.user?.portalType === 'ParentPortal' || req.user?.parentId || roleLower === 'parent'
+    );
+    const isStudentPortal = Boolean(
+      !isParentPortal &&
+        (req.user?.portalType === 'StudentPortal' || roleLower === 'student')
+    );
+
+    let studentId = null;
+    if (isParentPortal) {
       const parentId = req.user.parentId || req.user.userId;
       const parent = await ParentModel.findAuthProfileById(parentId);
       const children = parent?.children || [];
-      const matched = children.find((c) => Number(c.id) === Number(studentId)) || children[0];
-      studentId = matched ? Number(matched.id) : null;
+      const requestedId =
+        req.query.student_id !== undefined && req.query.student_id !== ''
+          ? Number(req.query.student_id)
+          : null;
+      if (requestedId !== null) {
+        if (!Number.isInteger(requestedId) || requestedId <= 0) {
+          const err = new Error('Invalid student_id parameter.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const matched = children.find((c) => Number(c.id) === requestedId);
+        if (!matched) {
+          const err = new Error('Forbidden: You are not authorized to access this student profile.');
+          err.statusCode = 403;
+          throw err;
+        }
+        studentId = Number(matched.id);
+      } else {
+        studentId = children[0] ? Number(children[0].id) : null;
+      }
+    } else if (isStudentPortal) {
+      // Student portal users are strictly pinned to their own authenticated studentId (never trust req.query.student_id)
+      studentId = Number(req.user?.studentId || req.user?.userId || req.user?.id) || null;
+    } else {
+      // Admin / Super Admin preview
+      studentId = Number(req.query.student_id || req.user?.studentId) || null;
     }
 
     if (!studentId) {
