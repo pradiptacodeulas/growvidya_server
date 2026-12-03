@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const { hashPassword } = require('../utils/password.util');
 const { saveBase64File } = require('../utils/file.util');
+const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 const SubscriptionFulfillmentService = require('../services/subscriptionFulfillment.service');
 const SubscriptionAlertService = require('../services/subscriptionAlert.service');
 const {
@@ -638,6 +639,19 @@ class SaasModel {
         ]
       );
       const adminUserId = adminResult.insertId;
+
+      if (adminUserId) {
+        await withEntityCodeRetry(async () => {
+          const staffCode = await generateEntityCode(connection, {
+            entityType: 'staff',
+            sourceId: adminUserId,
+          });
+          await connection.query(
+            'UPDATE user_master SET staff_code = ? WHERE id = ?',
+            [staffCode, adminUserId]
+          );
+        });
+      }
 
       if (adminUserId && mainBranchId) {
         await connection.query(

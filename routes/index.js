@@ -52,6 +52,7 @@ const parentChildRoutes = require('./parentChild.routes');
 
 const studentAuthRoutes = require('./studentAuth.routes');
 const studentPortalRoutes = require('./studentPortal.routes');
+const attendanceDeviceRoutes = require('./attendanceDevice.routes');
 
 const uploadRoutes = require('./upload.routes');
 const commonOptionsRoutes = require('./commonOptions.routes');
@@ -185,7 +186,12 @@ router.use('/v1/student/portal', studentPortalRoutes);
 router.use('/v1/student', studentPortalRoutes);
 
 // ==========================================
-// 7. Common & Shared Routes
+// 7. Attendance Device API Routes
+// ==========================================
+router.use('/v1/attendance-device', attendanceDeviceRoutes);
+
+// ==========================================
+// 8. Common & Shared Routes
 // ==========================================
 router.use('/v1/upload', uploadRoutes);
 router.use('/upload', uploadRoutes);

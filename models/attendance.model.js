@@ -194,7 +194,9 @@ class AttendanceModel {
           ELSE 'Not Marked'
         END AS attendance_status_label,
         sa.notes,
-        sa.date AS attendance_date
+        sa.date AS attendance_date,
+        sa.source,
+        sa.check_in_time
       ${baseFrom}
       ORDER BY s.roll_number ASC, s.first_name ASC
     `;
@@ -301,7 +303,9 @@ class AttendanceModel {
         s.section AS section_id,
         sm.section_name,
         sa.attendance,
-        sa.notes
+        sa.notes,
+        sa.source,
+        sa.check_in_time
       ${baseFrom}
       ORDER BY s.roll_number ASC, s.first_name ASC
     `;
@@ -720,7 +724,9 @@ class AttendanceModel {
           ELSE 'Not Marked'
         END AS attendance_status_label,
         uma.notes,
-        uma.date AS attendance_date
+        uma.date AS attendance_date,
+        uma.source,
+        uma.check_in_time
       ${baseFrom}
       ORDER BY u.id ASC
     `;
@@ -805,7 +811,9 @@ class AttendanceModel {
           ELSE r.role_name
         END AS role_name,
         uma.attendance,
-        uma.notes
+        uma.notes,
+        uma.source,
+        uma.check_in_time
       ${baseFrom}
       ORDER BY u.id ASC
     `;
@@ -960,6 +968,8 @@ class AttendanceModel {
           `UPDATE student_attendance 
            SET attendance = 1, 
                notes = ?, 
+               source = 'qr',
+               check_in_time = COALESCE(check_in_time, NOW()),
                branch_id = COALESCE(?, branch_id), 
                academic_year = COALESCE(?, academic_year)
            WHERE id = ?`,
@@ -971,8 +981,8 @@ class AttendanceModel {
       // 3. Insert new attendance record
       await pool.query(
         `INSERT INTO student_attendance 
-          (school_id, branch_id, student_id, attendance, academic_year, notes, date, status)
-         VALUES (?, ?, ?, 1, ?, ?, ?, 1)`,
+          (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time)
+         VALUES (?, ?, ?, 1, ?, ?, ?, 1, 'qr', NOW())`,
         [
           schoolId,
           targetBranchId,

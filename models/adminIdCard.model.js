@@ -85,6 +85,7 @@ class AdminIdCardModel {
         s.first_name,
         s.last_name,
         s.admission_number,
+        s.student_code,
         s.roll_number,
         s.gender,
         s.blood_group,
@@ -159,6 +160,7 @@ class AdminIdCardModel {
         t.id,
         t.school_id,
         t.teacher_id,
+        t.teacher_code,
         t.first_name,
         t.last_name,
         t.gender,
@@ -216,6 +218,7 @@ class AdminIdCardModel {
     let query = `
       SELECT 
         u.id,
+        u.staff_code,
         u.school_id,
         u.first_name,
         u.last_name,

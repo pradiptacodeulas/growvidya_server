@@ -6,6 +6,7 @@ class AdminUserModel {
     const sql = `
       SELECT 
         u.id, 
+        u.staff_code,
         u.school_id, 
         u.branch_id,
         bm.branch_name,
@@ -46,6 +47,7 @@ class AdminUserModel {
     const sql = `
       SELECT 
         u.id, 
+        u.staff_code,
         u.school_id, 
         u.branch_id,
         bm.branch_name,
@@ -83,6 +85,7 @@ class AdminUserModel {
     const sql = `
       SELECT 
         u.id, 
+        u.staff_code,
         u.school_id, 
         u.branch_id,
         bm.branch_name,

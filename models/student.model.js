@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
 const { hashPassword } = require('../utils/password.util');
+const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 const SubscriptionModel = require('./subscription.model');
 
 class StudentModel {
@@ -90,6 +91,7 @@ class StudentModel {
         "CONCAT(TRIM(IFNULL(s.last_name, '')), ' ', TRIM(IFNULL(s.first_name, ''))) LIKE ?",
         "REPLACE(CONCAT(IFNULL(s.first_name, ''), IFNULL(s.last_name, '')), ' ', '') LIKE ?",
         's.admission_number LIKE ?',
+        's.student_code LIKE ?',
         's.roll_number LIKE ?',
         'CAST(s.id AS CHAR) = ?',
         'CAST(s.id AS CHAR) LIKE ?',
@@ -100,6 +102,7 @@ class StudentModel {
         searchParam,
         searchParam,
         compactParam,
+        searchParam,
         searchParam,
         searchParam,
         rawSearch,
@@ -1469,11 +1472,11 @@ class StudentModel {
 
     const sql = `
       INSERT INTO student_master (
-        school_id, branch_id, academic_year, admission_number, admission_date, roll_number,
+        school_id, branch_id, academic_year, admission_number, student_code, admission_date, roll_number,
         first_name, last_name, class, section, gender, date_of_birth,
         password, primary_contact_number, email_address, blood_group, house, religion, category,
         caste, mother_tongue, language_known, status, picture
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
     // Pre-check student seat quota BEFORE uploading profile photo to Backblaze B2 so full-quota requests never orphan B2 files
     const preQuotaCheck = await SubscriptionModel.checkQuota(data.school_id, 'students');
@@ -1510,32 +1513,39 @@ class StudentModel {
         throw quotaErr;
       }
 
-      const [result] = await conn.execute(sql, [
-        data.school_id,
-        branchId,
-        data.academic_year || null,
-        data.admission_number || null,
-        normalizedAdmissionDate,
-        normalizedRollNumber,
-        data.first_name,
-        data.last_name || '',
-        data.class_id,
-        data.section_id || null,
-        data.gender || null,
-        normalizedDob,
-        studentHashedPassword,
-        data.primary_contact_number || null,
-        cleanEmail,
-        data.blood_group || null,
-        data.house || null,
-        data.religion || null,
-        data.category || null,
-        data.caste || null,
-        data.mother_tongue || null,
-        data.language_known || null,
-        Number(data.status) === 2 ? 2 : 1,
-        savedStudentPic,
-      ]);
+      const [result] = await withEntityCodeRetry(async () => {
+        const studentCode = await generateEntityCode(conn, {
+          entityType: 'student',
+          sourceId: data.admission_number || null,
+        });
+        return conn.execute(sql, [
+          data.school_id,
+          branchId,
+          data.academic_year || null,
+          data.admission_number || null,
+          studentCode,
+          normalizedAdmissionDate,
+          normalizedRollNumber,
+          data.first_name,
+          data.last_name || '',
+          data.class_id,
+          data.section_id || null,
+          data.gender || null,
+          normalizedDob,
+          studentHashedPassword,
+          data.primary_contact_number || null,
+          cleanEmail,
+          data.blood_group || null,
+          data.house || null,
+          data.religion || null,
+          data.category || null,
+          data.caste || null,
+          data.mother_tongue || null,
+          data.language_known || null,
+          Number(data.status) === 2 ? 2 : 1,
+          savedStudentPic,
+        ]);
+      });
 
       studentId = result.insertId;
       await conn.commit();
@@ -3195,29 +3205,49 @@ class StudentModel {
               );
             }
 
+            // Ensure immutable student_code carries over across academic years
+            let carryStudentCode = current.student_code && String(current.student_code).trim()
+              ? String(current.student_code).trim().toUpperCase()
+              : null;
+            if (!carryStudentCode) {
+              carryStudentCode = await withEntityCodeRetry(async () => {
+                const code = await generateEntityCode(connection, {
+                  entityType: 'student',
+                  sourceId: current.admission_number || current.id,
+                });
+                await connection.query(
+                  `UPDATE student_master SET student_code = ? WHERE id = ? AND school_id = ?`,
+                  [code, studentId, schoolId]
+                );
+                return code;
+              });
+            }
+
             if (existingTargetRows && existingTargetRows.length > 0) {
               newStudentId = Number(existingTargetRows[0].id);
               await connection.query(
                 `UPDATE student_master
-                 SET class = ?, section = ?, roll_number = ?, branch_id = COALESCE(branch_id, ?), status = 1
+                 SET class = ?, section = ?, roll_number = ?, branch_id = COALESCE(branch_id, ?),
+                     student_code = COALESCE(student_code, ?), status = 1
                  WHERE id = ? AND school_id = ?`,
-                [nextClassId, nextSectionId, newRollNumber, effectiveBranchId, newStudentId, schoolId]
+                [nextClassId, nextSectionId, newRollNumber, effectiveBranchId, carryStudentCode, newStudentId, schoolId]
               );
             } else {
               // 2. Create the student's record for the new academic year with validated branch_id and status = 1 (Active)
               const [insertRes] = await connection.query(
                 `INSERT INTO student_master (
-                   school_id, branch_id, academic_year, admission_number, admission_date, roll_number,
+                   school_id, branch_id, academic_year, admission_number, student_code, admission_date, roll_number,
                    first_name, last_name, class, section, gender, date_of_birth, password,
                    blood_group, house, religion, category, primary_contact_number, email_address,
                    caste, mother_tongue, language_known, status, picture,
                    has_siblings, has_transport, has_hostel, hostel_required, transport_required, passcode
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                   schoolId,
                   effectiveBranchId,
                   nextAcademicYear,
                   current.admission_number,
+                  carryStudentCode,
                   current.admission_date,
                   newRollNumber,
                   current.first_name,

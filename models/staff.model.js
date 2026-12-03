@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const { hashPassword } = require('../utils/password.util');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
+const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 
 class StaffModel {
   /**
@@ -45,6 +46,7 @@ class StaffModel {
     let sql = `
       SELECT 
         u.id,
+        u.staff_code,
         u.school_id,
         u.branch_id,
         bm.branch_name,
@@ -97,9 +99,9 @@ class StaffModel {
     }
 
     if (search) {
-      sql += ` AND (u.first_name LIKE ? OR u.last_name LIKE ? OR u.email LIKE ? OR u.phone LIKE ?)`;
+      sql += ` AND (u.first_name LIKE ? OR u.last_name LIKE ? OR u.email LIKE ? OR u.phone LIKE ? OR u.staff_code LIKE ?)`;
       const searchParam = `%${search}%`;
-      params.push(searchParam, searchParam, searchParam, searchParam);
+      params.push(searchParam, searchParam, searchParam, searchParam, searchParam);
     }
 
     // Grouping
@@ -129,6 +131,7 @@ class StaffModel {
     let sql = `
       SELECT 
         u.id,
+        u.staff_code,
         u.school_id,
         u.branch_id,
         bm.branch_name,
@@ -333,6 +336,17 @@ class StaffModel {
 
     const [result] = await pool.query(sql, params);
     const userId = result.insertId;
+
+    // Assign immutable globally unique 8-char staff_code derived from user_master.id
+    if (userId) {
+      await withEntityCodeRetry(async () => {
+        const staffCode = await generateEntityCode(pool, {
+          entityType: 'staff',
+          sourceId: userId,
+        });
+        await pool.query(`UPDATE user_master SET staff_code = ? WHERE id = ?`, [staffCode, userId]);
+      });
+    }
 
     // 1. Bank & Beneficiary Master (user_type = 1)
     if (data.account_name || data.account_number || data.bank_name || data.ifsc_code || data.branch_name) {

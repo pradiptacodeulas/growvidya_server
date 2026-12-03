@@ -28,6 +28,7 @@ async function subscriptionGuard(req, res, next) {
       '/api/v1/teacher/auth',
       '/api/v1/parent/auth',
       '/api/v1/student/auth',
+      '/api/v1/attendance-device/auth',
       '/api/v1/admin/subscription',
       '/api/v1/admin/support-tickets',
       '/api/v1/notifications',

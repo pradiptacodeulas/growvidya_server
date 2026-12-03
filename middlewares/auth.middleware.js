@@ -110,7 +110,7 @@ async function authMiddleware(req, res, next) {
 
       if (
         req.user.id &&
-        (!req.user.portalType || req.user.portalType === 'AdminPortal') &&
+        (!req.user.portalType || req.user.portalType === 'AdminPortal' || req.user.portalType === 'AttendanceDevice') &&
         req.user.roleName !== 'Teacher' &&
         req.user.roleName !== 'Parent' &&
         req.user.roleName !== 'Student'

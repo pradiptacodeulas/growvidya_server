@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const { hashPassword } = require('../utils/password.util');
+const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 
 const parsePostalCode = (val) => {
   if (val === null || val === undefined || val === '') return null;
@@ -98,6 +99,7 @@ class TeacherModel {
         `CONCAT(TRIM(COALESCE(t.last_name, '')), ' ', TRIM(COALESCE(t.first_name, ''))) LIKE ?`,
         `CONCAT(REPLACE(COALESCE(t.first_name, ''), ' ', ''), REPLACE(COALESCE(t.last_name, ''), ' ', '')) LIKE ?`,
         `t.teacher_id LIKE ?`,
+        `t.teacher_code LIKE ?`,
         `t.primary_contact_number LIKE ?`,
         `REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(t.primary_contact_number, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?`,
         `t.email_address LIKE ?`,
@@ -112,6 +114,7 @@ class TeacherModel {
         searchParam,
         searchParam,
         searchCleanParam,
+        searchParam,
         searchParam,
         searchParam,
         searchCleanParam,
@@ -132,6 +135,7 @@ class TeacherModel {
           t.first_name LIKE ? 
           OR t.last_name LIKE ? 
           OR t.teacher_id LIKE ? 
+          OR t.teacher_code LIKE ? 
           OR t.email_address LIKE ? 
           OR t.primary_contact_number LIKE ?
           OR c.class_name LIKE ?
@@ -141,7 +145,7 @@ class TeacherModel {
         sql += ` AND (${baseConditions.join(' OR ')} OR (${wordClauses.join(' AND ')}))`;
         for (const w of words) {
           const wp = `%${w}%`;
-          params.push(wp, wp, wp, wp, wp, wp, wp, wp);
+          params.push(wp, wp, wp, wp, wp, wp, wp, wp, wp);
         }
       } else {
         sql += ` AND (${baseConditions.join(' OR ')})`;
@@ -934,47 +938,56 @@ class TeacherModel {
       ? await saveBase64File(picture, 'teacher', 'Teacher', { schoolId, branchId })
       : null;
 
-    const [result] = await pool.query(
-      `INSERT INTO teacher_master 
-       (school_id, branch_id, picture, academic_year, teacher_id, first_name, last_name, class, section, subject,
-        gender, primary_contact_number, email_address, blood_group, date_of_joining, father_name, mother_name,
-        date_of_birth, marital_status, language_known, qualification, work_experience, previous_school_name, 
-        previous_school_address, previous_school_phone, pan_number, status, notes, 
-        take_attendance, password, created_on)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-      [
-        schoolId,
-        branchId,
-        savedPic,
-        academic_year || null,
-        teacher_id || `TCH${Math.floor(100000 + Math.random() * 900000)}`,
-        first_name,
-        last_name,
-        class_id || null,
-        section_id || null,
-        primarySubject || null,
-        gender,
-        primary_contact_number,
-        email_address,
-        blood_group || null,
-        date_of_joining || null,
-        father_name || null,
-        mother_name || null,
-        date_of_birth || null,
-        marital_status || null,
-        language_known || null,
-        qualification || null,
-        work_experience || null,
-        previous_school_name || null,
-        previous_school_address || null,
-        previous_school_phone || null,
-        pan_number || null,
-        status,
-        notes || null,
-        take_attendance,
-        hashedPassword,
-      ]
-    );
+    const resolvedTeacherId = teacher_id || `TCH${Math.floor(100000 + Math.random() * 900000)}`;
+
+    const [result] = await withEntityCodeRetry(async () => {
+      const teacherCode = await generateEntityCode(pool, {
+        entityType: 'teacher',
+        sourceId: resolvedTeacherId,
+      });
+      return pool.query(
+        `INSERT INTO teacher_master 
+         (school_id, branch_id, picture, academic_year, teacher_id, teacher_code, first_name, last_name, class, section, subject,
+          gender, primary_contact_number, email_address, blood_group, date_of_joining, father_name, mother_name,
+          date_of_birth, marital_status, language_known, qualification, work_experience, previous_school_name, 
+          previous_school_address, previous_school_phone, pan_number, status, notes, 
+          take_attendance, password, created_on)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+        [
+          schoolId,
+          branchId,
+          savedPic,
+          academic_year || null,
+          resolvedTeacherId,
+          teacherCode,
+          first_name,
+          last_name,
+          class_id || null,
+          section_id || null,
+          primarySubject || null,
+          gender,
+          primary_contact_number,
+          email_address,
+          blood_group || null,
+          date_of_joining || null,
+          father_name || null,
+          mother_name || null,
+          date_of_birth || null,
+          marital_status || null,
+          language_known || null,
+          qualification || null,
+          work_experience || null,
+          previous_school_name || null,
+          previous_school_address || null,
+          previous_school_phone || null,
+          pan_number || null,
+          status,
+          notes || null,
+          take_attendance,
+          hashedPassword,
+        ]
+      );
+    });
     const newId = result.insertId;
 
     // 1. Insert Address
