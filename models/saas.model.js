@@ -596,9 +596,13 @@ class SaasModel {
         );
       }
 
-      const genderId = (adminData.gender !== undefined && adminData.gender !== null && !isNaN(adminData.gender))
-        ? parseInt(adminData.gender, 10)
-        : 1;
+      const genderId =
+        adminData.gender !== undefined &&
+        adminData.gender !== null &&
+        String(adminData.gender).trim() !== '' &&
+        !isNaN(Number(adminData.gender))
+          ? parseInt(adminData.gender, 10)
+          : null;
       const adminCountryId = (adminData.country_id !== undefined && adminData.country_id !== null && !isNaN(adminData.country_id))
         ? parseInt(adminData.country_id, 10)
         : countryId;

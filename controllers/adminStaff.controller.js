@@ -150,6 +150,10 @@ class AdminStaffController {
       if (!data.role) {
         return ApiResponse.error(res, 'Role is required.', null, 400);
       }
+      const parsedGender = Number(data.gender);
+      if (!parsedGender || Number.isNaN(parsedGender)) {
+        return ApiResponse.error(res, 'Gender is required.', null, 400);
+      }
 
       const branchId = await scope.resolveBranchForCreate(req.body.branch_id || req.body.branchId);
       const createdStaff = await StaffModel.create(schoolId, {
@@ -170,6 +174,12 @@ class AdminStaffController {
       const schoolId = scope.schoolId;
       const staffId = req.params.id;
       const data = req.body;
+      if (data.gender !== undefined) {
+        const parsedGender = Number(data.gender);
+        if (!parsedGender || Number.isNaN(parsedGender)) {
+          return ApiResponse.error(res, 'Gender is required.', null, 400);
+        }
+      }
       let branchId = undefined;
       if (req.body.branch_id !== undefined || req.body.branchId !== undefined) {
         branchId = await scope.resolveBranchForCreate(req.body.branch_id || req.body.branchId);

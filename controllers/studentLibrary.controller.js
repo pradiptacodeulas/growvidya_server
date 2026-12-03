@@ -1,9 +1,21 @@
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
-const DataScope = require('../utils/dataScope.util');
-const StudentInventoryController = require('./studentInventory.controller');
+const { resolveStudentSelfContext } = require('../utils/studentContext.util');
 const LibraryCirculationModel = require('../models/libraryCirculation.model');
-const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
+
+const paginateList = (list, query = {}) => {
+  const safeList = Array.isArray(list) ? list : [];
+  const total = safeList.length;
+  const limit = Math.min(100, Math.max(1, parseInt(query.limit, 10) || 10));
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const requestedPage = Math.max(1, parseInt(query.page, 10) || 1);
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * limit;
+  return {
+    items: safeList.slice(offset, offset + limit),
+    pagination: { total, page, limit, totalPages },
+  };
+};
 
 class StudentLibraryController {
   static async getStudentMemberRecord(schoolId, studentId) {
@@ -22,74 +34,62 @@ class StudentLibraryController {
 
   static async getMyLibraryOverview(req, res, next) {
     try {
-      const ctx = await StudentInventoryController.resolveStudentContext(req);
-      const roleLower = String(req.user?.roleName || req.user?.userType || req.user?.role || '')
-        .toLowerCase()
-        .trim();
-      const isParentPortal = Boolean(
-        req.user?.portalType === 'ParentPortal' || req.user?.parentId || roleLower === 'parent'
+      const ctx = await resolveStudentSelfContext(req);
+      const member = await StudentLibraryController.getStudentMemberRecord(
+        ctx.schoolId,
+        ctx.studentId
       );
-      const isStudentPortal = Boolean(
-        !isParentPortal && (req.user?.portalType === 'StudentPortal' || roleLower === 'student')
-      );
-
-      let scopedBranchId = null;
-      if (!isParentPortal && !isStudentPortal) {
-        const scope = DataScope.getDataScope(req);
-        if (!scope.isSuperAdmin && !scope.branchId) {
-          return ApiResponse.error(res, 'Forbidden: Branch assignment required.', null, 403);
-        }
-        if (scope.branchId) {
-          scopedBranchId = Number(scope.branchId);
-          if (!ctx.student || Number(ctx.student.branch_id) !== scopedBranchId) {
-            return ApiResponse.error(
-              res,
-              'Forbidden: You are not authorized to access library records for a student in another branch.',
-              null,
-              403
-            );
-          }
-        }
-      }
-
-      const [member, noDues] = await Promise.all([
-        StudentLibraryController.getStudentMemberRecord(ctx.schoolId, ctx.studentId),
-        LibraryFineAuditReportModel.checkLibraryNoDues(ctx.schoolId, {
-          memberType: 'STUDENT',
-          memberRefId: ctx.studentId,
-          scopedBranchId,
-        }),
-      ]);
 
       let circulations = [];
-      let fines = [];
-
       if (member) {
-        [circulations, fines] = await Promise.all([
-          LibraryCirculationModel.getCirculations(ctx.schoolId, {
-            branchId: scopedBranchId,
-            memberId: member.id,
-          }),
-          LibraryFineAuditReportModel.getFines(ctx.schoolId, {
-            branchId: scopedBranchId,
-            memberId: member.id,
-          }),
-        ]);
+        circulations = await LibraryCirculationModel.getCirculations(ctx.schoolId, {
+          branchId: null,
+          memberId: member.id,
+        });
       }
 
       const activeStatuses = new Set(['ISSUED', 'OVERDUE']);
       const activeCirculations = circulations.filter((c) => activeStatuses.has(c.loan_status));
       const historyCirculations = circulations.filter((c) => !activeStatuses.has(c.loan_status));
+      const overdueCount = activeCirculations.filter(
+        (c) => String(c.effective_loan_status || c.loan_status || '').toUpperCase() === 'OVERDUE'
+      ).length;
 
-      return ApiResponse.success(res, 'Student library portal data loaded.', {
+      const hasPaging = req.query.page !== undefined || req.query.limit !== undefined;
+      if (hasPaging) {
+        const tab = String(req.query.tab || 'borrowed').toLowerCase() === 'history'
+          ? 'history'
+          : 'borrowed';
+        const pagedActive =
+          tab === 'borrowed' ? paginateList(activeCirculations, req.query) : null;
+        const pagedHistory =
+          tab === 'history' ? paginateList(historyCirculations, req.query) : null;
+
+        return ApiResponse.success(res, 'Student library overview loaded.', {
+          studentId: ctx.studentId,
+          member,
+          activeCirculations: pagedActive ? pagedActive.items : [],
+          historyCirculations: pagedHistory ? pagedHistory.items : [],
+          counts: {
+            active: activeCirculations.length,
+            history: historyCirculations.length,
+            overdue: overdueCount,
+          },
+          pagination: (pagedActive || pagedHistory).pagination,
+          fines: [],
+          noDues: null,
+        });
+      }
+
+      // Fees/fines are strictly Parent-only — never return library fines or dues to Students
+      return ApiResponse.success(res, 'Student library overview loaded.', {
         studentId: ctx.studentId,
-        isParentPortal,
         member,
         circulations,
         activeCirculations,
         historyCirculations,
-        fines,
-        noDues,
+        fines: [],
+        noDues: null,
       });
     } catch (err) {
       next(err);

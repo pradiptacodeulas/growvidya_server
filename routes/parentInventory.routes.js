@@ -1,12 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../middlewares/auth.middleware');
-const rbacMiddleware = require('../middlewares/rbac.middleware');
-const StudentInventoryController = require('../controllers/studentInventory.controller');
+const { requireParentRole } = require('../utils/studentContext.util');
+const ParentInventoryController = require('../controllers/parentInventory.controller');
 
 router.use(authenticateToken);
-router.use(rbacMiddleware(['Parent', 'Student', 'Admin', 'Super Admin']));
+router.use(requireParentRole);
 
-router.get('/child-kits', StudentInventoryController.getMyKitsAndIssues);
+router.get('/child-kits', ParentInventoryController.getChildKitsAndIssues);
 
 module.exports = router;

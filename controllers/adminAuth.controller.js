@@ -751,6 +751,13 @@ class AdminAuthController {
 
       const data = req.body || {};
 
+      if (data.gender !== undefined) {
+        const parsedGender = Number(data.gender);
+        if (!parsedGender || Number.isNaN(parsedGender)) {
+          return ApiResponse.error(res, 'Gender is required.', null, 400);
+        }
+      }
+
       // Handle password change if current_password or new_password is provided (requires 6-digit OTP)
       let passwordToUpdate = undefined;
       if (data.new_password || data.password) {

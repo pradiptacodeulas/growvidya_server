@@ -769,10 +769,102 @@ class ParentModel {
         [studentId]
       );
       if (addrRows && addrRows.length > 0) {
-        student.address_info = addrRows[0];
+        const addr = addrRows[0];
+        const formattedParts = [
+          addr.address1,
+          addr.address2,
+          addr.city_name,
+          addr.state_name,
+          addr.country_name
+            ? `${addr.country_name}${addr.postal_code ? ` - ${addr.postal_code}` : ''}`
+            : addr.postal_code,
+        ].filter((p) => p && String(p).trim() !== '');
+        student.address_info = {
+          ...addr,
+          formatted_address: formattedParts.join(', '),
+        };
       }
     } catch (e) {
       console.error('Error fetching student address in getChildFullProfile:', e.message);
+    }
+
+    // Fetch Linked Guardian / Parent Details
+    try {
+      const normalizeRelation = (rawVal, fallbackLabel) => {
+        const cleaned = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
+        if (!cleaned) return fallbackLabel;
+        if (cleaned === '1') return 'Father';
+        if (cleaned === '2') return 'Mother';
+        if (cleaned === '3') return 'Guardian';
+        return cleaned;
+      };
+
+      const [stpRows] = await pool.query(
+        `SELECT father_id, mother_id, guardian_id
+         FROM student_to_parent
+         WHERE student_id = ? AND status != 4
+         ORDER BY id DESC LIMIT 1`,
+        [studentId]
+      );
+      if (stpRows && stpRows.length > 0) {
+        const { father_id, mother_id, guardian_id } = stpRows[0];
+        const guardianNumericId = guardian_id && Number(guardian_id) > 0 ? Number(guardian_id) : null;
+        const parentSpecs = [
+          { id: guardian_id, defaultRelation: 'Guardian', isPrimaryGuardian: true },
+          { id: father_id, defaultRelation: 'Father', isPrimaryGuardian: guardianNumericId === Number(father_id) },
+          { id: mother_id, defaultRelation: 'Mother', isPrimaryGuardian: guardianNumericId === Number(mother_id) },
+        ].filter((spec) => spec.id && Number(spec.id) > 0);
+
+        const uniqueIds = Array.from(new Set(parentSpecs.map((s) => Number(s.id))));
+        if (uniqueIds.length > 0) {
+          const placeholders = uniqueIds.map(() => '?').join(',');
+          const [pRows] = await pool.query(
+            `SELECT id, first_name, last_name, email, phone, occupation, relation, parent_type
+             FROM parent_master
+             WHERE id IN (${placeholders}) AND status != 4`,
+            uniqueIds
+          );
+          const byId = new Map((pRows || []).map((row) => [Number(row.id), row]));
+          const parents = [];
+          const seenIds = new Set();
+          for (const spec of parentSpecs) {
+            const pid = Number(spec.id);
+            if (seenIds.has(pid)) continue;
+            const row = byId.get(pid);
+            if (row) {
+              seenIds.add(pid);
+              const inferredDefault =
+                pid === Number(father_id)
+                  ? 'Father'
+                  : pid === Number(mother_id)
+                  ? 'Mother'
+                  : spec.defaultRelation;
+              const fullName = `${row.first_name || ''} ${row.last_name || ''}`.trim();
+              parents.push({
+                id: row.id,
+                first_name: row.first_name || '',
+                last_name: row.last_name || '',
+                full_name: fullName || inferredDefault,
+                email: row.email || '',
+                phone: row.phone || '',
+                occupation: row.occupation || '',
+                relation: normalizeRelation(row.relation, inferredDefault),
+                is_guardian: Boolean(
+                  guardianNumericId ? pid === guardianNumericId : spec.isPrimaryGuardian
+                ),
+              });
+            }
+          }
+          if (parents.length > 0) {
+            student.guardians = parents;
+            student.guardian = parents[0];
+            student.parents = parents;
+            student.parent = parents[0];
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Error fetching linked parent in getChildFullProfile:', e.message);
     }
 
     return student;
@@ -790,7 +882,7 @@ class ParentModel {
         sa.academic_year,
         sa.status
       FROM student_attendance sa
-      WHERE sa.student_id = ? AND (sa.school_id = ? OR ? IS NULL) AND sa.status != 0
+      WHERE sa.student_id = ? AND (sa.school_id = ? OR ? IS NULL) AND sa.status != 0 AND sa.status != 4
     `;
     const params = [studentId, schoolId, schoolId];
 
@@ -818,7 +910,7 @@ class ParentModel {
       else if (val === '3' || val === 'halfday' || val === 'half_day' || val === 'hd') halfday++;
     }
     const total = rows.length;
-    const percentage = total > 0 ? Math.round(((present + late * 0.5 + halfday * 0.5) / total) * 100) : 100;
+    const percentage = total > 0 ? Math.round(((present + late * 0.5 + halfday * 0.5) / total) * 100) : 0;
 
     return {
       records: rows || [],
@@ -1068,9 +1160,11 @@ class ParentModel {
           er.id AS exam_result_id,
           er.exam_id,
           er.class_id,
+          cm.class_name,
           em.exam AS exam_name,
           ay.academic_year
          FROM exam_result er
+         LEFT JOIN class_master cm ON er.class_id = cm.id
          LEFT JOIN exam_master em ON er.exam_id = em.id
          LEFT JOIN academic_year_master ay ON er.academic_year_id = ay.id
          WHERE er.student_id IN (${stuPlaceholders})
@@ -1302,10 +1396,12 @@ class ParentModel {
           st.drop_point,
           st.status,
           st.created_at,
+          tr.bus_id,
           tr.transport_route,
           tr.transport_route AS route_name,
           tr.fare,
           tr.fare AS monthly_fee,
+          bm.id AS resolved_bus_id,
           bm.name AS bus_name,
           bm.name AS vehicle_name,
           bm.number_plate,
@@ -1320,7 +1416,56 @@ class ParentModel {
          LIMIT 1`,
         [studentId, schoolId, schoolId]
       );
-      return rows[0] || null;
+      const transport = rows[0] || null;
+      if (!transport) return null;
+
+      const resolvedBusId = transport.resolved_bus_id || transport.bus_id || null;
+      if (resolvedBusId) {
+        try {
+          const [ops] = await pool.query(
+            `SELECT 
+               bo.operator_id,
+               op.type,
+               CONCAT(TRIM(IFNULL(op.first_name, '')), ' ', TRIM(IFNULL(op.last_name, ''))) AS full_name,
+               op.phone,
+               op.email,
+               op.lisence_number
+             FROM bus_to_operator bo
+             JOIN operator_master op ON bo.operator_id = op.id
+             WHERE bo.bus_id = ?
+               AND (bo.school_id = ? OR ? IS NULL)
+               AND bo.status != 4 AND bo.status != 0
+               AND op.status != 4 AND op.status != 0`,
+            [resolvedBusId, schoolId, schoolId]
+          );
+          const driver = (ops || []).find((o) => Number(o.type) === 1);
+          const helpers = (ops || [])
+            .filter((o) => Number(o.type) === 2)
+            .map((h) => ({
+              id: h.operator_id,
+              name: String(h.full_name || '').trim(),
+              phone: h.phone || '',
+              email: h.email || '',
+            }));
+
+          if (driver) {
+            transport.driver_name = String(driver.full_name || '').trim();
+            transport.driver_phone = driver.phone || '';
+            transport.driver_contact = driver.phone || '';
+            transport.driver_email = driver.email || '';
+            transport.driver_license = driver.lisence_number || '';
+          }
+          transport.helpers = helpers;
+        } catch (opErr) {
+          console.error('Error fetching bus operators for child transport:', opErr.message);
+          transport.helpers = [];
+        }
+      } else {
+        transport.helpers = [];
+      }
+
+      delete transport.resolved_bus_id;
+      return transport;
     } catch (e) {
       console.error('Error fetching child transport:', e);
       return null;
@@ -1337,6 +1482,7 @@ class ParentModel {
           sh.hostel_name AS hostel_id,
           sh.room_number AS room_id,
           sh.academic_year,
+          ay.academic_year AS academic_year_name,
           sh.status,
           sh.created_at,
           hn.hostel_name,
@@ -1345,6 +1491,7 @@ class ParentModel {
          FROM student_hostel sh
          LEFT JOIN hostel_name_master hn ON sh.hostel_name = hn.id
          LEFT JOIN hostel_room_master rm ON (sh.room_number = rm.id OR sh.room_number = rm.room_number)
+         LEFT JOIN academic_year_master ay ON (sh.academic_year = ay.id OR sh.academic_year = ay.academic_year)
          WHERE sh.student_id = ? AND (sh.school_id = ? OR ? IS NULL) AND sh.status = 1 AND sh.hostel_name > 0
          LIMIT 1`,
         [studentId, schoolId, schoolId]

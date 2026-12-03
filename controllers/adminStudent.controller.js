@@ -728,13 +728,6 @@ class AdminStudentController {
             io.to(`user_parent_${pid}`).emit('student_activity_added', socketPayload);
             io.to(`user_parent_${pid}`).emit('new_notice', socketPayload);
           }
-
-          for (const sid of grp.studentIds) {
-            io.to(`user_student_${sid}`).emit('student_activity_added', {
-              ...socketPayload,
-              url: '/student/activities',
-            });
-          }
         } else {
           for (const pid of parentList) {
             notifiedParentSet.add(pid);

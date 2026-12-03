@@ -3,6 +3,44 @@ const { hashPassword } = require('../utils/password.util');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
 
 class StaffModel {
+  /**
+   * Validate gender against gender_master so invalid/missing values return clean 400 errors.
+   */
+  static async resolveValidGender(genderInput, { required = false } = {}) {
+    const isEmpty =
+      genderInput === undefined ||
+      genderInput === null ||
+      String(genderInput).trim() === '';
+
+    if (isEmpty) {
+      if (required) {
+        const err = new Error('Gender is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      return null;
+    }
+
+    const parsedId = Number(genderInput);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('Invalid gender selected.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const [rows] = await pool.query(
+      'SELECT id FROM gender_master WHERE id = ? LIMIT 1',
+      [parsedId]
+    );
+    if (!rows || rows.length === 0) {
+      const err = new Error('Invalid gender selected.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    return rows[0].id;
+  }
+
   static async getAll(schoolId, { search = '', role = '', status = '', branchId = null, isSuperAdmin = false, limit = 12, offset = 0 } = {}) {
     let sql = `
       SELECT 
@@ -265,6 +303,7 @@ class StaffModel {
     }
 
     const hashedPassword = data.password ? await hashPassword(data.password) : null;
+    const resolvedGender = await StaffModel.resolveValidGender(data.gender, { required: true });
 
     const sql = `
       INSERT INTO user_master (
@@ -281,7 +320,7 @@ class StaffModel {
       trimmedEmail,
       trimmedPhone,
       hashedPassword,
-      data.gender || null,
+      resolvedGender,
       data.blood_group || null,
       picturePath,
       data.country_id || null,
@@ -446,13 +485,18 @@ class StaffModel {
       picturePath = data.picture;
     }
 
+    const resolvedGender =
+      data.gender !== undefined
+        ? await StaffModel.resolveValidGender(data.gender, { required: true })
+        : existing.gender;
+
     let updatePasswordClause = '';
     const params = [
       data.first_name !== undefined ? data.first_name : existing.first_name,
       data.last_name !== undefined ? data.last_name : existing.last_name,
       trimmedEmail,
       trimmedPhone,
-      data.gender !== undefined ? data.gender : existing.gender,
+      resolvedGender,
       data.blood_group !== undefined ? (data.blood_group || null) : existing.blood_group,
       picturePath,
       Number(existing.admin_type) === 1

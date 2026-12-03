@@ -30,10 +30,10 @@ const adminDashboardRoutes = require('./adminDashboard.routes');
 const superAdminRoutes = require('./superAdmin.routes');
 const adminInventoryRoutes = require('./adminInventory.routes');
 const teacherInventoryRoutes = require('./teacherInventory.routes');
-const studentInventoryRoutes = require('./studentInventory.routes');
 const parentInventoryRoutes = require('./parentInventory.routes');
 const adminLibraryRoutes = require('./adminLibrary.routes');
 const teacherLibraryRoutes = require('./teacherLibrary.routes');
+const parentLibraryRoutes = require('./parentLibrary.routes');
 const studentLibraryRoutes = require('./studentLibrary.routes');
 
 const teacherAuthRoutes = require('./teacherAuth.routes');
@@ -174,13 +174,12 @@ router.use('/v1/parent/auth', parentAuthRoutes);
 router.use('/v1/parent/dashboard', parentDashboardRoutes);
 router.use('/v1/parent/child', parentChildRoutes);
 router.use('/v1/parent/inventory', parentInventoryRoutes);
-router.use('/v1/parent/library', studentLibraryRoutes);
+router.use('/v1/parent/library', parentLibraryRoutes);
 
 // ==========================================
 // 6. Student Portal Routes
 // ==========================================
 router.use('/v1/student/auth', studentAuthRoutes);
-router.use('/v1/student/inventory', studentInventoryRoutes);
 router.use('/v1/student/library', studentLibraryRoutes);
 router.use('/v1/student/portal', studentPortalRoutes);
 router.use('/v1/student', studentPortalRoutes);

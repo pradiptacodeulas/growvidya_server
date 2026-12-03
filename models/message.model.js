@@ -312,15 +312,26 @@ class MessageModel {
           u.id,
           CONCAT(TRIM(COALESCE(u.first_name, '')), ' ', TRIM(COALESCE(u.last_name, ''))) AS name,
           'admin' AS role,
+          u.admin_type,
           u.picture,
           u.email,
           u.phone,
           CASE 
             WHEN u.admin_type = 1 THEN 'Super Admin'
-            ELSE r.role_name
-          END AS designation
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS role_name,
+          CASE 
+            WHEN u.admin_type = 1 THEN 'Super Admin'
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS designation,
+          bm.branch_name
         FROM user_master u
         LEFT JOIN role_master r ON u.role = r.id
+        LEFT JOIN branch_master bm ON u.branch_id = bm.id
         WHERE u.school_id = ? AND u.status = 1 AND u.id != ?
       `;
       const userParams = [parsedSchoolId, parsedUserId];
@@ -337,15 +348,25 @@ class MessageModel {
           t.id,
           CONCAT(TRIM(COALESCE(t.first_name, '')), ' ', TRIM(COALESCE(t.last_name, ''))) AS name,
           'teacher' AS role,
+          'Teacher' AS role_name,
           t.picture,
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
           COALESCE(cm.class_name, '') AS class_name,
-          COALESCE(sec.section_name, '') AS section_name
+          COALESCE(sec.section_name, '') AS section_name,
+          COALESCE(sub.subject_name, (
+            SELECT sm.subject_name
+            FROM teacher_class_assign tca
+            JOIN subject_master sm ON tca.subject_id = sm.id
+            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+              AND tca.status != 4 AND sm.status != 4
+            ORDER BY tca.id ASC LIMIT 1
+          )) AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
+        LEFT JOIN subject_master sub ON t.subject = sub.id
         WHERE t.school_id = ? AND t.status = 1
       `;
       const teacherParams = [parsedSchoolId];
@@ -361,6 +382,7 @@ class MessageModel {
           p.id,
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
           'parent' AS role,
+          'Parent' AS role_name,
           p.picture,
           p.email,
           p.phone,
@@ -392,6 +414,7 @@ class MessageModel {
           s.id,
           CONCAT(TRIM(COALESCE(s.first_name, '')), ' ', TRIM(COALESCE(s.last_name, ''))) AS name,
           'student' AS role,
+          'Student' AS role_name,
           s.picture,
           s.email_address AS email,
           s.primary_contact_number AS phone,
@@ -419,15 +442,26 @@ class MessageModel {
           u.id,
           CONCAT(TRIM(COALESCE(u.first_name, '')), ' ', TRIM(COALESCE(u.last_name, ''))) AS name,
           'admin' AS role,
+          u.admin_type,
           u.picture,
           u.email,
           u.phone,
           CASE 
             WHEN u.admin_type = 1 THEN 'Super Admin'
-            ELSE r.role_name
-          END AS designation
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS role_name,
+          CASE 
+            WHEN u.admin_type = 1 THEN 'Super Admin'
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS designation,
+          bm.branch_name
         FROM user_master u
         LEFT JOIN role_master r ON u.role = r.id
+        LEFT JOIN branch_master bm ON u.branch_id = bm.id
         WHERE u.school_id = ? AND u.status = 1
       `;
       const userParams = [parsedSchoolId];
@@ -444,15 +478,25 @@ class MessageModel {
           t.id,
           CONCAT(TRIM(COALESCE(t.first_name, '')), ' ', TRIM(COALESCE(t.last_name, ''))) AS name,
           'teacher' AS role,
+          'Teacher' AS role_name,
           t.picture,
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
           COALESCE(cm.class_name, '') AS class_name,
-          COALESCE(sec.section_name, '') AS section_name
+          COALESCE(sec.section_name, '') AS section_name,
+          COALESCE(sub.subject_name, (
+            SELECT sm.subject_name
+            FROM teacher_class_assign tca
+            JOIN subject_master sm ON tca.subject_id = sm.id
+            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+              AND tca.status != 4 AND sm.status != 4
+            ORDER BY tca.id ASC LIMIT 1
+          )) AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
+        LEFT JOIN subject_master sub ON t.subject = sub.id
         WHERE t.school_id = ? AND t.status = 1 AND t.id != ?
       `;
       const teacherParams = [parsedSchoolId, parsedUserId];
@@ -468,6 +512,7 @@ class MessageModel {
           p.id,
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
           'parent' AS role,
+          'Parent' AS role_name,
           p.picture,
           p.email,
           p.phone,
@@ -499,6 +544,7 @@ class MessageModel {
           s.id,
           CONCAT(TRIM(COALESCE(s.first_name, '')), ' ', TRIM(COALESCE(s.last_name, ''))) AS name,
           'student' AS role,
+          'Student' AS role_name,
           s.picture,
           s.email_address AS email,
           s.primary_contact_number AS phone,
@@ -526,15 +572,25 @@ class MessageModel {
           t.id,
           CONCAT(TRIM(COALESCE(t.first_name, '')), ' ', TRIM(COALESCE(t.last_name, ''))) AS name,
           'teacher' AS role,
+          'Teacher' AS role_name,
           t.picture,
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
           COALESCE(cm.class_name, '') AS class_name,
-          COALESCE(sec.section_name, '') AS section_name
+          COALESCE(sec.section_name, '') AS section_name,
+          COALESCE(sub.subject_name, (
+            SELECT sm.subject_name
+            FROM teacher_class_assign tca
+            JOIN subject_master sm ON tca.subject_id = sm.id
+            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+              AND tca.status != 4 AND sm.status != 4
+            ORDER BY tca.id ASC LIMIT 1
+          )) AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
+        LEFT JOIN subject_master sub ON t.subject = sub.id
         WHERE t.school_id = ? AND t.status = 1
       `;
       const teacherParams = [parsedSchoolId];
@@ -551,15 +607,26 @@ class MessageModel {
           u.id,
           CONCAT(TRIM(COALESCE(u.first_name, '')), ' ', TRIM(COALESCE(u.last_name, ''))) AS name,
           'admin' AS role,
+          u.admin_type,
           u.picture,
           u.email,
           u.phone,
           CASE 
             WHEN u.admin_type = 1 THEN 'Super Admin'
-            ELSE r.role_name
-          END AS designation
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS role_name,
+          CASE 
+            WHEN u.admin_type = 1 THEN 'Super Admin'
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS designation,
+          bm.branch_name
         FROM user_master u
         LEFT JOIN role_master r ON u.role = r.id
+        LEFT JOIN branch_master bm ON u.branch_id = bm.id
         WHERE u.school_id = ? AND u.status = 1
       `;
       const userParams = [parsedSchoolId];
@@ -578,15 +645,25 @@ class MessageModel {
           t.id,
           CONCAT(TRIM(COALESCE(t.first_name, '')), ' ', TRIM(COALESCE(t.last_name, ''))) AS name,
           'teacher' AS role,
+          'Teacher' AS role_name,
           t.picture,
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
           COALESCE(cm.class_name, '') AS class_name,
-          COALESCE(sec.section_name, '') AS section_name
+          COALESCE(sec.section_name, '') AS section_name,
+          COALESCE(sub.subject_name, (
+            SELECT sm.subject_name
+            FROM teacher_class_assign tca
+            JOIN subject_master sm ON tca.subject_id = sm.id
+            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+              AND tca.status != 4 AND sm.status != 4
+            ORDER BY tca.id ASC LIMIT 1
+          )) AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
+        LEFT JOIN subject_master sub ON t.subject = sub.id
         WHERE t.school_id = ? AND t.status = 1
       `;
       const teacherParams = [parsedSchoolId];
@@ -603,15 +680,26 @@ class MessageModel {
           u.id,
           CONCAT(TRIM(COALESCE(u.first_name, '')), ' ', TRIM(COALESCE(u.last_name, ''))) AS name,
           'admin' AS role,
+          u.admin_type,
           u.picture,
           u.email,
           u.phone,
           CASE 
             WHEN u.admin_type = 1 THEN 'Super Admin'
-            ELSE r.role_name
-          END AS designation
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS role_name,
+          CASE 
+            WHEN u.admin_type = 1 THEN 'Super Admin'
+            WHEN NULLIF(TRIM(r.role_name), '') IS NOT NULL THEN TRIM(r.role_name)
+            WHEN u.admin_type = 2 THEN 'Branch Head'
+            ELSE 'Staff'
+          END AS designation,
+          bm.branch_name
         FROM user_master u
         LEFT JOIN role_master r ON u.role = r.id
+        LEFT JOIN branch_master bm ON u.branch_id = bm.id
         WHERE u.school_id = ? AND u.status = 1
       `;
       const userParams = [parsedSchoolId];
