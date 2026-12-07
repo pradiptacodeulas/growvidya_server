@@ -7,7 +7,7 @@ const SubscriptionModel = require('../models/subscription.model');
 const CouponModel = require('../models/coupon.model');
 const FooterSettingModel = require('../models/footerSetting.model');
 const GstSettingModel = require('../models/gstSetting.model');
-const SubscriptionInvoicePdfService = require('../services/subscriptionInvoicePdf.service');
+const { buildSubscriptionInvoicePayload, verifyOrderInvoiceToken } = require('../utils/pdfAsset.util');
 const SubscriptionPolicyService = require('../services/subscriptionPolicy.service');
 const SubscriptionFulfillmentService = require('../services/subscriptionFulfillment.service');
 const ApiResponse = require('../utils/api.response');
@@ -1034,20 +1034,16 @@ class SaasController {
         return ApiResponse.error(res, 'Valid onboarding order reference number is required.', null, 400);
       }
 
+      const hasValidEmailSig = Boolean(req.query.sig && verifyOrderInvoiceToken(orderNo, req.query.sig));
       const order = await SubscriptionFulfillmentService.getOrderWithInvoice(orderNo, null, {
-        publicOnboardingOnly: true,
+        publicOnboardingOnly: !hasValidEmailSig,
       });
       if (!order) {
         return ApiResponse.error(res, 'Order reference not found.', null, 404);
       }
 
-      const pdfBuffer = await SubscriptionInvoicePdfService.generateInvoicePdfBuffer(order);
-      const fileName = `${order.invoice_no || order.order_no}.pdf`;
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.send(pdfBuffer);
+      const payload = await buildSubscriptionInvoicePayload(order);
+      return ApiResponse.success(res, 'Tax invoice payload retrieved successfully.', payload);
     } catch (error) {
       next(error);
     }

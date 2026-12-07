@@ -70,6 +70,8 @@ router.delete('/allocations/:id', AdminFeesController.deleteAllocation);
 // =========================================================
 router.get('/invoices', AdminFeesController.getAllInvoices);
 router.get('/invoices/check-duplicate', AdminFeesController.checkDuplicateInvoice);
+router.post('/invoices/batch-details', AdminFeesController.getBatchInvoiceDetails);
+router.get('/invoices/batch-details', AdminFeesController.getBatchInvoiceDetails);
 router.get('/invoices/:id', AdminFeesController.getInvoiceById);
 router.post('/invoices/generate', AdminFeesController.generateInvoices);
 router.delete('/invoices/:id', AdminFeesController.deleteInvoice);

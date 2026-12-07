@@ -1,6 +1,5 @@
 const AdminFeesModel = require('../models/adminFees.model');
 const ApiResponse = require('../utils/api.response');
-const FeeReceiptPdfService = require('../services/feeReceiptPdf.service');
 
 class AdminFeesController {
   // =========================================================
@@ -739,6 +738,33 @@ class AdminFeesController {
     }
   }
 
+  static async getBatchInvoiceDetails(req, res, next) {
+    try {
+      const schoolId = req.user.schoolId;
+      const branchId = req.branchId || req.query.branch_id || null;
+      const rawIds = req.body?.invoiceIds || req.body?.ids || req.query.ids || [];
+      let parsedIds = [];
+      if (Array.isArray(rawIds)) {
+        parsedIds = rawIds.map((v) => parseInt(v, 10)).filter(Boolean);
+      } else if (typeof rawIds === 'string' && rawIds.trim()) {
+        parsedIds = rawIds.split(',').map((v) => parseInt(v.trim(), 10)).filter(Boolean);
+      }
+      if (parsedIds.length === 0) {
+        return ApiResponse.error(res, 'At least one invoice ID is required.', null, 400);
+      }
+      const results = await Promise.all(
+        parsedIds.slice(0, 100).map((invId) => AdminFeesModel.getInvoiceById(invId, schoolId, branchId))
+      );
+      const invoices = results.filter(Boolean);
+      if (invoices.length === 0) {
+        return ApiResponse.error(res, 'No matching invoices found.', null, 404);
+      }
+      return ApiResponse.success(res, 'Batch invoice details retrieved successfully.', invoices);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   // =========================================================
   // 5. FEE PAYMENTS & COLLECTION STATS
   // =========================================================
@@ -794,7 +820,7 @@ class AdminFeesController {
   }
 
   /**
-   * Generates and returns server-rendered HTML receipt based on official reference design
+   * Returns structured payment receipt JSON for client-side @react-pdf/renderer rendering
    */
   static async getPaymentReceiptHtml(req, res, next) {
     try {
@@ -805,25 +831,16 @@ class AdminFeesController {
       if (!payment) {
         return ApiResponse.error(res, 'Payment record not found.', null, 404);
       }
-
-      const receiptHtml = await FeeReceiptPdfService.generateReceiptHtml(payment);
-
-      if (req.query.format === 'json') {
-        return ApiResponse.success(res, 'Receipt generated successfully.', {
-          html: receiptHtml,
-          payment,
-        });
-      }
-
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      return res.send(receiptHtml);
+      return ApiResponse.success(res, 'Receipt data retrieved successfully.', {
+        payment,
+      });
     } catch (error) {
       next(error);
     }
   }
 
   /**
-   * Generates and streams official server-generated PDF buffer (Single or Batch) matching ID Card data flow
+   * Returns structured receipt data JSON (Single or Batch) for client-side @react-pdf/renderer generation
    */
   static async downloadReceiptPdf(req, res, next) {
     try {
@@ -859,28 +876,9 @@ class AdminFeesController {
         return ApiResponse.error(res, 'No active payment receipt records found.', null, 404);
       }
 
-      if (req.query.format === 'json') {
-        return ApiResponse.success(res, 'Receipt data retrieved successfully', receiptData);
-      }
-
-      const pdfBuffer = await FeeReceiptPdfService.generateReceiptPdfBuffer(receiptData);
-
-      let fileName = 'Fee_Receipts_Batch.pdf';
-      if (receiptData.length === 1) {
-        const p = receiptData[0];
-        const rNo = (p.receipt_no || `REC_${p.id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-        const sName = `${p.first_name || ''}_${p.last_name || ''}`.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Student';
-        fileName = `Fee_Receipt_${sName}_${rNo}.pdf`;
-      } else {
-        fileName = `Fee_Receipts_Batch_${receiptData.length}_${new Date().toISOString().split('T')[0]}.pdf`;
-      }
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.end(pdfBuffer);
+      return ApiResponse.success(res, 'Receipt data retrieved successfully', receiptData);
     } catch (error) {
-      console.error('Fee Receipt PDF generation error:', error);
+      console.error('Fee Receipt data retrieval error:', error);
       next(error);
     }
   }

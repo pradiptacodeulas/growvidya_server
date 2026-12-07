@@ -6,8 +6,28 @@ const AdminLibraryController = require('../controllers/adminLibrary.controller')
 
 router.use(authenticateToken);
 
-// 0. Dynamic Schema Options & Location Search for All Library Dropdowns
+// 0. Dynamic Schema Options, Lightweight Lookups & Location Search for All Library Dropdowns
 router.get('/options', rbacMiddleware(['Admin', 'Super Admin']), AdminLibraryController.getOptions);
+router.get(
+  '/lookups/:entity',
+  rbacMiddleware(
+    [
+      'library/catalog',
+      'library/copies',
+      'library/circulation',
+      'library/members',
+      'library/reservations',
+      'library/acquisitions',
+      'library/fines',
+      'library/audits',
+      'library/policies',
+      'library/settings',
+      'library/reports',
+    ],
+    'view'
+  ),
+  AdminLibraryController.getLookup
+);
 router.get('/locations/countries', rbacMiddleware(['library/catalog', 'library/members', 'library/settings'], 'view'), AdminLibraryController.searchCountries);
 router.get('/locations/cities', rbacMiddleware(['library/catalog', 'library/members', 'library/settings'], 'view'), AdminLibraryController.searchCities);
 

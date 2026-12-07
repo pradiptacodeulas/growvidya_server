@@ -1,5 +1,7 @@
 const { pool } = require('../config/db.config');
 const EmailService = require('./email.service');
+const config = require('../config/app.config');
+const { signOrderInvoiceToken } = require('../utils/pdfAsset.util');
 
 /**
  * Optional Subscription Lifecycle Alert Dispatcher.
@@ -241,15 +243,20 @@ class SubscriptionAlertService {
         console.warn('[SubscriptionAlertService] Welcome email error:', welcomeErr.message);
       }
 
-      // 2. Second Email: Official Tax Invoice Email with PDF Attachment
+      // 2. Second Email: Official Tax Invoice Summary Email with Signed Client-Side PDF Link (Choice 1 — Zero Server PDF)
       if (orderNo) {
         try {
           const SubscriptionFulfillmentService = require('./subscriptionFulfillment.service');
-          const SubscriptionInvoicePdfService = require('./subscriptionInvoicePdf.service');
           const order = await SubscriptionFulfillmentService.getOrderWithInvoice(orderNo, schoolId);
           if (order) {
-            const pdfBuffer = await SubscriptionInvoicePdfService.generateInvoicePdfBuffer(order);
             const resolvedInvNo = order.invoice_no || invoiceNo || order.order_no;
+            const sig = signOrderInvoiceToken(order.order_no);
+            const invoiceDownloadUrl = config.publicOnboardingUrl
+              ? `${config.publicOnboardingUrl}/payment/success?order_no=${encodeURIComponent(order.order_no)}&sig=${encodeURIComponent(sig)}&download=1`
+              : '';
+            const portalBillingUrl = config.publicPortalUrl
+              ? `${config.publicPortalUrl}/admin/subscription`
+              : '';
             const taxSummaryHtml =
               order.tax_type === 'intra_state'
                 ? `<div><strong>CGST (${order.cgst_percentage}%):</strong> ₹${Number(order.cgst_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
@@ -258,17 +265,29 @@ class SubscriptionAlertService {
                 ? `<div><strong>IGST (${order.igst_percentage}%):</strong> ₹${Number(order.igst_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>`
                 : '';
 
+            const ctaHtml = invoiceDownloadUrl
+              ? `<div style="margin: 22px 0; text-align: center;">
+                   <a href="${invoiceDownloadUrl}" style="display: inline-block; background: #0c2340; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 8px;">
+                     View / Download Official Tax Invoice (PDF)
+                   </a>
+                 </div>`
+              : '';
+
+            const portalNoteHtml = portalBillingUrl
+              ? `You can also view and download all your official tax invoices anytime inside your <a href="${portalBillingUrl}" style="color: #0284c7;">School Admin Portal → Subscription &amp; Billing</a>.`
+              : `You can also view and download your official A4 Tax Invoice PDF anytime from your School Admin Portal under <strong>Subscription &amp; Billing</strong>.`;
+
             await EmailService.sendEmail({
               to: targetEmail,
               toName: resolvedAdminName,
               subject: `Official Tax Invoice (${resolvedInvNo}) — ${resolvedSchoolName}`,
-              text: `Hello ${resolvedAdminName},\n\nPlease find attached the official tax invoice (${resolvedInvNo}) for your Growvidya subscription order (${order.order_no}).\n\nTotal Amount Paid: INR ${formattedAmt}\n\nThank you!`,
+              text: `Hello ${resolvedAdminName},\n\nYour official tax invoice (${resolvedInvNo}) for Growvidya subscription order (${order.order_no}) is ready.\n\nTotal Amount Paid: INR ${formattedAmt}${invoiceDownloadUrl ? `\n\nView / Download Tax Invoice PDF: ${invoiceDownloadUrl}` : ''}\n\nThank you!`,
               html: `
                 <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; color: #1e293b; line-height: 1.6;">
                   <h2 style="color: #1e293b; margin-top: 0;">Official Tax Invoice — ${resolvedInvNo}</h2>
                   <p>Hello <strong>${resolvedAdminName}</strong>,</p>
                   <p>
-                    Please find attached the official tax invoice PDF for <strong>${resolvedSchoolName}</strong>.
+                    Thank you for your subscription payment for <strong>${resolvedSchoolName}</strong>. Here is your official GST tax invoice summary:
                   </p>
                   <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin: 18px 0; font-size: 14px;">
                     <div><strong>Invoice Number:</strong> ${resolvedInvNo}</div>
@@ -277,18 +296,12 @@ class SubscriptionAlertService {
                     ${taxSummaryHtml}
                     <div style="margin-top: 6px; font-size: 15px;"><strong>Total Amount Paid:</strong> ₹${Number(order.grand_total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
                   </div>
+                  ${ctaHtml}
                   <p style="font-size: 13px; color: #64748b; margin-bottom: 0;">
-                    The printable A4 Tax Invoice PDF (<strong>${resolvedInvNo}.pdf</strong>) is attached to this email.
+                    ${portalNoteHtml}
                   </p>
                 </div>
               `,
-              attachments: [
-                {
-                  filename: `${resolvedInvNo}.pdf`,
-                  content: pdfBuffer,
-                  contentType: 'application/pdf',
-                },
-              ],
             });
           }
         } catch (invErr) {

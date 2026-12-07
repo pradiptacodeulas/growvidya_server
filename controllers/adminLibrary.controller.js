@@ -6,8 +6,8 @@ const LibraryCatalogModel = require('../models/libraryCatalog.model');
 const LibraryAcquisitionModel = require('../models/libraryAcquisition.model');
 const LibraryCirculationModel = require('../models/libraryCirculation.model');
 const LibraryFineAuditReportModel = require('../models/libraryFineAuditReport.model');
-const LibraryIdCardPdfService = require('../services/libraryIdCardPdf.service');
-const LibraryClearancePdfService = require('../services/libraryClearancePdf.service');
+const LibraryLookupModel = require('../models/libraryLookup.model');
+const { toBase64DataUri } = require('../utils/pdfAsset.util');
 
 const parsePositiveBranchId = (rawVal) => {
   if (rawVal === undefined || rawVal === null || rawVal === '' || typeof rawVal === 'boolean') return null;
@@ -150,6 +150,97 @@ class AdminLibraryController {
     try {
       const rows = await LibrarySettingModel.searchCities(req.query.search, req.query.limit);
       return ApiResponse.success(res, 'Cities retrieved.', rows);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  /**
+   * Zero-cache, lightweight indexed lookups for all synchronous Library dropdowns.
+   * GET /api/admin/library/lookups/:entity
+   */
+  static async getLookup(req, res, next) {
+    try {
+      const scope = AdminLibraryController.getScopedContext(req);
+      const entity = String(req.params.entity || '').trim().toLowerCase();
+      const q = req.query || {};
+      let rows = [];
+
+      switch (entity) {
+        case 'libraries':
+          rows = await LibraryLookupModel.getLibrariesLookup(scope.schoolId, scope.branchId);
+          break;
+        case 'racks':
+          rows = await LibraryLookupModel.getRacksLookup(scope.schoolId, scope.branchId, q.library_id);
+          break;
+        case 'categories':
+          rows = await LibraryLookupModel.getCategoriesLookup(scope.schoolId, scope.branchId);
+          break;
+        case 'authors':
+          rows = await LibraryLookupModel.getAuthorsLookup(scope.schoolId, scope.branchId);
+          break;
+        case 'publishers':
+          rows = await LibraryLookupModel.getPublishersLookup(scope.schoolId, scope.branchId);
+          break;
+        case 'policies':
+          rows = await LibraryLookupModel.getPoliciesLookup(scope.schoolId, scope.branchId, q.member_type);
+          break;
+        case 'vendors':
+          rows = await LibraryLookupModel.getVendorsLookup(scope.schoolId, scope.branchId);
+          break;
+        case 'books':
+          rows = await LibraryLookupModel.getBooksLookup(scope.schoolId, scope.branchId, q.library_id);
+          break;
+        case 'available-copies':
+          rows = await LibraryLookupModel.getAvailableCopiesLookup(scope.schoolId, scope.branchId, {
+            libraryId: q.library_id,
+            bookId: q.book_id,
+          });
+          break;
+        case 'members':
+          rows = await LibraryLookupModel.getMembersLookup(scope.schoolId, scope.branchId, {
+            memberType: q.member_type,
+            classId: q.class_id,
+            sectionId: q.section_id,
+            membershipStatus: q.membership_status,
+          });
+          break;
+        case 'member-candidates':
+          rows = await LibraryLookupModel.getMemberCandidatesLookup(scope.schoolId, scope.branchId, {
+            memberType: q.member_type,
+            classId: q.class_id,
+            sectionId: q.section_id,
+          });
+          break;
+        case 'no-dues-candidates':
+          rows = await LibraryLookupModel.getNoDuesCandidatesLookup(scope.schoolId, scope.branchId, {
+            targetType: q.target_type || q.member_type,
+            classId: q.class_id,
+            sectionId: q.section_id,
+          });
+          break;
+        case 'librarian-candidates':
+          rows = await LibraryLookupModel.getLibrarianCandidatesLookup(scope.schoolId, scope.branchId, {
+            roleType: q.role_type,
+          });
+          break;
+        case 'countries':
+          rows = await LibraryLookupModel.getCountriesLookup();
+          break;
+        case 'states':
+          rows = await LibraryLookupModel.getStatesLookup(q.country_id);
+          break;
+        case 'cities':
+          rows = await LibraryLookupModel.getCitiesLookup(q.state_id);
+          break;
+        default: {
+          const err = new Error(`Unsupported library lookup entity: ${entity}`);
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      return ApiResponse.success(res, `Library lookup '${entity}' retrieved.`, rows);
     } catch (err) {
       next(err);
     }
@@ -1454,17 +1545,15 @@ class AdminLibraryController {
         return ApiResponse.error(res, 'Library member not found.', null, 404);
       }
 
-      const pdfBuffer = await LibraryIdCardPdfService.generateLibraryIdCardPdfBuffer(member);
-      const safeCardNo = String(member.library_card_no || member.id).replace(
-        /[^a-zA-Z0-9_-]/g,
-        '_'
-      );
-      const fileName = `Library_ID_Card_${safeCardNo}.pdf`;
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.end(pdfBuffer);
+      const [schoolLogoUri, memberPhotoUri] = await Promise.all([
+        toBase64DataUri(member.school_logo, scope.schoolId),
+        toBase64DataUri(member.member_picture, scope.schoolId),
+      ]);
+      return ApiResponse.success(res, 'Library ID card data retrieved successfully.', {
+        ...member,
+        school_logo_data_uri: schoolLogoUri,
+        member_photo_data_uri: memberPhotoUri,
+      });
     } catch (err) {
       next(err);
     }
@@ -1887,16 +1976,12 @@ class AdminLibraryController {
         return ApiResponse.error(res, 'Library clearance certificate not found.', null, 404);
       }
 
-      const pdfBuffer = await LibraryClearancePdfService.generateClearanceCertificatePdfBuffer(
-        cert,
-        copyRaw
-      );
-      const safeNo = String(cert.certificate_no || `LCC-${cert.id}`).replace(/[^A-Za-z0-9_-]/g, '_');
-      const copySuffix = copyRaw === 'ALL' ? 'ALL_COPIES' : `${copyRaw}_COPY`;
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${safeNo}_${copySuffix}.pdf"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.send(pdfBuffer);
+      const schoolLogoUri = await toBase64DataUri(cert.school_logo, scope.schoolId);
+      return ApiResponse.success(res, 'Library clearance certificate data retrieved successfully.', {
+        certificate: cert,
+        copyType: copyRaw,
+        school_logo_data_uri: schoolLogoUri,
+      });
     } catch (err) {
       next(err);
     }

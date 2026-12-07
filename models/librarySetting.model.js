@@ -98,8 +98,97 @@ const ALLOWED_VOUCHER_TARGETS = {
   lib_clearance_certificates: 'certificate_no',
 };
 const PREFIX_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/;
-const OPTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
-let optionsCache = { data: null, expiresAt: 0 };
+
+const STATIC_LIBRARY_ENUMS = Object.freeze({
+  memberTypes: [
+    { code: 'STUDENT', label: 'Student' },
+    { code: 'TEACHER', label: 'Teacher' },
+    { code: 'STAFF', label: 'Staff' },
+  ],
+  authorRoles: [
+    { code: 'PRIMARY', label: 'Primary' },
+    { code: 'CO_AUTHOR', label: 'Co Author' },
+    { code: 'EDITOR', label: 'Editor' },
+    { code: 'TRANSLATOR', label: 'Translator' },
+  ],
+  acquisitionTypes: [
+    { code: 'PURCHASE', label: 'Purchase' },
+    { code: 'DONATION', label: 'Donation' },
+    { code: 'SCHOOL_TRANSFER', label: 'School Transfer' },
+    { code: 'SPECIMEN', label: 'Specimen' },
+  ],
+  acquisitionStatuses: [
+    { code: 'REQUESTED', label: 'Requested' },
+    { code: 'APPROVED', label: 'Approved' },
+    { code: 'ORDERED', label: 'Ordered' },
+    { code: 'PARTIALLY_RECEIVED', label: 'Partially Received' },
+    { code: 'RECEIVED', label: 'Received' },
+    { code: 'CANCELLED', label: 'Cancelled' },
+  ],
+  copyConditions: [
+    { code: 'NEW', label: 'New' },
+    { code: 'GOOD', label: 'Good' },
+    { code: 'FAIR', label: 'Fair' },
+    { code: 'POOR', label: 'Poor' },
+    { code: 'DAMAGED', label: 'Damaged' },
+  ],
+  availabilityStatuses: [
+    { code: 'AVAILABLE', label: 'Available' },
+    { code: 'ISSUED', label: 'Issued' },
+    { code: 'RESERVED_HOLD', label: 'Reserved Hold' },
+    { code: 'UNDER_REPAIR', label: 'Under Repair' },
+    { code: 'LOST', label: 'Lost' },
+    { code: 'WEEDED', label: 'Weeded' },
+  ],
+  membershipStatuses: [
+    { code: 'ACTIVE', label: 'Active' },
+    { code: 'SUSPENDED', label: 'Suspended' },
+    { code: 'CLEARED', label: 'Cleared' },
+  ],
+  returnConditions: [
+    { code: 'GOOD', label: 'Good' },
+    { code: 'FAIR', label: 'Fair' },
+    { code: 'DAMAGED', label: 'Damaged' },
+    { code: 'LOST', label: 'Lost' },
+  ],
+  loanStatuses: [
+    { code: 'ISSUED', label: 'Issued' },
+    { code: 'OVERDUE', label: 'Overdue' },
+    { code: 'RETURNED', label: 'Returned' },
+    { code: 'DAMAGED_RETURN', label: 'Damaged Return' },
+    { code: 'LOST_REPORTED', label: 'Lost Reported' },
+  ],
+  reservationStatuses: [
+    { code: 'QUEUED', label: 'Queued' },
+    { code: 'READY_FOR_PICKUP', label: 'Ready For Pickup' },
+    { code: 'FULFILLED', label: 'Fulfilled' },
+    { code: 'EXPIRED', label: 'Expired' },
+    { code: 'CANCELLED', label: 'Cancelled' },
+  ],
+  fineTypes: [
+    { code: 'OVERDUE', label: 'Overdue' },
+    { code: 'DAMAGE', label: 'Damage' },
+    { code: 'LOST_BOOK', label: 'Lost Book' },
+  ],
+  fineStatuses: [
+    { code: 'UNPAID', label: 'Unpaid' },
+    { code: 'PARTIAL', label: 'Partial' },
+    { code: 'PAID', label: 'Paid' },
+    { code: 'WAIVED', label: 'Waived' },
+  ],
+  auditStatuses: [
+    { code: 'IN_PROGRESS', label: 'In Progress' },
+    { code: 'PENDING_APPROVAL', label: 'Pending Approval' },
+    { code: 'COMPLETED', label: 'Completed' },
+    { code: 'CANCELLED', label: 'Cancelled' },
+  ],
+  scanResults: [
+    { code: 'PRESENT', label: 'Present' },
+    { code: 'MISSING', label: 'Missing' },
+    { code: 'MISPLACED_SHELF', label: 'Misplaced Shelf' },
+    { code: 'DAMAGED_FOUND', label: 'Damaged Found' },
+  ],
+});
 
 class LibrarySettingModel {
   /**
@@ -1378,109 +1467,7 @@ class LibrarySettingModel {
    * so the frontend never uses hardcoded static <option> lists.
    */
   static async getDynamicDropdownOptions(schoolId = null) {
-    let baseOptions = null;
-    if (optionsCache.data && Date.now() < optionsCache.expiresAt) {
-      baseOptions = optionsCache.data;
-    } else {
-      const targetColumns = [
-        { key: 'memberTypes', table: 'lib_member_policies', column: 'member_type' },
-        { key: 'authorRoles', table: 'lib_book_authors', column: 'author_role' },
-        { key: 'acquisitionTypes', table: 'lib_acquisitions', column: 'acq_type' },
-        { key: 'acquisitionStatuses', table: 'lib_acquisitions', column: 'acq_status' },
-        { key: 'copyConditions', table: 'lib_book_copies', column: 'copy_condition' },
-        { key: 'availabilityStatuses', table: 'lib_book_copies', column: 'availability_status' },
-        { key: 'membershipStatuses', table: 'lib_members', column: 'membership_status' },
-        { key: 'returnConditions', table: 'lib_circulations', column: 'return_condition' },
-        { key: 'loanStatuses', table: 'lib_circulations', column: 'loan_status' },
-        { key: 'reservationStatuses', table: 'lib_reservations', column: 'reservation_status' },
-        { key: 'fineTypes', table: 'lib_fines', column: 'fine_type' },
-        { key: 'fineStatuses', table: 'lib_fines', column: 'fine_status' },
-        { key: 'auditStatuses', table: 'lib_stock_verifications', column: 'audit_status' },
-        { key: 'scanResults', table: 'lib_stock_verification_items', column: 'scan_result' },
-      ];
-
-      const tableNames = Array.from(new Set(targetColumns.map((t) => t.table)));
-      const [rows] = await pool.query(
-        `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, COLUMN_TYPE AS column_type
-         FROM INFORMATION_SCHEMA.COLUMNS
-         WHERE TABLE_SCHEMA = DATABASE()
-           AND TABLE_NAME IN (?)`,
-        [tableNames]
-      );
-
-      const colMap = {};
-      for (const r of rows) {
-        colMap[`${r.table_name}.${r.column_name}`] = r.column_type;
-      }
-
-      const formatEnumLabel = (rawCode) =>
-        String(rawCode)
-          .split('_')
-          .filter(Boolean)
-          .map((w) =>
-            w.length <= 2 && w !== 'IN' && w !== 'TO'
-              ? w.toUpperCase()
-              : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
-          )
-          .join(' ');
-
-      const parseEnumValues = (columnTypeStr) => {
-        if (!columnTypeStr) return [];
-        const match = String(columnTypeStr).match(/^enum\((.*)\)$/i);
-        if (!match) return [];
-        const values = [];
-        const regex = /'((?:[^'\\]|\\.|'')*)'/g;
-        let m;
-        while ((m = regex.exec(match[1])) !== null) {
-          const code = m[1].replace(/''/g, "'");
-          values.push({
-            code,
-            label: formatEnumLabel(code),
-          });
-        }
-        return values;
-      };
-
-      const result = {};
-      for (const tc of targetColumns) {
-        const colType = colMap[`${tc.table}.${tc.column}`];
-        result[tc.key] = parseEnumValues(colType);
-      }
-
-      try {
-        const [countryRows] = await pool.query(
-          `SELECT id, name, name AS country_name, shortname AS country_code
-           FROM countries
-           WHERE status = 1 OR status IS NULL
-           ORDER BY name ASC`
-        );
-        result.countries = countryRows;
-      } catch (err) {
-        console.error('[LibrarySettingModel.getDynamicDropdownOptions] countries query failed:', err.message);
-        result.countries = [];
-      }
-
-      try {
-        const [cityRows] = await pool.query(
-          `SELECT c.id, c.name, c.name AS city_name, c.state_id
-           FROM cities c
-           INNER JOIN states s ON c.state_id = s.id_state
-           INNER JOIN countries co ON s.country_id = co.id
-           WHERE (co.status = 1 OR co.status IS NULL)
-           ORDER BY c.name ASC
-           LIMIT 500`
-        );
-        result.cities = cityRows;
-      } catch (err) {
-        console.error('[LibrarySettingModel.getDynamicDropdownOptions] cities query failed:', err.message);
-        result.cities = [];
-      }
-
-      optionsCache = { data: result, expiresAt: Date.now() + OPTIONS_CACHE_TTL_MS };
-      baseOptions = result;
-    }
-
-    // Tenant-scoped paymentMethods (never shared across schools via global cache)
+    // Tenant-scoped paymentMethods (always queried fresh, zero cache, zero INFORMATION_SCHEMA/cities scan)
     let paymentMethods = [];
     if (schoolId) {
       try {
@@ -1498,7 +1485,7 @@ class LibrarySettingModel {
       }
     }
 
-    return { ...baseOptions, paymentMethods };
+    return { ...STATIC_LIBRARY_ENUMS, paymentMethods };
   }
 
   static async searchCountries(search = '', limit = 25) {

@@ -1,8 +1,7 @@
 const { pool } = require('../config/db.config');
 const AdminExaminationModel = require('../models/adminExamination.model');
-const MarksheetPdfService = require('../services/marksheetPdf.service');
-const AdmitCardPdfService = require('../services/admitCardPdf.service');
 const ApiResponse = require('../utils/api.response');
+const { toBase64DataUri } = require('../utils/pdfAsset.util');
 
 class AdminExaminationController {
   // =========================================================
@@ -1224,25 +1223,22 @@ class AdminExaminationController {
         );
       }
 
-      if (req.query.format === 'json') {
-        return ApiResponse.success(res, 'Marksheet data retrieved successfully', marksheetData);
-      }
-
-      const pdfBuffer = await MarksheetPdfService.generateMarksheetPdfBuffer(marksheetData);
-
-      let fileName = 'Student_Marksheet.pdf';
-      if (marksheetData.length === 1 && marksheetData[0].student) {
-        const s = marksheetData[0].student;
-        const sName = `${s.first_name || ''}_${s.last_name || ''}`.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Student';
-        fileName = `Marksheet_${sName}_${s.admission_no || s.id || ''}.pdf`;
-      } else {
-        fileName = `Marksheet_Batch_${new Date().toISOString().split('T')[0]}.pdf`;
-      }
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.end(pdfBuffer);
+      const enriched = await Promise.all(
+        marksheetData.map(async (item) => {
+          const schoolLogoPath = item.school?.school_logo || item.school_logo || '';
+          const studentPhotoPath = item.student?.picture || item.student?.photo || '';
+          const [schoolLogoUri, studentPhotoUri] = await Promise.all([
+            toBase64DataUri(schoolLogoPath, schoolId),
+            toBase64DataUri(studentPhotoPath, schoolId),
+          ]);
+          return {
+            ...item,
+            school_logo_data_uri: schoolLogoUri,
+            student_photo_data_uri: studentPhotoUri,
+          };
+        })
+      );
+      return ApiResponse.success(res, 'Marksheet data retrieved successfully', enriched);
     } catch (error) {
       console.error('Marksheet PDF generation error:', error);
       next(error);
@@ -1301,25 +1297,22 @@ class AdminExaminationController {
         return ApiResponse.error(res, 'No student records found for the selected criteria to generate Admit Cards', null, 404);
       }
 
-      if (req.query.format === 'json') {
-        return ApiResponse.success(res, 'Admit card data retrieved successfully', admitCardData);
-      }
-
-      const pdfBuffer = await AdmitCardPdfService.generateAdmitCardPdfBuffer(admitCardData);
-
-      let fileName = 'Student_Admit_Card.pdf';
-      if (admitCardData.length === 1 && admitCardData[0].student) {
-        const s = admitCardData[0].student;
-        const sName = `${s.first_name || ''}_${s.last_name || ''}`.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Student';
-        fileName = `AdmitCard_${sName}_${s.admission_no || s.id || ''}.pdf`;
-      } else {
-        fileName = `AdmitCards_Batch_${new Date().toISOString().split('T')[0]}.pdf`;
-      }
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.end(pdfBuffer);
+      const enriched = await Promise.all(
+        admitCardData.map(async (item) => {
+          const schoolLogoPath = item.school?.school_logo || item.school_logo || '';
+          const studentPhotoPath = item.student?.picture || item.student?.photo || '';
+          const [schoolLogoUri, studentPhotoUri] = await Promise.all([
+            toBase64DataUri(schoolLogoPath, schoolId),
+            toBase64DataUri(studentPhotoPath, schoolId),
+          ]);
+          return {
+            ...item,
+            school_logo_data_uri: schoolLogoUri,
+            student_photo_data_uri: studentPhotoUri,
+          };
+        })
+      );
+      return ApiResponse.success(res, 'Admit card data retrieved successfully', enriched);
     } catch (error) {
       console.error('Admit Card PDF generation error:', error);
       next(error);

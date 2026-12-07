@@ -1,9 +1,9 @@
 const path = require('path');
 const fs = require('fs');
 const CertificateModel = require('../models/certificate.model');
-const CertificatePdfService = require('../services/certificatePdf.service');
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
+const { toBase64DataUri } = require('../utils/pdfAsset.util');
 
 // Helper to parse JPEG image dimensions
 function getJpegDimensions(buffer) {
@@ -1014,21 +1014,15 @@ exports.downloadIssuedCertificate = async (req, res) => {
       borderImg,
     };
 
-    // If client specifically asks for JSON data (e.g. for preview modal)
-    if (req.query.format === 'json') {
-      return ApiResponse.success(res, 'Certificate data retrieved successfully', certWithBorder);
-    }
-
-    // Generate PDF Buffer on the backend from HTML/CSS template
-    const pdfBuffer = await CertificatePdfService.generateCertificatesPdfBuffer(certWithBorder);
-
-    const studentName = `${cert.first_name || ''}_${cert.last_name || ''}`.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Student';
-    const fileName = `Certificate_${studentName}_${cert.id}.pdf`;
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-    res.setHeader('Content-Length', pdfBuffer.length);
-    return res.end(pdfBuffer);
+    const [schoolLogoUri, borderImageUri] = await Promise.all([
+      toBase64DataUri(certWithBorder.school_logo, schoolId),
+      toBase64DataUri(certWithBorder.borderImg || certWithBorder.border, schoolId),
+    ]);
+    return ApiResponse.success(res, 'Certificate data retrieved successfully', {
+      ...certWithBorder,
+      school_logo_data_uri: schoolLogoUri,
+      border_image_data_uri: borderImageUri,
+    });
   } catch (err) {
     console.error('Error in downloadIssuedCertificate:', err);
     return ApiResponse.error(res, 'Failed to generate certificate PDF', null, 500);
@@ -1083,21 +1077,20 @@ exports.downloadBulkIssuedCertificates = async (req, res) => {
       borderImg: borderMap[String(cert.certificate_border_id)] || borderMap[String(cert.border)] || null,
     }));
 
-    // If client specifically asks for JSON data
-    if (req.query.format === 'json') {
-      return ApiResponse.success(res, 'Bulk certificates data retrieved successfully', certsWithBorders);
-    }
-
-    // Generate multi-page PDF buffer on the backend
-    const pdfBuffer = await CertificatePdfService.generateCertificatesPdfBuffer(certsWithBorders);
-
-    const todayStr = new Date().toISOString().split('T')[0];
-    const fileName = `Student_Certificates_${todayStr}.pdf`;
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-    res.setHeader('Content-Length', pdfBuffer.length);
-    return res.end(pdfBuffer);
+    const enriched = await Promise.all(
+      certsWithBorders.map(async (c) => {
+        const [schoolLogoUri, borderImageUri] = await Promise.all([
+          toBase64DataUri(c.school_logo, schoolId),
+          toBase64DataUri(c.borderImg || c.border, schoolId),
+        ]);
+        return {
+          ...c,
+          school_logo_data_uri: schoolLogoUri,
+          border_image_data_uri: borderImageUri,
+        };
+      })
+    );
+    return ApiResponse.success(res, 'Bulk certificates data retrieved successfully', enriched);
   } catch (err) {
     console.error('Error in downloadBulkIssuedCertificates:', err);
     return ApiResponse.error(res, 'Failed to generate bulk certificate PDF', null, 500);

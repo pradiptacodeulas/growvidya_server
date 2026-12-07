@@ -1,6 +1,6 @@
 const AdminIdCardModel = require('../models/adminIdCard.model');
-const IdCardPdfService = require('../services/idCardPdf.service');
 const ApiResponse = require('../utils/api.response');
+const { toBase64DataUri, generateQrDataUri } = require('../utils/pdfAsset.util');
 
 class AdminIdCardController {
   /**
@@ -76,25 +76,34 @@ class AdminIdCardController {
         );
       }
 
-      if (req.query.format === 'json') {
-        return ApiResponse.success(res, 'ID card data retrieved successfully', cardData);
-      }
-
-      const pdfBuffer = await IdCardPdfService.generateIdCardPdfBuffer(type, cardData);
-
-      let fileName = `ID_Cards_${type.toUpperCase()}.pdf`;
-      if (cardData.length === 1 && cardData[0].candidate) {
-        const c = cardData[0].candidate;
-        const cName = `${c.first_name || ''}_${c.last_name || ''}`.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'Member';
-        fileName = `IDCard_${type}_${cName}_${c.id}.pdf`;
-      } else {
-        fileName = `IDCards_${type}_Batch_${cardData.length}_${new Date().toISOString().split('T')[0]}.pdf`;
-      }
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.end(pdfBuffer);
+      const bgMap = await AdminIdCardModel.getBloodGroupMap().catch(() => ({}));
+      const enriched = await Promise.all(
+        cardData.map(async (item) => {
+          const school = item.school || {};
+          const person = item.candidate || item.student || item.teacher || item.staff || {};
+          const [schoolLogoUri, photoUri, qrCodeUri] = await Promise.all([
+            toBase64DataUri(school.school_logo, schoolId),
+            toBase64DataUri(person.picture || person.photo || person.image, schoolId),
+            type === 'student'
+              ? generateQrDataUri(person.admission_number || person.admission_no)
+              : Promise.resolve(''),
+          ]);
+          const rawBg = person.blood_group ? String(person.blood_group).trim() : '';
+          const resolvedBg = rawBg && bgMap[rawBg] ? bgMap[rawBg] : /^\d+$/.test(rawBg) ? '' : rawBg;
+          return {
+            ...item,
+            type,
+            school_logo_data_uri: schoolLogoUri,
+            photo_data_uri: photoUri,
+            qr_code_data_uri: qrCodeUri,
+            blood_group_label: resolvedBg || '—',
+          };
+        })
+      );
+      return ApiResponse.success(res, 'ID card data retrieved successfully', {
+        type,
+        items: enriched,
+      });
     } catch (error) {
       console.error('ID Card PDF generation error:', error);
       next(error);

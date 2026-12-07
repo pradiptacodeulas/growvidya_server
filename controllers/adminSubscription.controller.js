@@ -3,7 +3,7 @@ const SubscriptionModel = require('../models/subscription.model');
 const CouponModel = require('../models/coupon.model');
 const SubscriptionPolicyService = require('../services/subscriptionPolicy.service');
 const SubscriptionFulfillmentService = require('../services/subscriptionFulfillment.service');
-const SubscriptionInvoicePdfService = require('../services/subscriptionInvoicePdf.service');
+const { buildSubscriptionInvoicePayload } = require('../utils/pdfAsset.util');
 const StorageQuotaService = require('../services/storageQuota.service');
 const ApiResponse = require('../utils/api.response');
 const { getRazorpayConfig } = require('../config/razorpay.config');
@@ -883,13 +883,8 @@ class AdminSubscriptionController {
         return ApiResponse.error(res, 'Order or invoice not found.', null, 404);
       }
 
-      const pdfBuffer = await SubscriptionInvoicePdfService.generateInvoicePdfBuffer(order);
-      const fileName = `${order.invoice_no || order.order_no}.pdf`;
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.send(pdfBuffer);
+      const payload = await buildSubscriptionInvoicePayload(order);
+      return ApiResponse.success(res, 'Tax invoice payload retrieved successfully.', payload);
     } catch (error) {
       next(error);
     }

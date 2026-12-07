@@ -49,5 +49,7 @@ module.exports = {
   corsOrigins,
   corsOrigin: corsOrigins.length > 0 ? corsOrigins : 'http://localhost:5173',
   legacyUploadPath: process.env.LEGACY_UPLOAD_PATH || null,
+  publicOnboardingUrl: (process.env.PUBLIC_ONBOARDING_URL || '').trim().replace(/\/+$/, ''),
+  publicPortalUrl: (process.env.PUBLIC_PORTAL_URL || '').trim().replace(/\/+$/, ''),
 };
 

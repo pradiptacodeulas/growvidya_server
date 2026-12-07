@@ -8,7 +8,7 @@ const EmailCredentialModel = require('../models/emailCredential.model');
 const FooterSettingModel = require('../models/footerSetting.model');
 const GstSettingModel = require('../models/gstSetting.model');
 const SaasModel = require('../models/saas.model');
-const SubscriptionInvoicePdfService = require('../services/subscriptionInvoicePdf.service');
+const { buildSubscriptionInvoicePayload } = require('../utils/pdfAsset.util');
 const EmailService = require('../services/email.service');
 const SubscriptionFulfillmentService = require('../services/subscriptionFulfillment.service');
 const SubscriptionAlertService = require('../services/subscriptionAlert.service');
@@ -332,13 +332,8 @@ class SaasAdminController {
         return ApiResponse.notFound(res, 'Order / Invoice record not found.');
       }
 
-      const pdfBuffer = await SubscriptionInvoicePdfService.generateInvoicePdfBuffer(order);
-      const fileName = `${order.invoice_no || order.order_no}.pdf`;
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
-      res.setHeader('Content-Length', pdfBuffer.length);
-      return res.send(pdfBuffer);
+      const payload = await buildSubscriptionInvoicePayload(order);
+      return ApiResponse.success(res, 'Tax invoice payload retrieved successfully.', payload);
     } catch (error) {
       next(error);
     }
