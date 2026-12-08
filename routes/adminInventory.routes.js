@@ -24,12 +24,25 @@ router.post('/units', rbacMiddleware('inventory/masters', 'add'), AdminInventory
 router.put('/units/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateUnit);
 router.delete('/units/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteUnit);
 
+router.get('/store-types', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/transfers', 'inventory/audits', 'inventory/grn'], 'view'), AdminInventoryController.getStoreTypes);
+router.post('/store-types', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createStoreType);
+router.put('/store-types/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateStoreType);
+router.delete('/store-types/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteStoreType);
+
+router.get('/item-types', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits', 'inventory/reports'], 'view'), AdminInventoryController.getItemTypes);
+router.post('/item-types', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createItemType);
+router.put('/item-types/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateItemType);
+router.delete('/item-types/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteItemType);
+
+router.get('/store-keepers', rbacMiddleware(['inventory/masters', 'inventory/stock'], 'view'), AdminInventoryController.getStoreKeepers);
+
 router.get('/stores', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/transfers', 'inventory/audits', 'inventory/grn'], 'view'), AdminInventoryController.getStores);
 router.post('/stores', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createStore);
 router.put('/stores/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateStore);
 router.delete('/stores/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteStore);
 
 router.get('/items', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits'], 'view'), AdminInventoryController.getItems);
+router.get('/items/:id', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits'], 'view'), AdminInventoryController.getItemById);
 router.post('/items', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createItem);
 router.put('/items/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateItem);
 router.delete('/items/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteItem);
@@ -46,6 +59,7 @@ router.delete('/item-suppliers/:id', rbacMiddleware('inventory/suppliers', 'dele
 
 // 4. Academic Kit Bundles
 router.get('/kits', rbacMiddleware(['inventory/kits', 'inventory/issuance'], 'view'), AdminInventoryController.getKitBundles);
+router.get('/kits/:id', rbacMiddleware(['inventory/kits', 'inventory/issuance'], 'view'), AdminInventoryController.getKitBundleById);
 router.post('/kits', rbacMiddleware('inventory/kits', 'add'), AdminInventoryController.createKitBundle);
 router.put('/kits/:id', rbacMiddleware('inventory/kits', 'edit'), AdminInventoryController.updateKitBundle);
 router.delete('/kits/:id', rbacMiddleware('inventory/kits', 'delete'), AdminInventoryController.deleteKitBundle);

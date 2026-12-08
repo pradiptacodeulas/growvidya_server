@@ -1,10 +1,14 @@
 const { pool } = require('../config/db.config');
 const InventorySettingModel = require('./inventorySetting.model');
 const InventoryStockModel = require('./inventoryStock.model');
+const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryTransferModel {
-  static async getTransfers(schoolId, branchId = null, { transferStatus = '', search = '' } = {}) {
-    let sql = `
+  static async getTransfers(schoolId, branchId = null, query = {}) {
+    const { transferStatus = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT t.*,
              fb.branch_name AS from_branch_name,
              fs.store_name AS from_store_name,
@@ -23,26 +27,47 @@ class InventoryTransferModel {
       LEFT JOIN user_master ur ON t.requested_by = ur.id
       LEFT JOIN user_master ud ON t.dispatched_by = ud.id
       LEFT JOIN user_master urec ON t.received_by = urec.id
-      WHERE t.school_id = ? AND t.status != 4
     `;
+    let whereSql = ` WHERE t.school_id = ? AND t.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND (t.from_branch_id = ? OR t.to_branch_id = ?)`;
+      whereSql += ` AND (t.from_branch_id = ? OR t.to_branch_id = ?)`;
       params.push(Number(branchId), Number(branchId));
     }
     if (transferStatus) {
-      sql += ` AND t.transfer_status = ?`;
+      whereSql += ` AND t.transfer_status = ?`;
       params.push(String(transferStatus));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (t.transfer_number LIKE ? OR fs.store_name LIKE ? OR ts.store_name LIKE ?)`;
+      whereSql += ` AND (t.transfer_number LIKE ? OR fs.store_name LIKE ? OR ts.store_name LIKE ?)`;
       params.push(q, q, q);
     }
 
-    sql += ` ORDER BY t.id DESC`;
-    const [transfers] = await pool.query(sql, params);
+    let total = 0;
+    let transfers;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_transfers t
+         INNER JOIN branch_master fb ON t.from_branch_id = fb.id
+         INNER JOIN inv_stores fs ON t.from_store_id = fs.id
+         INNER JOIN branch_master tb ON t.to_branch_id = tb.id
+         INNER JOIN inv_stores ts ON t.to_store_id = ts.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY t.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      transfers = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY t.id DESC`, params);
+      transfers = rows;
+    }
 
     if (transfers.length > 0) {
       const trfIds = transfers.map((t) => t.id);
@@ -65,7 +90,7 @@ class InventoryTransferModel {
       }
     }
 
-    return transfers;
+    return pg.enabled ? formatPaginatedResult(transfers, total, pg) : transfers;
   }
 
   /**
@@ -93,13 +118,31 @@ class InventoryTransferModel {
       await conn.beginTransaction();
 
       const [stores] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id IN (?, ?) AND school_id = ? AND status != 4`,
+        `SELECT id, branch_id FROM inv_stores WHERE id IN (?, ?) AND school_id = ? AND status = 1`,
         [fromStoreId, toStoreId, schoolId]
       );
       const fromStore = stores.find((s) => Number(s.id) === fromStoreId);
       const toStore = stores.find((s) => Number(s.id) === toStoreId);
       if (!fromStore || !toStore) {
-        throw new Error('Source or destination store not found.');
+        const err = new Error('Source or destination store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const transferItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
+      if (transferItemIds.length === 0) {
+        const err = new Error('At least one valid transfer item is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const [activeTransferItems] = await conn.query(
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+        [transferItemIds, schoolId]
+      );
+      if (activeTransferItems.length !== transferItemIds.length) {
+        const err = new Error('One or more transfer catalog items are invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
 
       const trfNo = await InventorySettingModel.generateVoucherNumber(

@@ -34,16 +34,36 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 2. inv_categories (Hierarchical categories, school-wide or branch-specific)
+      // 2a. inv_item_types (Dynamic Item Types Master, school-wide or branch-specific)
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS inv_item_types (
+          id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          school_id INT(11) NOT NULL,
+          branch_id INT(11) DEFAULT NULL,
+          type_name VARCHAR(150) NOT NULL,
+          type_code VARCHAR(50) NOT NULL,
+          is_returnable_default TINYINT(1) NOT NULL DEFAULT 0,
+          description TEXT DEFAULT NULL,
+          status INT(11) NOT NULL DEFAULT 1,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_inv_item_type_code (school_id, type_code),
+          INDEX idx_inv_item_type_school_branch (school_id, branch_id, status),
+          CONSTRAINT fk_inv_item_type_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_item_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 2. inv_categories (Item categories, school-wide or branch-specific)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_categories (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
           branch_id INT(11) DEFAULT NULL,
-          parent_id INT(11) DEFAULT NULL,
           category_name VARCHAR(150) NOT NULL,
           category_code VARCHAR(50) NOT NULL,
-          default_item_type ENUM('CONSUMABLE','RETURNABLE_ASSET','SALEABLE_MERCHANDISE') NOT NULL DEFAULT 'CONSUMABLE',
+          default_item_type_id INT(11) DEFAULT NULL,
+          default_item_type VARCHAR(50) DEFAULT NULL,
           description TEXT DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -52,7 +72,7 @@ class InventorySettingModel {
           INDEX idx_inv_cat_school_branch (school_id, branch_id, status),
           CONSTRAINT fk_inv_cat_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_cat_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL,
-          CONSTRAINT fk_inv_cat_parent FOREIGN KEY (parent_id) REFERENCES inv_categories(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_cat_default_item_type FOREIGN KEY (default_item_type_id) REFERENCES inv_item_types(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -75,7 +95,26 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 4. inv_stores (Strict Campus Ownership: branch_id NOT NULL)
+      // 4. inv_store_types (Dynamic Campus Store Types Master)
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS inv_store_types (
+          id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          school_id INT(11) NOT NULL,
+          branch_id INT(11) DEFAULT NULL,
+          type_name VARCHAR(150) NOT NULL,
+          type_code VARCHAR(50) NOT NULL,
+          description TEXT DEFAULT NULL,
+          status INT(11) NOT NULL DEFAULT 1,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_inv_store_type_code (school_id, type_code),
+          INDEX idx_inv_store_type_school_branch (school_id, branch_id, status),
+          CONSTRAINT fk_inv_store_type_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_store_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 4b. inv_stores (Strict Campus Ownership: branch_id NOT NULL)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_stores (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -83,7 +122,7 @@ class InventorySettingModel {
           branch_id INT(11) NOT NULL,
           store_name VARCHAR(150) NOT NULL,
           store_code VARCHAR(50) NOT NULL,
-          store_type ENUM('CENTRAL_WAREHOUSE','DEPARTMENT_STORE','LAB','LIBRARY','HOSTEL_STORE','TRANSPORT_GARAGE') NOT NULL DEFAULT 'CENTRAL_WAREHOUSE',
+          store_type_id INT(11) NOT NULL,
           keeper_user_id INT(11) DEFAULT NULL,
           location_details VARCHAR(255) DEFAULT NULL,
           is_default_store TINYINT(1) NOT NULL DEFAULT 0,
@@ -92,8 +131,10 @@ class InventorySettingModel {
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           UNIQUE KEY uq_inv_store_code (school_id, branch_id, store_code),
           INDEX idx_inv_store_school_branch (school_id, branch_id, status),
+          INDEX idx_inv_store_type (school_id, store_type_id),
           CONSTRAINT fk_inv_store_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_store_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_store_type FOREIGN KEY (store_type_id) REFERENCES inv_store_types(id) ON DELETE RESTRICT,
           CONSTRAINT fk_inv_store_keeper FOREIGN KEY (keeper_user_id) REFERENCES user_master(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
@@ -111,7 +152,8 @@ class InventorySettingModel {
           sku_code VARCHAR(80) NOT NULL,
           item_name VARCHAR(200) NOT NULL,
           description TEXT DEFAULT NULL,
-          item_type ENUM('CONSUMABLE','RETURNABLE_ASSET','SALEABLE_MERCHANDISE') NOT NULL DEFAULT 'CONSUMABLE',
+          item_type_id INT(11) DEFAULT NULL,
+          item_type VARCHAR(50) DEFAULT NULL,
           is_serialized TINYINT(1) NOT NULL DEFAULT 0,
           is_batch_tracked TINYINT(1) NOT NULL DEFAULT 0,
           standard_purchase_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -125,9 +167,11 @@ class InventorySettingModel {
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           UNIQUE KEY uq_inv_item_sku (school_id, sku_code),
           INDEX idx_inv_item_school_branch (school_id, branch_id, category_id, status),
+          INDEX idx_inv_item_type (school_id, item_type_id),
           CONSTRAINT fk_inv_item_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_item_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_item_category FOREIGN KEY (category_id) REFERENCES inv_categories(id),
+          CONSTRAINT fk_inv_item_type FOREIGN KEY (item_type_id) REFERENCES inv_item_types(id) ON DELETE RESTRICT,
           CONSTRAINT fk_inv_item_base_unit FOREIGN KEY (base_unit_id) REFERENCES inv_units(id),
           CONSTRAINT fk_inv_item_purch_unit FOREIGN KEY (purchase_unit_id) REFERENCES inv_units(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_item_fee_comp FOREIGN KEY (fee_component_id) REFERENCES fee_components(id) ON DELETE SET NULL,
@@ -153,7 +197,6 @@ class InventorySettingModel {
           payment_terms_days INT(11) NOT NULL DEFAULT 30,
           bank_account_no VARCHAR(60) DEFAULT NULL,
           bank_ifsc_code VARCHAR(30) DEFAULT NULL,
-          rating DECIMAL(3,2) NOT NULL DEFAULT 5.00,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -197,7 +240,7 @@ class InventorySettingModel {
           academic_year_id INT(11) DEFAULT NULL,
           class_id INT(11) DEFAULT NULL,
           section_id INT(11) DEFAULT NULL,
-          applicable_gender ENUM('ALL','MALE','FEMALE') NOT NULL DEFAULT 'ALL',
+          applicable_gender_id INT(11) DEFAULT NULL,
           bundle_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
           fee_component_id INT(11) DEFAULT NULL,
           description TEXT DEFAULT NULL,
@@ -211,6 +254,7 @@ class InventorySettingModel {
           CONSTRAINT fk_inv_kit_ay FOREIGN KEY (academic_year_id) REFERENCES academic_year_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_class FOREIGN KEY (class_id) REFERENCES class_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_section FOREIGN KEY (section_id) REFERENCES section_master(id) ON DELETE SET NULL,
+          CONSTRAINT fk_inv_kit_gender FOREIGN KEY (applicable_gender_id) REFERENCES gender_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_fee_comp FOREIGN KEY (fee_component_id) REFERENCES fee_components(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
@@ -787,7 +831,8 @@ class InventorySettingModel {
   }
 
   /**
-   * Seed 1:1 inv_tenant_settings row, default UOMs, default categories, and a primary campus store if missing.
+   * Ensure the 1:1 inv_tenant_settings row exists for a school.
+   * Zero static/default master rows are auto-seeded (masters are created manually by admins).
    */
   static async ensureTenantDefaults(schoolId, mainBranchId = null, externalConn = null) {
     const db = externalConn || pool;
@@ -802,63 +847,6 @@ class InventorySettingModel {
       ) VALUES (?, 'WEIGHTED_AVG', 'PO', 'GRN', 'ISS', 'TRF', 'REQ', 'RET', 'AUD', 1, 10000.00, 1, 1, 30, 1)`,
       [parsedSchoolId]
     );
-
-    // Ensure standard UOMs exist for the tenant if none exist yet
-    const [unitCount] = await db.query(
-      `SELECT COUNT(*) AS cnt FROM inv_units WHERE school_id = ? AND status != 4`,
-      [parsedSchoolId]
-    );
-    if (Number(unitCount[0]?.cnt || 0) === 0) {
-      await db.query(
-        `INSERT IGNORE INTO inv_units (school_id, unit_name, unit_symbol, allow_decimal, status) VALUES
-         (?, 'Pieces', 'PCS', 0, 1),
-         (?, 'Boxes', 'BOX', 0, 1),
-         (?, 'Sets', 'SET', 0, 1),
-         (?, 'Liters', 'LTR', 1, 1),
-         (?, 'Kilograms', 'KG', 1, 1)`,
-        [parsedSchoolId, parsedSchoolId, parsedSchoolId, parsedSchoolId, parsedSchoolId]
-      );
-    }
-
-    // Ensure standard categories exist for the tenant if none exist yet
-    const [catCount] = await db.query(
-      `SELECT COUNT(*) AS cnt FROM inv_categories WHERE school_id = ? AND status != 4`,
-      [parsedSchoolId]
-    );
-    if (Number(catCount[0]?.cnt || 0) === 0) {
-      await db.query(
-        `INSERT IGNORE INTO inv_categories (school_id, category_name, category_code, default_item_type, description, status) VALUES
-         (?, 'Stationery & Office Supplies', 'CAT-STAT', 'CONSUMABLE', 'General classroom and administrative stationery', 1),
-         (?, 'IT & Classroom Equipment', 'CAT-IT', 'RETURNABLE_ASSET', 'Computers, projectors, tablets, and lab hardware', 1),
-         (?, 'Student Uniforms & Textbooks', 'CAT-KIT', 'SALEABLE_MERCHANDISE', 'Saleable academic books, notebooks, and uniform kits', 1),
-         (?, 'Science & Lab Consumables', 'CAT-LAB', 'CONSUMABLE', 'Chemicals, glassware, and laboratory supplies', 1)`,
-        [parsedSchoolId, parsedSchoolId, parsedSchoolId, parsedSchoolId]
-      );
-    }
-
-    // Ensure primary campus store exists if a branch exists
-    let resolvedBranch = mainBranchId ? Number(mainBranchId) : null;
-    if (!resolvedBranch) {
-      const [bRows] = await db.query(
-        `SELECT id FROM branch_master WHERE school_id = ? AND status IN (1, 2) ORDER BY is_main_branch DESC, id ASC LIMIT 1`,
-        [parsedSchoolId]
-      );
-      resolvedBranch = bRows[0]?.id || null;
-    }
-
-    if (resolvedBranch) {
-      const [storeCount] = await db.query(
-        `SELECT COUNT(*) AS cnt FROM inv_stores WHERE school_id = ? AND branch_id = ? AND status != 4`,
-        [parsedSchoolId, resolvedBranch]
-      );
-      if (Number(storeCount[0]?.cnt || 0) === 0) {
-        await db.query(
-          `INSERT IGNORE INTO inv_stores (school_id, branch_id, store_name, store_code, store_type, is_default_store, status)
-           VALUES (?, ?, 'Central Campus Store', 'MAIN-STORE', 'CENTRAL_WAREHOUSE', 1, 1)`,
-          [parsedSchoolId, resolvedBranch]
-        );
-      }
-    }
   }
 
   static async getSettings(schoolId, conn = null) {
@@ -957,16 +945,12 @@ class InventorySettingModel {
    */
   static async getDynamicDropdownOptions() {
     const targetColumns = [
-      { key: 'itemTypes', table: 'inv_items', column: 'item_type' },
-      { key: 'categoryItemTypes', table: 'inv_categories', column: 'default_item_type' },
-      { key: 'storeTypes', table: 'inv_stores', column: 'store_type' },
       { key: 'valuationMethods', table: 'inv_tenant_settings', column: 'valuation_method' },
       { key: 'requisitionTypes', table: 'inv_requisitions', column: 'requisition_type' },
       { key: 'priorities', table: 'inv_requisitions', column: 'priority' },
       { key: 'paymentStatuses', table: 'inv_grn', column: 'payment_status' },
       { key: 'recipientTypes', table: 'inv_issues', column: 'recipient_type' },
       { key: 'returnDispositions', table: 'inv_returns', column: 'return_disposition' },
-      { key: 'applicableGenders', table: 'inv_kit_bundles', column: 'applicable_gender' },
       { key: 'txnTypes', table: 'inv_stock_ledger', column: 'txn_type' },
       { key: 'assetConditions', table: 'inv_asset_serials', column: 'condition_status' },
       { key: 'assetLifecycleStates', table: 'inv_asset_serials', column: 'lifecycle_state' },
@@ -1015,6 +999,14 @@ class InventorySettingModel {
       const colType = colMap[`${tc.table}.${tc.column}`];
       result[tc.key] = parseEnumValues(colType);
     }
+
+    const [genderRows] = await pool.query(`SELECT id, gender FROM gender_master ORDER BY id ASC`);
+    result.applicableGenders = (genderRows || []).map((g) => ({
+      id: g.id,
+      value: String(g.id),
+      code: String(g.id),
+      label: g.gender,
+    }));
 
     return result;
   }

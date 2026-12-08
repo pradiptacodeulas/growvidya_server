@@ -14,6 +14,7 @@ class ParentInventoryController {
         }),
         InventoryCatalogModel.getKitBundles(ctx.schoolId, ctx.branchId, {
           classId: ctx.classId,
+          status: 1,
         }),
         InventoryIssueModel.checkNoDues(ctx.schoolId, {
           recipientType: 'STUDENT',

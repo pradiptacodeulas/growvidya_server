@@ -1,15 +1,14 @@
 const { pool } = require('../config/db.config');
 const InventorySettingModel = require('./inventorySetting.model');
 const InventoryStockModel = require('./inventoryStock.model');
+const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryIssueModel {
   // =========================================================
   // 1. LIST & FETCH ISSUANCES (inv_issues & inv_issue_items)
   // =========================================================
-  static async getIssues(
-    schoolId,
-    branchId = null,
-    {
+  static async getIssues(schoolId, branchId = null, query = {}) {
+    const {
       recipientType = '',
       studentId = '',
       teacherId = '',
@@ -17,9 +16,10 @@ class InventoryIssueModel {
       issueStatus = '',
       storeId = '',
       search = '',
-    } = {}
-  ) {
-    let sql = `
+    } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT iss.*,
              s.store_name,
              s.store_code,
@@ -50,46 +50,66 @@ class InventoryIssueModel {
       LEFT JOIN hostel_room_master hr ON iss.hostel_room_id = hr.id
       LEFT JOIN bus_master bus ON iss.bus_id = bus.id
       LEFT JOIN user_master actor ON iss.issued_by = actor.id
-      WHERE iss.school_id = ? AND iss.status != 4
     `;
+    let whereSql = ` WHERE iss.school_id = ? AND iss.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND iss.branch_id = ?`;
+      whereSql += ` AND iss.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (recipientType) {
-      sql += ` AND iss.recipient_type = ?`;
+      whereSql += ` AND iss.recipient_type = ?`;
       params.push(String(recipientType));
     }
     if (studentId) {
-      sql += ` AND iss.student_id = ?`;
+      whereSql += ` AND iss.student_id = ?`;
       params.push(Number(studentId));
     }
     if (teacherId) {
-      sql += ` AND iss.teacher_id = ?`;
+      whereSql += ` AND iss.teacher_id = ?`;
       params.push(Number(teacherId));
     }
     if (staffId) {
-      sql += ` AND (iss.staff_id = ? OR iss.user_id = ?)`;
+      whereSql += ` AND (iss.staff_id = ? OR iss.user_id = ?)`;
       params.push(Number(staffId), Number(staffId));
     }
     if (issueStatus) {
-      sql += ` AND iss.issue_status = ?`;
+      whereSql += ` AND iss.issue_status = ?`;
       params.push(String(issueStatus));
     }
     if (storeId) {
-      sql += ` AND iss.store_id = ?`;
+      whereSql += ` AND iss.store_id = ?`;
       params.push(Number(storeId));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (iss.issue_number LIKE ? OR sm.first_name LIKE ? OR sm.admission_number LIKE ? OR tm.first_name LIKE ?)`;
+      whereSql += ` AND (iss.issue_number LIKE ? OR sm.first_name LIKE ? OR sm.admission_number LIKE ? OR tm.first_name LIKE ?)`;
       params.push(q, q, q, q);
     }
 
-    sql += ` ORDER BY iss.id DESC`;
-    const [issues] = await pool.query(sql, params);
+    let total = 0;
+    let issues;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_issues iss
+         INNER JOIN inv_stores s ON iss.store_id = s.id
+         LEFT JOIN student_master sm ON iss.student_id = sm.id
+         LEFT JOIN teacher_master tm ON iss.teacher_id = tm.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY iss.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      issues = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY iss.id DESC`, params);
+      issues = rows;
+    }
 
     if (issues.length > 0) {
       const issueIds = issues.map((i) => i.id);
@@ -97,13 +117,17 @@ class InventoryIssueModel {
         `SELECT ii.*,
                 i.item_name,
                 i.sku_code,
+                i.item_type_id,
                 i.item_type,
+                it.type_name AS item_type_name,
+                it.type_code AS item_type_code,
                 u.unit_symbol,
                 b.batch_no,
                 a.asset_tag_code,
                 a.oem_serial_no
          FROM inv_issue_items ii
          INNER JOIN inv_items i ON ii.item_id = i.id
+         LEFT JOIN inv_item_types it ON i.item_type_id = it.id
          LEFT JOIN inv_units u ON i.base_unit_id = u.id
          LEFT JOIN inv_stock_batches b ON ii.batch_id = b.id
          LEFT JOIN inv_asset_serials a ON ii.asset_serial_id = a.id
@@ -120,7 +144,7 @@ class InventoryIssueModel {
       }
     }
 
-    return issues;
+    return pg.enabled ? formatPaginatedResult(issues, total, pg) : issues;
   }
 
   /**
@@ -156,11 +180,13 @@ class InventoryIssueModel {
       }
 
       const [storeRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [storeId, schoolId]
       );
       if (storeRows.length === 0) {
-        throw new Error('Store not found.');
+        const err = new Error('Selected store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
       const branchId = storeRows[0].branch_id || resolvedBranchId;
       const settings = await InventorySettingModel.getSettings(schoolId, conn);
@@ -184,11 +210,13 @@ class InventoryIssueModel {
       let kitBundle = null;
       if (kitBundleId) {
         const [kbRows] = await conn.query(
-          `SELECT * FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          `SELECT * FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
           [kitBundleId, schoolId]
         );
         if (kbRows.length === 0) {
-          throw new Error('Selected Academic Kit Bundle not found.');
+          const err = new Error('Selected Academic Kit Bundle is invalid or inactive.');
+          err.statusCode = 400;
+          throw err;
         }
         kitBundle = kbRows[0];
         if (rawItems.length === 0) {
@@ -261,18 +289,28 @@ class InventoryIssueModel {
         const requestedQty = Math.max(0.0001, parseFloat(it.issued_qty || it.quantity) || 1);
 
         const [itemRows] = await conn.query(
-          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          `SELECT i.*,
+                  it.type_code AS item_type_code,
+                  COALESCE(it.is_returnable_default, 0) AS is_returnable_default
+           FROM inv_items i
+           LEFT JOIN inv_item_types it ON i.item_type_id = it.id
+           WHERE i.id = ? AND i.school_id = ? AND i.status = 1
+           LIMIT 1`,
           [itemId, schoolId]
         );
         if (itemRows.length === 0) {
-          throw new Error(`Item #${itemId} not found.`);
+          const err = new Error(`Catalog item #${itemId} is invalid or inactive.`);
+          err.statusCode = 400;
+          throw err;
         }
         const item = itemRows[0];
 
         const isReturnable =
           it.is_returnable !== undefined
             ? Number(it.is_returnable) === 1
-            : item.item_type === 'RETURNABLE_ASSET';
+            : Number(item.is_returnable_default) === 1 ||
+              item.item_type_code === 'RETURNABLE' ||
+              item.item_type === 'RETURNABLE_ASSET';
         const expectedReturnDate = isReturnable ? it.expected_return_date || payload.expected_return_date || null : null;
         const unitSellingPrice =
           it.unit_selling_price !== undefined
@@ -569,8 +607,11 @@ class InventoryIssueModel {
   // =========================================================
   // 2. RETURNS, CUSTODY RELEASE & PENALTIES (inv_returns)
   // =========================================================
-  static async getReturns(schoolId, branchId = null, { disposition = '', search = '' } = {}) {
-    let sql = `
+  static async getReturns(schoolId, branchId = null, query = {}) {
+    const { disposition = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT r.*,
              s.store_name AS return_to_store_name,
              bm.branch_name,
@@ -591,26 +632,44 @@ class InventoryIssueModel {
       LEFT JOIN inv_asset_serials a ON ii.asset_serial_id = a.id
       LEFT JOIN fee_invoices fi ON r.damage_fee_invoice_id = fi.id
       LEFT JOIN user_master u ON r.inspected_by = u.id
-      WHERE r.school_id = ? AND r.status != 4
     `;
+    let whereSql = ` WHERE r.school_id = ? AND r.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND r.branch_id = ?`;
+      whereSql += ` AND r.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (disposition) {
-      sql += ` AND r.return_disposition = ?`;
+      whereSql += ` AND r.return_disposition = ?`;
       params.push(String(disposition));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (r.return_number LIKE ? OR iss.issue_number LIKE ? OR i.item_name LIKE ? OR a.asset_tag_code LIKE ?)`;
-      params.push(q, q, q, q);
+      whereSql += ` AND (r.return_number LIKE ? OR iss.issue_number LIKE ? OR i.item_name LIKE ? OR i.sku_code LIKE ? OR a.asset_tag_code LIKE ?)`;
+      params.push(q, q, q, q, q);
     }
 
-    sql += ` ORDER BY r.id DESC`;
-    const [rows] = await pool.query(sql, params);
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_returns r
+         INNER JOIN inv_issue_items ii ON r.issue_item_id = ii.id
+         INNER JOIN inv_issues iss ON ii.issue_id = iss.id
+         INNER JOIN inv_items i ON ii.item_id = i.id
+         INNER JOIN inv_stores s ON r.return_to_store_id = s.id
+         LEFT JOIN inv_asset_serials a ON ii.asset_serial_id = a.id
+         ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY r.id DESC`, params);
     return rows;
   }
 
@@ -655,7 +714,16 @@ class InventoryIssueModel {
       }
 
       const returnToStoreId = Number(payload.return_to_store_id || ii.store_id);
-      const branchId = ii.branch_id || resolvedBranchId;
+      const [retStoreRows] = await conn.query(
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+        [returnToStoreId, schoolId]
+      );
+      if (retStoreRows.length === 0) {
+        const err = new Error('Selected return-to store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const branchId = retStoreRows[0].branch_id || ii.branch_id || resolvedBranchId;
 
       const returnNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,

@@ -48,6 +48,10 @@ function errorMiddleware(err, req, res, next) {
       message = 'A library vendor/donor with this vendor code already exists.';
     } else if (msg.includes('uq_lib_acq_no')) {
       message = 'An acquisition batch with this batch number already exists.';
+    } else if (msg.includes('uq_inv_store_type_code')) {
+      message = 'A campus store type with this code already exists.';
+    } else if (msg.includes('uq_inv_store_code')) {
+      message = 'A campus store with this store code already exists in this branch.';
     } else if (msg.includes('email')) {
       message = 'An account with this email address already exists. Please use a different email.';
     } else if (msg.includes('phone') || msg.includes('primary_contact_number') || msg.includes('mobile')) {

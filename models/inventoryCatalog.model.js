@@ -1,43 +1,160 @@
 const { pool } = require('../config/db.config');
 const DataScope = require('../utils/dataScope.util');
+const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryCatalogModel {
   // =========================================================
+  // 0. SHARED STATUS & ACTIVE-REFERENCE VALIDATION HELPERS
+  //    Standard: 1 = Active, 2 = Inactive, 4 = Soft Delete
+  // =========================================================
+  static normalizeMasterStatus(value) {
+    if (value === undefined || value === null || value === '') return 1;
+    const num = Number(value);
+    if (num !== 1 && num !== 2) {
+      const err = new Error('Invalid status value. Allowed values are 1 (Active) or 2 (Inactive).');
+      err.statusCode = 400;
+      throw err;
+    }
+    return num;
+  }
+
+  static async validateCategoryReference(schoolId, resolvedBranchId, categoryId, { allowInactive = false } = {}) {
+    const parsedId = Number(categoryId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('A valid category is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const params = [parsedId, Number(schoolId)];
+    let branchSql = '';
+    if (resolvedBranchId) {
+      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+      params.push(Number(resolvedBranchId));
+    }
+    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
+    const [rows] = await pool.query(
+      `SELECT id FROM inv_categories WHERE id = ? AND school_id = ? AND ${statusClause} ${branchSql} LIMIT 1`,
+      params
+    );
+    if (rows.length === 0) {
+      const err = new Error('Selected category is invalid or inactive for this campus.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsedId;
+  }
+
+  static async validateUnitReference(schoolId, resolvedBranchId, unitId, label = 'Unit of measure', { allowInactive = false } = {}) {
+    const parsedId = Number(unitId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error(`A valid ${label.toLowerCase()} is required.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const params = [parsedId, Number(schoolId)];
+    let branchSql = '';
+    if (resolvedBranchId) {
+      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+      params.push(Number(resolvedBranchId));
+    }
+    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
+    const [rows] = await pool.query(
+      `SELECT id FROM inv_units WHERE id = ? AND school_id = ? AND ${statusClause} ${branchSql} LIMIT 1`,
+      params
+    );
+    if (rows.length === 0) {
+      const err = new Error(`Selected ${label.toLowerCase()} is invalid or inactive for this campus.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsedId;
+  }
+
+  static async validateActiveItemIds(conn, schoolId, itemIds, { allowInactive = false } = {}) {
+    const uniqueIds = [...new Set((itemIds || []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))];
+    if (uniqueIds.length === 0) return;
+    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
+    const [rows] = await conn.query(
+      `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND ${statusClause}`,
+      [uniqueIds, Number(schoolId)]
+    );
+    if (rows.length !== uniqueIds.length) {
+      const err = new Error('One or more selected catalog items are invalid or inactive.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  static async validateActiveSupplier(conn, schoolId, supplierId) {
+    const parsedId = Number(supplierId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('A valid supplier is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [rows] = await conn.query(
+      `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+      [parsedId, Number(schoolId)]
+    );
+    if (rows.length === 0) {
+      const err = new Error('Selected supplier is invalid or inactive.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsedId;
+  }
+
+  // =========================================================
   // 1. CATEGORIES (inv_categories)
   // =========================================================
-  static async getCategories(schoolId, branchId = null, { search = '', status = '' } = {}) {
-    let sql = `
+  static async getCategories(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT c.*,
-             p.category_name AS parent_category_name,
+             dit.type_name AS default_item_type_name,
+             dit.type_code AS default_item_type_code,
              bm.branch_name,
              (SELECT COUNT(*) FROM inv_items i WHERE i.category_id = c.id AND i.school_id = c.school_id AND i.status != 4) AS item_count
       FROM inv_categories c
-      LEFT JOIN inv_categories p ON c.parent_id = p.id
+      LEFT JOIN inv_item_types dit ON c.default_item_type_id = dit.id
       LEFT JOIN branch_master bm ON c.branch_id = bm.id
-      WHERE c.school_id = ?
     `;
+    let whereSql = ` WHERE c.school_id = ?`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
+      whereSql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
       params.push(Number(branchId));
     }
 
     if (status !== undefined && status !== '') {
-      sql += ` AND c.status = ?`;
+      whereSql += ` AND c.status = ?`;
       params.push(Number(status));
     } else {
-      sql += ` AND c.status != 4`;
+      whereSql += ` AND c.status != 4`;
     }
 
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (c.category_name LIKE ? OR c.category_code LIKE ?)`;
+      whereSql += ` AND (c.category_name LIKE ? OR c.category_code LIKE ?)`;
       params.push(q, q);
     }
 
-    sql += ` ORDER BY c.id DESC`;
-    const [rows] = await pool.query(sql, params);
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_categories c ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY c.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY c.id DESC`, params);
     return rows;
   }
 
@@ -62,19 +179,33 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
+    let defaultItemTypeId = null;
+    let defaultItemTypeCode = payload.default_item_type ? String(payload.default_item_type).trim().toUpperCase() : null;
+    if (payload.default_item_type_id !== undefined && payload.default_item_type_id !== null && payload.default_item_type_id !== '') {
+      const validatedType = await InventoryCatalogModel.validateItemTypeReference(
+        schoolId,
+        resolvedBranchId,
+        payload.default_item_type_id
+      );
+      defaultItemTypeId = validatedType.id;
+      defaultItemTypeCode = validatedType.type_code;
+    }
+
     const [res] = await pool.query(
       `INSERT INTO inv_categories (
-        school_id, branch_id, parent_id, category_name, category_code, default_item_type, description, status
+        school_id, branch_id, category_name, category_code, default_item_type_id, default_item_type, description, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
-        payload.parent_id ? Number(payload.parent_id) : null,
+        resolvedBranchId,
         categoryName,
         categoryCode,
-        payload.default_item_type || 'CONSUMABLE',
+        defaultItemTypeId,
+        defaultItemTypeCode,
         payload.description || null,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
       ]
     );
     return res.insertId;
@@ -89,6 +220,19 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, default_item_type_id FROM inv_categories WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [id, schoolId]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Category not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existing = existingRows[0];
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_categories',
       schoolId,
@@ -102,19 +246,35 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
+    let defaultItemTypeId = null;
+    let defaultItemTypeCode = payload.default_item_type ? String(payload.default_item_type).trim().toUpperCase() : null;
+    if (payload.default_item_type_id !== undefined && payload.default_item_type_id !== null && payload.default_item_type_id !== '') {
+      const allowInactiveDefaultType =
+        safeStatus === 2 && Number(existing.default_item_type_id) === Number(payload.default_item_type_id);
+      const validatedType = await InventoryCatalogModel.validateItemTypeReference(
+        schoolId,
+        resolvedBranchId,
+        payload.default_item_type_id,
+        { allowInactive: allowInactiveDefaultType }
+      );
+      defaultItemTypeId = validatedType.id;
+      defaultItemTypeCode = validatedType.type_code;
+    }
+
     const [res] = await pool.query(
       `UPDATE inv_categories
-       SET branch_id = ?, parent_id = ?, category_name = ?, category_code = ?,
-           default_item_type = ?, description = ?, status = ?
+       SET branch_id = ?, category_name = ?, category_code = ?,
+           default_item_type_id = ?, default_item_type = ?, description = ?, status = ?
        WHERE id = ? AND school_id = ? AND status != 4`,
       [
-        payload.branch_id ? Number(payload.branch_id) : null,
-        payload.parent_id && Number(payload.parent_id) !== Number(id) ? Number(payload.parent_id) : null,
+        resolvedBranchId,
         categoryName,
         categoryCode,
-        payload.default_item_type || 'CONSUMABLE',
+        defaultItemTypeId,
+        defaultItemTypeCode,
         payload.description || null,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
         id,
         schoolId,
       ]
@@ -142,15 +302,44 @@ class InventoryCatalogModel {
   // =========================================================
   // 2. UNITS OF MEASURE (inv_units)
   // =========================================================
-  static async getUnits(schoolId, branchId = null) {
-    let sql = `SELECT * FROM inv_units WHERE school_id = ? AND status != 4`;
+  static async getUnits(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    let whereSql = ` WHERE school_id = ?`;
     const params = [schoolId];
     if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      whereSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
       params.push(Number(branchId));
     }
-    sql += ` ORDER BY unit_name ASC`;
-    const [rows] = await pool.query(sql, params);
+    if (status !== undefined && status !== '') {
+      whereSql += ` AND status = ?`;
+      params.push(Number(status));
+    } else {
+      whereSql += ` AND status != 4`;
+    }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (unit_name LIKE ? OR unit_symbol LIKE ?)`;
+      params.push(q, q);
+    }
+
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_units ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `SELECT * FROM inv_units ${whereSql} ORDER BY unit_name ASC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(
+      `SELECT * FROM inv_units ${whereSql} ORDER BY unit_name ASC`,
+      params
+    );
     return rows;
   }
 
@@ -175,6 +364,7 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
     const [res] = await pool.query(
       `INSERT INTO inv_units (school_id, branch_id, unit_name, unit_symbol, allow_decimal, status)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -184,7 +374,7 @@ class InventoryCatalogModel {
         unitName,
         unitSymbol,
         Number(payload.allow_decimal) ? 1 : 0,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
       ]
     );
     return res.insertId;
@@ -198,6 +388,8 @@ class InventoryCatalogModel {
       err.statusCode = 400;
       throw err;
     }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_units',
@@ -220,7 +412,7 @@ class InventoryCatalogModel {
         unitName,
         unitSymbol,
         Number(payload.allow_decimal) ? 1 : 0,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
         id,
         schoolId,
       ]
@@ -246,44 +438,498 @@ class InventoryCatalogModel {
   }
 
   // =========================================================
-  // 3. STORES (inv_stores - Strict Campus Ownership)
+  // 2B. STORE TYPES MASTER (inv_store_types)
   // =========================================================
-  static async getStores(schoolId, branchId = null, { search = '', status = '' } = {}) {
-    let sql = `
-      SELECT s.*,
+  static async getStoreTypes(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
+      SELECT st.*,
              bm.branch_name,
-             bm.branch_code,
-             CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, '')) AS keeper_name,
-             (SELECT COUNT(*) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id AND sb.on_hand_qty > 0) AS stocked_items_count,
-             (SELECT COALESCE(SUM(sb.on_hand_qty * sb.avg_unit_cost), 0) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id) AS total_stock_value
-      FROM inv_stores s
-      LEFT JOIN branch_master bm ON s.branch_id = bm.id
-      LEFT JOIN user_master u ON s.keeper_user_id = u.id
-      WHERE s.school_id = ?
+             (SELECT COUNT(*) FROM inv_stores s WHERE s.store_type_id = st.id AND s.school_id = st.school_id AND s.status != 4) AS store_count
+      FROM inv_store_types st
+      LEFT JOIN branch_master bm ON st.branch_id = bm.id
     `;
+    let whereSql = ` WHERE st.school_id = ?`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND s.branch_id = ?`;
+      whereSql += ` AND (st.branch_id = ? OR st.branch_id IS NULL)`;
       params.push(Number(branchId));
     }
 
     if (status !== undefined && status !== '') {
-      sql += ` AND s.status = ?`;
+      whereSql += ` AND st.status = ?`;
       params.push(Number(status));
     } else {
-      sql += ` AND s.status != 4`;
+      whereSql += ` AND st.status != 4`;
     }
 
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (s.store_name LIKE ? OR s.store_code LIKE ?)`;
+      whereSql += ` AND (st.type_name LIKE ? OR st.type_code LIKE ?)`;
       params.push(q, q);
     }
 
-    sql += ` ORDER BY s.is_default_store DESC, s.id DESC`;
-    const [rows] = await pool.query(sql, params);
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_store_types st ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY st.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY st.id DESC`, params);
     return rows;
+  }
+
+  static async createStoreType(schoolId, payload) {
+    const typeName = String(payload.type_name || '').trim();
+    const typeCode = String(payload.type_code || '').trim().toUpperCase();
+    if (!typeName || !typeCode) {
+      const err = new Error('Store type name and code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_store_types',
+      schoolId,
+      field: 'type_code',
+      value: typeCode,
+    });
+    if (isDup) {
+      const err = new Error(`Store type code "${typeCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const [res] = await pool.query(
+      `INSERT INTO inv_store_types (school_id, branch_id, type_name, type_code, description, status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        typeName,
+        typeCode,
+        payload.description ? String(payload.description).trim() : null,
+        safeStatus,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateStoreType(id, schoolId, payload) {
+    const typeName = String(payload.type_name || '').trim();
+    const typeCode = String(payload.type_code || '').trim().toUpperCase();
+    if (!typeName || !typeCode) {
+      const err = new Error('Store type name and code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_store_types',
+      schoolId,
+      field: 'type_code',
+      value: typeCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Store type code "${typeCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const [res] = await pool.query(
+      `UPDATE inv_store_types
+       SET branch_id = ?, type_name = ?, type_code = ?, description = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        payload.branch_id ? Number(payload.branch_id) : null,
+        typeName,
+        typeCode,
+        payload.description ? String(payload.description).trim() : null,
+        safeStatus,
+        id,
+        schoolId,
+      ]
+    );
+    if (res.affectedRows === 0) {
+      const err = new Error('Store type not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    return true;
+  }
+
+  static async deleteStoreType(id, schoolId) {
+    const [stores] = await pool.query(
+      `SELECT COUNT(*) AS cnt FROM inv_stores WHERE store_type_id = ? AND school_id = ? AND status != 4`,
+      [id, schoolId]
+    );
+    if (Number(stores[0]?.cnt || 0) > 0) {
+      const err = new Error('Cannot delete store type because active campus stores use it.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_store_types SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 2C. ITEM TYPES MASTER (inv_item_types)
+  // =========================================================
+  static async getItemTypes(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
+      SELECT it.*,
+             bm.branch_name,
+             (SELECT COUNT(*) FROM inv_items i WHERE i.item_type_id = it.id AND i.school_id = it.school_id AND i.status != 4) AS item_count
+      FROM inv_item_types it
+      LEFT JOIN branch_master bm ON it.branch_id = bm.id
+    `;
+    let whereSql = ` WHERE it.school_id = ?`;
+    const params = [schoolId];
+
+    if (branchId) {
+      whereSql += ` AND (it.branch_id = ? OR it.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    if (status !== undefined && status !== '') {
+      whereSql += ` AND it.status = ?`;
+      params.push(Number(status));
+    } else {
+      whereSql += ` AND it.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (it.type_name LIKE ? OR it.type_code LIKE ? OR it.description LIKE ?)`;
+      params.push(q, q, q);
+    }
+
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_item_types it ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY it.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY it.id DESC`, params);
+    return rows;
+  }
+
+  static async validateItemTypeReference(schoolId, resolvedBranchId, itemTypeId, { allowInactive = false } = {}) {
+    const parsedId = Number(itemTypeId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('A valid item type is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const params = [parsedId, Number(schoolId)];
+    let branchSql = '';
+    if (resolvedBranchId) {
+      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+      params.push(Number(resolvedBranchId));
+    }
+
+    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
+    const [rows] = await pool.query(
+      `SELECT id, type_name, type_code, is_returnable_default
+       FROM inv_item_types
+       WHERE id = ? AND school_id = ? AND ${statusClause} ${branchSql}
+       LIMIT 1`,
+      params
+    );
+    if (rows.length === 0) {
+      const err = new Error('Selected item type is invalid or inactive for this campus.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return rows[0];
+  }
+
+  static async createItemType(schoolId, payload) {
+    const typeName = String(payload.type_name || '').trim();
+    const typeCode = String(payload.type_code || '').trim().toUpperCase();
+    if (!typeName || !typeCode) {
+      const err = new Error('Item type name and code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_item_types',
+      schoolId,
+      field: 'type_code',
+      value: typeCode,
+    });
+    if (isDup) {
+      const err = new Error(`Item type code "${typeCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const [res] = await pool.query(
+      `INSERT INTO inv_item_types (school_id, branch_id, type_name, type_code, is_returnable_default, description, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        schoolId,
+        payload.branch_id ? Number(payload.branch_id) : null,
+        typeName,
+        typeCode,
+        Number(payload.is_returnable_default) ? 1 : 0,
+        payload.description ? String(payload.description).trim() : null,
+        safeStatus,
+      ]
+    );
+    return res.insertId;
+  }
+
+  static async updateItemType(id, schoolId, payload) {
+    const typeName = String(payload.type_name || '').trim();
+    const typeCode = String(payload.type_code || '').trim().toUpperCase();
+    if (!typeName || !typeCode) {
+      const err = new Error('Item type name and code are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const isDup = await DataScope.checkDuplicate({
+      table: 'inv_item_types',
+      schoolId,
+      field: 'type_code',
+      value: typeCode,
+      excludeId: id,
+    });
+    if (isDup) {
+      const err = new Error(`Item type code "${typeCode}" already exists.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const [res] = await pool.query(
+      `UPDATE inv_item_types
+       SET branch_id = ?, type_name = ?, type_code = ?, is_returnable_default = ?, description = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4`,
+      [
+        payload.branch_id ? Number(payload.branch_id) : null,
+        typeName,
+        typeCode,
+        Number(payload.is_returnable_default) ? 1 : 0,
+        payload.description ? String(payload.description).trim() : null,
+        safeStatus,
+        id,
+        schoolId,
+      ]
+    );
+    if (res.affectedRows === 0) {
+      const err = new Error('Item type not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    return true;
+  }
+
+  static async deleteItemType(id, schoolId) {
+    const [items] = await pool.query(
+      `SELECT COUNT(*) AS cnt FROM inv_items WHERE item_type_id = ? AND school_id = ? AND status != 4`,
+      [id, schoolId]
+    );
+    if (Number(items[0]?.cnt || 0) > 0) {
+      const err = new Error('Cannot delete item type because active catalog items use it.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [res] = await pool.query(
+      `UPDATE inv_item_types SET status = 4 WHERE id = ? AND school_id = ?`,
+      [id, schoolId]
+    );
+    return res.affectedRows > 0;
+  }
+
+  // =========================================================
+  // 2D. STORE KEEPERS LOOKUP (user_master)
+  // =========================================================
+  static async getStoreKeepers(schoolId, branchId = null) {
+    const params = [Number(schoolId)];
+    let branchSql = '';
+    if (branchId) {
+      branchSql = ' AND (u.branch_id = ? OR u.branch_id IS NULL)';
+      params.push(Number(branchId));
+    }
+    const [rows] = await pool.query(
+      `SELECT u.id,
+              u.first_name,
+              u.last_name,
+              u.email,
+              u.phone,
+              u.branch_id,
+              bm.branch_name
+       FROM user_master u
+       LEFT JOIN branch_master bm ON u.branch_id = bm.id AND bm.school_id = u.school_id AND bm.status != 4
+       WHERE u.school_id = ? AND u.status = 1 ${branchSql}
+       ORDER BY u.first_name ASC, u.last_name ASC`,
+      params
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      first_name: r.first_name || '',
+      last_name: r.last_name || '',
+      name: [r.first_name, r.last_name].filter(Boolean).join(' ').trim() || r.email || `User #${r.id}`,
+      email: r.email || null,
+      phone: r.phone || null,
+      branch_id: r.branch_id ? Number(r.branch_id) : null,
+      branch_name: r.branch_name || null,
+    }));
+  }
+
+  // =========================================================
+  // 3. STORES (inv_stores - Strict Campus Ownership)
+  // =========================================================
+  static async getStores(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
+      SELECT s.*,
+             st.type_name AS store_type_name,
+             st.type_code AS store_type_code,
+             bm.branch_name,
+             bm.branch_code,
+             NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), '') AS keeper_name,
+             u.email AS keeper_email,
+             (SELECT COUNT(*) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id AND sb.on_hand_qty > 0) AS stocked_items_count,
+             (SELECT COALESCE(SUM(sb.on_hand_qty * sb.avg_unit_cost), 0) FROM inv_stock_balances sb WHERE sb.store_id = s.id AND sb.school_id = s.school_id) AS total_stock_value
+      FROM inv_stores s
+      LEFT JOIN inv_store_types st ON s.store_type_id = st.id
+      LEFT JOIN branch_master bm ON s.branch_id = bm.id
+      LEFT JOIN user_master u ON s.keeper_user_id = u.id
+    `;
+    let whereSql = ` WHERE s.school_id = ?`;
+    const params = [schoolId];
+
+    if (branchId) {
+      whereSql += ` AND s.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+
+    if (status !== undefined && status !== '') {
+      whereSql += ` AND s.status = ?`;
+      params.push(Number(status));
+    } else {
+      whereSql += ` AND s.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (s.store_name LIKE ? OR s.store_code LIKE ? OR st.type_name LIKE ?)`;
+      params.push(q, q, q);
+    }
+
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_stores s
+         LEFT JOIN inv_store_types st ON s.store_type_id = st.id
+         ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY s.is_default_store DESC, s.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(
+      `${selectSql} ${whereSql} ORDER BY s.is_default_store DESC, s.id DESC`,
+      params
+    );
+    return rows;
+  }
+
+  static async validateStoreReferences(
+    schoolId,
+    resolvedBranchId,
+    { storeTypeId, keeperUserId, allowInactiveStoreType = false, allowInactiveKeeper = false }
+  ) {
+    const parsedStoreTypeId = Number(storeTypeId);
+    if (!Number.isInteger(parsedStoreTypeId) || parsedStoreTypeId <= 0) {
+      const err = new Error('A valid store type is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const typeParams = [parsedStoreTypeId, Number(schoolId)];
+    let typeBranchSql = '';
+    if (resolvedBranchId) {
+      typeBranchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+      typeParams.push(Number(resolvedBranchId));
+    }
+    const typeStatusClause = allowInactiveStoreType ? 'status != 4' : 'status = 1';
+    const [typeRows] = await pool.query(
+      `SELECT id FROM inv_store_types WHERE id = ? AND school_id = ? AND ${typeStatusClause} ${typeBranchSql} LIMIT 1`,
+      typeParams
+    );
+    if (typeRows.length === 0) {
+      const err = new Error('Selected store type is invalid or inactive for this campus.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let parsedKeeperId = null;
+    if (keeperUserId !== undefined && keeperUserId !== null && keeperUserId !== '') {
+      parsedKeeperId = Number(keeperUserId);
+      if (!Number.isInteger(parsedKeeperId) || parsedKeeperId <= 0) {
+        const err = new Error('Invalid store keeper selected.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const keeperParams = [parsedKeeperId, Number(schoolId)];
+      let keeperBranchSql = '';
+      if (resolvedBranchId) {
+        keeperBranchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+        keeperParams.push(Number(resolvedBranchId));
+      }
+      const keeperStatusClause = allowInactiveKeeper ? 'status != 4' : 'status = 1';
+      const [keeperRows] = await pool.query(
+        `SELECT id FROM user_master WHERE id = ? AND school_id = ? AND ${keeperStatusClause} ${keeperBranchSql} LIMIT 1`,
+        keeperParams
+      );
+      if (keeperRows.length === 0) {
+        const err = new Error('Selected store keeper is invalid or inactive for this campus.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    return { parsedStoreTypeId, parsedKeeperId };
   }
 
   static async createStore(schoolId, resolvedBranchId, payload) {
@@ -294,6 +940,16 @@ class InventoryCatalogModel {
       err.statusCode = 400;
       throw err;
     }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const { parsedStoreTypeId, parsedKeeperId } = await InventoryCatalogModel.validateStoreReferences(
+      schoolId,
+      resolvedBranchId,
+      {
+        storeTypeId: payload.store_type_id,
+        keeperUserId: payload.keeper_user_id,
+      }
+    );
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_stores',
@@ -318,18 +974,18 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `INSERT INTO inv_stores (
-        school_id, branch_id, store_name, store_code, store_type, keeper_user_id, location_details, is_default_store, status
+        school_id, branch_id, store_name, store_code, store_type_id, keeper_user_id, location_details, is_default_store, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
         resolvedBranchId,
         storeName,
         storeCode,
-        payload.store_type || 'CENTRAL_WAREHOUSE',
-        payload.keeper_user_id ? Number(payload.keeper_user_id) : null,
+        parsedStoreTypeId,
+        parsedKeeperId,
         payload.location_details || null,
         Number(payload.is_default_store) ? 1 : 0,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
       ]
     );
     return res.insertId;
@@ -343,6 +999,33 @@ class InventoryCatalogModel {
       err.statusCode = 400;
       throw err;
     }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, store_type_id, keeper_user_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [id, schoolId]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Store not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existing = existingRows[0];
+
+    const { parsedStoreTypeId, parsedKeeperId } = await InventoryCatalogModel.validateStoreReferences(
+      schoolId,
+      resolvedBranchId,
+      {
+        storeTypeId: payload.store_type_id,
+        keeperUserId: payload.keeper_user_id,
+        allowInactiveStoreType: safeStatus === 2 && Number(existing.store_type_id) === Number(payload.store_type_id),
+        allowInactiveKeeper:
+          safeStatus === 2 &&
+          existing.keeper_user_id !== null &&
+          Number(existing.keeper_user_id) === Number(payload.keeper_user_id),
+      }
+    );
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_stores',
@@ -368,16 +1051,16 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `UPDATE inv_stores
-       SET store_name = ?, store_code = ?, store_type = ?, keeper_user_id = ?, location_details = ?, is_default_store = ?, status = ?
+       SET store_name = ?, store_code = ?, store_type_id = ?, keeper_user_id = ?, location_details = ?, is_default_store = ?, status = ?
        WHERE id = ? AND school_id = ? AND status != 4`,
       [
         storeName,
         storeCode,
-        payload.store_type || 'CENTRAL_WAREHOUSE',
-        payload.keeper_user_id ? Number(payload.keeper_user_id) : null,
+        parsedStoreTypeId,
+        parsedKeeperId,
         payload.location_details || null,
         Number(payload.is_default_store) ? 1 : 0,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        safeStatus,
         id,
         schoolId,
       ]
@@ -405,11 +1088,17 @@ class InventoryCatalogModel {
   // =========================================================
   // 4. ITEMS CATALOG (inv_items)
   // =========================================================
-  static async getItems(schoolId, branchId = null, { categoryId = '', itemType = '', search = '', status = '' } = {}) {
-    let sql = `
+  static async getItems(schoolId, branchId = null, query = {}) {
+    const { categoryId = '', itemTypeId = '', itemType = '', search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT i.*,
              c.category_name,
              c.category_code,
+             it.type_name AS item_type_name,
+             it.type_code AS item_type_code,
+             COALESCE(it.is_returnable_default, 0) AS is_returnable_default,
              bu.unit_name AS base_unit_name,
              bu.unit_symbol AS base_unit_symbol,
              pu.unit_name AS purchase_unit_name,
@@ -430,45 +1119,116 @@ class InventoryCatalogModel {
              ), 0) AS total_available
       FROM inv_items i
       LEFT JOIN inv_categories c ON i.category_id = c.id
+      LEFT JOIN inv_item_types it ON i.item_type_id = it.id
       LEFT JOIN inv_units bu ON i.base_unit_id = bu.id
       LEFT JOIN inv_units pu ON i.purchase_unit_id = pu.id
       LEFT JOIN fee_components fc ON i.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON i.branch_id = bm.id
-      WHERE i.school_id = ?
     `;
+    let whereSql = ` WHERE i.school_id = ?`;
     const params = [schoolId];
+
+    if (branchId) {
+      whereSql += ` AND (i.branch_id = ? OR i.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    if (categoryId) {
+      whereSql += ` AND i.category_id = ?`;
+      params.push(Number(categoryId));
+    }
+
+    if (itemTypeId) {
+      whereSql += ` AND i.item_type_id = ?`;
+      params.push(Number(itemTypeId));
+    } else if (itemType) {
+      whereSql += ` AND (it.type_code = ? OR i.item_type = ?)`;
+      params.push(String(itemType), String(itemType));
+    }
+
+    if (status !== undefined && status !== '') {
+      whereSql += ` AND i.status = ?`;
+      params.push(Number(status));
+    } else {
+      whereSql += ` AND i.status != 4`;
+    }
+
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (i.item_name LIKE ? OR i.sku_code LIKE ? OR c.category_name LIKE ? OR it.type_name LIKE ?)`;
+      params.push(q, q, q, q);
+    }
+
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_items i
+         LEFT JOIN inv_categories c ON i.category_id = c.id
+         LEFT JOIN inv_item_types it ON i.item_type_id = it.id
+         ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY i.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY i.id DESC`, params);
+    return rows;
+  }
+
+  static async getItemById(id, schoolId, branchId = null) {
+    const itemId = Number(id);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      return null;
+    }
+
+    let sql = `
+      SELECT i.*,
+             c.category_name,
+             c.category_code,
+             it.type_name AS item_type_name,
+             it.type_code AS item_type_code,
+             COALESCE(it.is_returnable_default, 0) AS is_returnable_default,
+             bu.unit_name AS base_unit_name,
+             bu.unit_symbol AS base_unit_symbol,
+             pu.unit_name AS purchase_unit_name,
+             pu.unit_symbol AS purchase_unit_symbol,
+             fc.name AS fee_component_name,
+             bm.branch_name,
+             COALESCE((
+               SELECT SUM(sb.on_hand_qty)
+               FROM inv_stock_balances sb
+               WHERE sb.item_id = i.id AND sb.school_id = i.school_id
+               ${branchId ? 'AND sb.branch_id = ' + Number(branchId) : ''}
+             ), 0) AS total_on_hand,
+             COALESCE((
+               SELECT SUM(sb.available_qty)
+               FROM inv_stock_balances sb
+               WHERE sb.item_id = i.id AND sb.school_id = i.school_id
+               ${branchId ? 'AND sb.branch_id = ' + Number(branchId) : ''}
+             ), 0) AS total_available
+      FROM inv_items i
+      LEFT JOIN inv_categories c ON i.category_id = c.id
+      LEFT JOIN inv_item_types it ON i.item_type_id = it.id
+      LEFT JOIN inv_units bu ON i.base_unit_id = bu.id
+      LEFT JOIN inv_units pu ON i.purchase_unit_id = pu.id
+      LEFT JOIN fee_components fc ON i.fee_component_id = fc.id
+      LEFT JOIN branch_master bm ON i.branch_id = bm.id
+      WHERE i.id = ? AND i.school_id = ? AND i.status != 4
+    `;
+    const params = [itemId, schoolId];
 
     if (branchId) {
       sql += ` AND (i.branch_id = ? OR i.branch_id IS NULL)`;
       params.push(Number(branchId));
     }
 
-    if (categoryId) {
-      sql += ` AND i.category_id = ?`;
-      params.push(Number(categoryId));
-    }
-
-    if (itemType) {
-      sql += ` AND i.item_type = ?`;
-      params.push(String(itemType));
-    }
-
-    if (status !== undefined && status !== '') {
-      sql += ` AND i.status = ?`;
-      params.push(Number(status));
-    } else {
-      sql += ` AND i.status != 4`;
-    }
-
-    if (search && String(search).trim()) {
-      const q = `%${String(search).trim()}%`;
-      sql += ` AND (i.item_name LIKE ? OR i.sku_code LIKE ? OR c.category_name LIKE ?)`;
-      params.push(q, q, q);
-    }
-
-    sql += ` ORDER BY i.id DESC`;
+    sql += ` LIMIT 1`;
     const [rows] = await pool.query(sql, params);
-    return rows;
+    return rows[0] || null;
   }
 
   static async createItem(schoolId, payload) {
@@ -503,26 +1263,41 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
+    await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId);
+    await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, baseUnitId, 'Base UOM');
+    const purchaseUnitId = payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId;
+    if (purchaseUnitId !== baseUnitId) {
+      await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, purchaseUnitId, 'Purchase UOM');
+    }
+    const validatedItemType = await InventoryCatalogModel.validateItemTypeReference(
+      schoolId,
+      resolvedBranchId,
+      payload.item_type_id
+    );
+
     const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
 
     const [res] = await pool.query(
       `INSERT INTO inv_items (
         school_id, branch_id, category_id, base_unit_id, purchase_unit_id, uom_conversion_factor,
-        sku_code, item_name, description, item_type, is_serialized, is_batch_tracked,
+        sku_code, item_name, description, item_type_id, item_type, is_serialized, is_batch_tracked,
         standard_purchase_price, student_selling_price, tax_rate_pct, fee_component_id,
         min_reorder_level, image_path, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         categoryId,
         baseUnitId,
-        payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId,
+        purchaseUnitId,
         uomFactor,
         skuCode,
         itemName,
         payload.description || null,
-        payload.item_type || 'CONSUMABLE',
+        validatedItemType.id,
+        validatedItemType.type_code,
         isSerialized,
         isBatchTracked,
         Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
@@ -530,8 +1305,8 @@ class InventoryCatalogModel {
         Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
         payload.fee_component_id ? Number(payload.fee_component_id) : null,
         Math.max(0, parseFloat(payload.min_reorder_level) || 0),
-        payload.image_path || null,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        payload.image_path ? String(payload.image_path).trim() : null,
+        safeStatus,
       ]
     );
     return res.insertId;
@@ -548,6 +1323,20 @@ class InventoryCatalogModel {
       err.statusCode = 400;
       throw err;
     }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, category_id, base_unit_id, purchase_unit_id, item_type_id
+       FROM inv_items WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [id, schoolId]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Catalog item not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existing = existingRows[0];
 
     const isSerialized = Number(payload.is_serialized) ? 1 : 0;
     const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
@@ -570,25 +1359,53 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
+    await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId, {
+      allowInactive: safeStatus === 2 && Number(existing.category_id) === categoryId,
+    });
+    await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, baseUnitId, 'Base UOM', {
+      allowInactive: safeStatus === 2 && Number(existing.base_unit_id) === baseUnitId,
+    });
+    const purchaseUnitId = payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId;
+    if (purchaseUnitId !== baseUnitId) {
+      await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, purchaseUnitId, 'Purchase UOM', {
+        allowInactive: safeStatus === 2 && Number(existing.purchase_unit_id) === purchaseUnitId,
+      });
+    }
+    const validatedItemType = await InventoryCatalogModel.validateItemTypeReference(
+      schoolId,
+      resolvedBranchId,
+      payload.item_type_id,
+      {
+        allowInactive: safeStatus === 2 && Number(existing.item_type_id) === Number(payload.item_type_id),
+      }
+    );
+
     const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
+    const hasImageField = Object.prototype.hasOwnProperty.call(payload, 'image_path');
+    const imageUpdateSql = hasImageField ? 'image_path = ?' : 'image_path = image_path';
+    const imageParams = hasImageField
+      ? [payload.image_path ? String(payload.image_path).trim() : null]
+      : [];
 
     const [res] = await pool.query(
       `UPDATE inv_items
        SET branch_id = ?, category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
-           sku_code = ?, item_name = ?, description = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
+           sku_code = ?, item_name = ?, description = ?, item_type_id = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
            standard_purchase_price = ?, student_selling_price = ?, tax_rate_pct = ?, fee_component_id = ?,
-           min_reorder_level = ?, image_path = COALESCE(?, image_path), status = ?
+           min_reorder_level = ?, ${imageUpdateSql}, status = ?
        WHERE id = ? AND school_id = ? AND status != 4`,
       [
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         categoryId,
         baseUnitId,
-        payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId,
+        purchaseUnitId,
         uomFactor,
         skuCode,
         itemName,
         payload.description || null,
-        payload.item_type || 'CONSUMABLE',
+        validatedItemType.id,
+        validatedItemType.type_code,
         isSerialized,
         isBatchTracked,
         Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
@@ -596,8 +1413,8 @@ class InventoryCatalogModel {
         Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
         payload.fee_component_id ? Number(payload.fee_component_id) : null,
         Math.max(0, parseFloat(payload.min_reorder_level) || 0),
-        payload.image_path || null,
-        payload.status !== undefined ? Number(payload.status) : 1,
+        ...imageParams,
+        safeStatus,
         id,
         schoolId,
       ]
@@ -625,38 +1442,52 @@ class InventoryCatalogModel {
   // =========================================================
   // 5. SUPPLIERS & VENDOR RATE CARDS (inv_suppliers, inv_item_suppliers)
   // =========================================================
-  static async getSuppliers(schoolId, branchId = null, { search = '', status = '' } = {}) {
-    let sql = `
+  static async getSuppliers(schoolId, branchId = null, query = {}) {
+    const { search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT s.*,
              bm.branch_name,
              (SELECT COUNT(*) FROM inv_item_suppliers isup WHERE isup.supplier_id = s.id AND isup.school_id = s.school_id AND isup.status != 4) AS contracted_items_count,
              (SELECT COUNT(*) FROM inv_purchase_orders po WHERE po.supplier_id = s.id AND po.school_id = s.school_id AND po.status != 4) AS po_count
       FROM inv_suppliers s
       LEFT JOIN branch_master bm ON s.branch_id = bm.id
-      WHERE s.school_id = ?
     `;
+    let whereSql = ` WHERE s.school_id = ?`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+      whereSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
       params.push(Number(branchId));
     }
 
     if (status !== undefined && status !== '') {
-      sql += ` AND s.status = ?`;
+      whereSql += ` AND s.status = ?`;
       params.push(Number(status));
     } else {
-      sql += ` AND s.status != 4`;
+      whereSql += ` AND s.status != 4`;
     }
 
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (s.company_name LIKE ? OR s.supplier_code LIKE ? OR s.contact_person LIKE ? OR s.phone LIKE ?)`;
+      whereSql += ` AND (s.company_name LIKE ? OR s.supplier_code LIKE ? OR s.contact_person LIKE ? OR s.phone LIKE ?)`;
       params.push(q, q, q, q);
     }
 
-    sql += ` ORDER BY s.id DESC`;
-    const [rows] = await pool.query(sql, params);
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_suppliers s ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY s.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
+
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY s.id DESC`, params);
     return rows;
   }
 
@@ -681,27 +1512,37 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const parsedPaymentTerms = Number.parseInt(payload.payment_terms_days, 10);
+    const paymentTermsDays =
+      Number.isInteger(parsedPaymentTerms) && parsedPaymentTerms >= 0 ? parsedPaymentTerms : 30;
+    const taxRegNo = payload.tax_reg_no ? String(payload.tax_reg_no).trim().toUpperCase() : null;
+    const panNo = payload.pan_no ? String(payload.pan_no).trim().toUpperCase() : null;
+    const bankAccountNo = payload.bank_account_no ? String(payload.bank_account_no).trim() : null;
+    const bankIfscCode = payload.bank_ifsc_code
+      ? String(payload.bank_ifsc_code).trim().toUpperCase()
+      : null;
+
     const [res] = await pool.query(
       `INSERT INTO inv_suppliers (
         school_id, branch_id, supplier_code, company_name, contact_person, phone, email,
-        tax_reg_no, pan_no, billing_address, payment_terms_days, bank_account_no, bank_ifsc_code, rating, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        tax_reg_no, pan_no, billing_address, payment_terms_days, bank_account_no, bank_ifsc_code, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
         payload.branch_id ? Number(payload.branch_id) : null,
         supplierCode,
         companyName,
-        payload.contact_person || null,
-        payload.phone || null,
-        payload.email || null,
-        payload.tax_reg_no || null,
-        payload.pan_no || null,
-        payload.billing_address || null,
-        parseInt(payload.payment_terms_days, 10) || 30,
-        payload.bank_account_no || null,
-        payload.bank_ifsc_code || null,
-        Math.min(5, Math.max(1, parseFloat(payload.rating) || 5.0)),
-        payload.status !== undefined ? Number(payload.status) : 1,
+        payload.contact_person ? String(payload.contact_person).trim() : null,
+        payload.phone ? String(payload.phone).trim() : null,
+        payload.email ? String(payload.email).trim() : null,
+        taxRegNo,
+        panNo,
+        payload.billing_address ? String(payload.billing_address).trim() : null,
+        paymentTermsDays,
+        bankAccountNo,
+        bankIfscCode,
+        safeStatus,
       ]
     );
     return res.insertId;
@@ -716,6 +1557,8 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_suppliers',
       schoolId,
@@ -729,27 +1572,36 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const parsedPaymentTerms = Number.parseInt(payload.payment_terms_days, 10);
+    const paymentTermsDays =
+      Number.isInteger(parsedPaymentTerms) && parsedPaymentTerms >= 0 ? parsedPaymentTerms : 30;
+    const taxRegNo = payload.tax_reg_no ? String(payload.tax_reg_no).trim().toUpperCase() : null;
+    const panNo = payload.pan_no ? String(payload.pan_no).trim().toUpperCase() : null;
+    const bankAccountNo = payload.bank_account_no ? String(payload.bank_account_no).trim() : null;
+    const bankIfscCode = payload.bank_ifsc_code
+      ? String(payload.bank_ifsc_code).trim().toUpperCase()
+      : null;
+
     const [res] = await pool.query(
       `UPDATE inv_suppliers
        SET branch_id = ?, supplier_code = ?, company_name = ?, contact_person = ?, phone = ?, email = ?,
            tax_reg_no = ?, pan_no = ?, billing_address = ?, payment_terms_days = ?, bank_account_no = ?,
-           bank_ifsc_code = ?, rating = ?, status = ?
+           bank_ifsc_code = ?, status = ?
        WHERE id = ? AND school_id = ? AND status != 4`,
       [
         payload.branch_id ? Number(payload.branch_id) : null,
         supplierCode,
         companyName,
-        payload.contact_person || null,
-        payload.phone || null,
-        payload.email || null,
-        payload.tax_reg_no || null,
-        payload.pan_no || null,
-        payload.billing_address || null,
-        parseInt(payload.payment_terms_days, 10) || 30,
-        payload.bank_account_no || null,
-        payload.bank_ifsc_code || null,
-        Math.min(5, Math.max(1, parseFloat(payload.rating) || 5.0)),
-        payload.status !== undefined ? Number(payload.status) : 1,
+        payload.contact_person ? String(payload.contact_person).trim() : null,
+        payload.phone ? String(payload.phone).trim() : null,
+        payload.email ? String(payload.email).trim() : null,
+        taxRegNo,
+        panNo,
+        payload.billing_address ? String(payload.billing_address).trim() : null,
+        paymentTermsDays,
+        bankAccountNo,
+        bankIfscCode,
+        safeStatus,
         id,
         schoolId,
       ]
@@ -800,6 +1652,9 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    await InventoryCatalogModel.validateActiveItemIds(pool, schoolId, [itemId]);
+    await InventoryCatalogModel.validateActiveSupplier(pool, schoolId, supplierId);
+
     if (Number(payload.is_preferred_vendor) === 1) {
       await pool.query(
         `UPDATE inv_item_suppliers SET is_preferred_vendor = 0 WHERE school_id = ? AND item_id = ?`,
@@ -844,49 +1699,76 @@ class InventoryCatalogModel {
   // =========================================================
   // 6. ACADEMIC KIT BUNDLES (inv_kit_bundles & inv_kit_bundle_items)
   // =========================================================
-  static async getKitBundles(schoolId, branchId = null, { classId = '', academicYearId = '', search = '' } = {}) {
-    let sql = `
+  static async getKitBundles(schoolId, branchId = null, query = {}) {
+    const { classId = '', academicYearId = '', search = '', status = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT kb.*,
              cm.class_name,
              sec.section_name,
              ay.academic_year,
+             gm.gender AS applicable_gender_name,
              fc.name AS fee_component_name,
              bm.branch_name
       FROM inv_kit_bundles kb
       LEFT JOIN class_master cm ON kb.class_id = cm.id
       LEFT JOIN section_master sec ON kb.section_id = sec.id
       LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
+      LEFT JOIN gender_master gm ON kb.applicable_gender_id = gm.id
       LEFT JOIN fee_components fc ON kb.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON kb.branch_id = bm.id
-      WHERE kb.school_id = ? AND kb.status != 4
     `;
+    let whereSql = ` WHERE kb.school_id = ?`;
     const params = [schoolId];
 
+    if (status !== undefined && status !== '') {
+      whereSql += ` AND kb.status = ?`;
+      params.push(Number(status));
+    } else {
+      whereSql += ` AND kb.status != 4`;
+    }
+
     if (branchId) {
-      sql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
+      whereSql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
       params.push(Number(branchId));
     }
     if (classId) {
-      sql += ` AND (kb.class_id = ? OR kb.class_id IS NULL)`;
+      whereSql += ` AND (kb.class_id = ? OR kb.class_id IS NULL)`;
       params.push(Number(classId));
     }
     if (academicYearId) {
-      sql += ` AND (kb.academic_year_id = ? OR kb.academic_year_id IS NULL)`;
+      whereSql += ` AND (kb.academic_year_id = ? OR kb.academic_year_id IS NULL)`;
       params.push(Number(academicYearId));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (kb.bundle_name LIKE ? OR kb.bundle_code LIKE ?)`;
+      whereSql += ` AND (kb.bundle_name LIKE ? OR kb.bundle_code LIKE ?)`;
       params.push(q, q);
     }
 
-    sql += ` ORDER BY kb.id DESC`;
-    const [bundles] = await pool.query(sql, params);
+    let total = 0;
+    let bundles;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total FROM inv_kit_bundles kb ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY kb.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      bundles = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY kb.id DESC`, params);
+      bundles = rows;
+    }
 
     if (bundles.length > 0) {
       const bundleIds = bundles.map((b) => b.id);
       const [items] = await pool.query(
-        `SELECT kbi.*, i.item_name, i.sku_code, i.student_selling_price, u.unit_symbol
+        `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
          FROM inv_kit_bundle_items kbi
          INNER JOIN inv_items i ON kbi.item_id = i.id
          LEFT JOIN inv_units u ON i.base_unit_id = u.id
@@ -903,7 +1785,56 @@ class InventoryCatalogModel {
       }
     }
 
-    return bundles;
+    return pg.enabled ? formatPaginatedResult(bundles, total, pg) : bundles;
+  }
+
+  static async getKitBundleById(id, schoolId, branchId = null) {
+    const bundleId = Number(id);
+    if (!Number.isInteger(bundleId) || bundleId <= 0) {
+      return null;
+    }
+
+    let sql = `
+      SELECT kb.*,
+             cm.class_name,
+             sec.section_name,
+             ay.academic_year,
+             gm.gender AS applicable_gender_name,
+             fc.name AS fee_component_name,
+             bm.branch_name
+      FROM inv_kit_bundles kb
+      LEFT JOIN class_master cm ON kb.class_id = cm.id
+      LEFT JOIN section_master sec ON kb.section_id = sec.id
+      LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
+      LEFT JOIN gender_master gm ON kb.applicable_gender_id = gm.id
+      LEFT JOIN fee_components fc ON kb.fee_component_id = fc.id
+      LEFT JOIN branch_master bm ON kb.branch_id = bm.id
+      WHERE kb.id = ? AND kb.school_id = ? AND kb.status != 4
+    `;
+    const params = [bundleId, schoolId];
+
+    if (branchId) {
+      sql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
+      params.push(Number(branchId));
+    }
+
+    sql += ` LIMIT 1`;
+    const [rows] = await pool.query(sql, params);
+    if (!rows.length) {
+      return null;
+    }
+
+    const bundle = rows[0];
+    const [items] = await pool.query(
+      `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
+       FROM inv_kit_bundle_items kbi
+       INNER JOIN inv_items i ON kbi.item_id = i.id
+       LEFT JOIN inv_units u ON i.base_unit_id = u.id
+       WHERE kbi.bundle_id = ?`,
+      [bundle.id]
+    );
+    bundle.items = items || [];
+    return bundle;
   }
 
   static async saveKitBundle(schoolId, payload, id = null) {
@@ -916,6 +1847,8 @@ class InventoryCatalogModel {
       err.statusCode = 400;
       throw err;
     }
+
+    const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_kit_bundles',
@@ -936,14 +1869,42 @@ class InventoryCatalogModel {
 
       let bundleId = id ? Number(id) : null;
       const sellingPrice = Math.max(0, parseFloat(payload.bundle_selling_price) || 0);
+      const itemIds = items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0);
+      await InventoryCatalogModel.validateActiveItemIds(conn, schoolId, itemIds, {
+        allowInactive: Boolean(bundleId) && safeStatus === 2,
+      });
+
+      let applicableGenderId = null;
+      if (
+        payload.applicable_gender_id !== undefined &&
+        payload.applicable_gender_id !== null &&
+        payload.applicable_gender_id !== ''
+      ) {
+        const parsedGenderId = Number(payload.applicable_gender_id);
+        if (!Number.isInteger(parsedGenderId) || parsedGenderId <= 0) {
+          const err = new Error('Selected gender is invalid.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const [genderRows] = await conn.query(
+          `SELECT id FROM gender_master WHERE id = ? LIMIT 1`,
+          [parsedGenderId]
+        );
+        if (genderRows.length === 0) {
+          const err = new Error('Selected gender does not exist in gender master.');
+          err.statusCode = 400;
+          throw err;
+        }
+        applicableGenderId = parsedGenderId;
+      }
 
       if (bundleId) {
-        await conn.query(
+        const [upd] = await conn.query(
           `UPDATE inv_kit_bundles
            SET branch_id = ?, bundle_code = ?, bundle_name = ?, academic_year_id = ?, class_id = ?,
-               section_id = ?, applicable_gender = ?, bundle_selling_price = ?, fee_component_id = ?,
+               section_id = ?, applicable_gender_id = ?, bundle_selling_price = ?, fee_component_id = ?,
                description = ?, status = ?
-           WHERE id = ? AND school_id = ?`,
+           WHERE id = ? AND school_id = ? AND status != 4`,
           [
             payload.branch_id ? Number(payload.branch_id) : null,
             bundleCode,
@@ -951,15 +1912,20 @@ class InventoryCatalogModel {
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
             payload.class_id ? Number(payload.class_id) : null,
             payload.section_id ? Number(payload.section_id) : null,
-            payload.applicable_gender || 'ALL',
+            applicableGenderId,
             sellingPrice,
             payload.fee_component_id ? Number(payload.fee_component_id) : null,
             payload.description || null,
-            payload.status !== undefined ? Number(payload.status) : 1,
+            safeStatus,
             bundleId,
             schoolId,
           ]
         );
+        if (upd.affectedRows === 0) {
+          const err = new Error('Academic kit bundle not found.');
+          err.statusCode = 404;
+          throw err;
+        }
         await conn.query(`DELETE FROM inv_kit_bundle_items WHERE bundle_id = ? AND school_id = ?`, [
           bundleId,
           schoolId,
@@ -968,7 +1934,7 @@ class InventoryCatalogModel {
         const [ins] = await conn.query(
           `INSERT INTO inv_kit_bundles (
             school_id, branch_id, bundle_code, bundle_name, academic_year_id, class_id,
-            section_id, applicable_gender, bundle_selling_price, fee_component_id, description, status
+            section_id, applicable_gender_id, bundle_selling_price, fee_component_id, description, status
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             schoolId,
@@ -978,11 +1944,11 @@ class InventoryCatalogModel {
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
             payload.class_id ? Number(payload.class_id) : null,
             payload.section_id ? Number(payload.section_id) : null,
-            payload.applicable_gender || 'ALL',
+            applicableGenderId,
             sellingPrice,
             payload.fee_component_id ? Number(payload.fee_component_id) : null,
             payload.description || null,
-            payload.status !== undefined ? Number(payload.status) : 1,
+            safeStatus,
           ]
         );
         bundleId = ins.insertId;

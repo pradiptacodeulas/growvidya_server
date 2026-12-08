@@ -1,17 +1,17 @@
 const { pool } = require('../config/db.config');
 const InventorySettingModel = require('./inventorySetting.model');
 const InventoryStockModel = require('./inventoryStock.model');
+const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryProcurementModel {
   // =========================================================
   // 1. REQUISITIONS (inv_requisitions & inv_requisition_items)
   // =========================================================
-  static async getRequisitions(
-    schoolId,
-    branchId = null,
-    { reqStatus = '', requisitionType = '', requesterTeacherId = '', search = '' } = {}
-  ) {
-    let sql = `
+  static async getRequisitions(schoolId, branchId = null, query = {}) {
+    const { reqStatus = '', requisitionType = '', requesterTeacherId = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT r.*,
              s.store_name AS target_store_name,
              bm.branch_name,
@@ -26,34 +26,52 @@ class InventoryProcurementModel {
       LEFT JOIN teacher_master tm ON r.requester_teacher_id = tm.id
       LEFT JOIN user_master um ON COALESCE(r.requester_user_id, r.requester_staff_id) = um.id
       LEFT JOIN user_master rev ON r.reviewed_by_user_id = rev.id
-      WHERE r.school_id = ? AND r.status != 4
     `;
+    let whereSql = ` WHERE r.school_id = ? AND r.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND r.branch_id = ?`;
+      whereSql += ` AND r.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (reqStatus) {
-      sql += ` AND r.req_status = ?`;
+      whereSql += ` AND r.req_status = ?`;
       params.push(String(reqStatus));
     }
     if (requisitionType) {
-      sql += ` AND r.requisition_type = ?`;
+      whereSql += ` AND r.requisition_type = ?`;
       params.push(String(requisitionType));
     }
     if (requesterTeacherId) {
-      sql += ` AND r.requester_teacher_id = ?`;
+      whereSql += ` AND r.requester_teacher_id = ?`;
       params.push(Number(requesterTeacherId));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (r.requisition_no LIKE ? OR s.store_name LIKE ?)`;
+      whereSql += ` AND (r.requisition_no LIKE ? OR s.store_name LIKE ?)`;
       params.push(q, q);
     }
 
-    sql += ` ORDER BY r.id DESC`;
-    const [reqs] = await pool.query(sql, params);
+    let total = 0;
+    let reqs;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_requisitions r
+         LEFT JOIN inv_stores s ON r.target_store_id = s.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      reqs = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY r.id DESC`, params);
+      reqs = rows;
+    }
 
     if (reqs.length > 0) {
       const reqIds = reqs.map((r) => r.id);
@@ -75,7 +93,7 @@ class InventoryProcurementModel {
       }
     }
 
-    return reqs;
+    return pg.enabled ? formatPaginatedResult(reqs, total, pg) : reqs;
   }
 
   static async createRequisition(schoolId, resolvedBranchId, actorContext, payload) {
@@ -93,13 +111,31 @@ class InventoryProcurementModel {
       await conn.beginTransaction();
 
       const [storeRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [targetStoreId, schoolId]
       );
       if (storeRows.length === 0) {
-        throw new Error('Target store not found.');
+        const err = new Error('Target store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
       const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      const reqItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
+      if (reqItemIds.length === 0) {
+        const err = new Error('At least one valid requested item is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const [activeReqItems] = await conn.query(
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+        [reqItemIds, schoolId]
+      );
+      if (activeReqItems.length !== reqItemIds.length) {
+        const err = new Error('One or more requested catalog items are invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
 
       const reqNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
@@ -214,8 +250,11 @@ class InventoryProcurementModel {
   // =========================================================
   // 2. PURCHASE ORDERS (inv_purchase_orders & inv_po_items)
   // =========================================================
-  static async getPurchaseOrders(schoolId, branchId = null, { poStatus = '', supplierId = '', search = '' } = {}) {
-    let sql = `
+  static async getPurchaseOrders(schoolId, branchId = null, query = {}) {
+    const { poStatus = '', supplierId = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT po.*,
              sup.company_name AS supplier_name,
              sup.supplier_code,
@@ -233,30 +272,49 @@ class InventoryProcurementModel {
       LEFT JOIN inv_requisitions req ON po.requisition_id = req.id
       LEFT JOIN user_master uc ON po.created_by = uc.id
       LEFT JOIN user_master ua ON po.approved_by = ua.id
-      WHERE po.school_id = ? AND po.status != 4
     `;
+    let whereSql = ` WHERE po.school_id = ? AND po.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND po.branch_id = ?`;
+      whereSql += ` AND po.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (poStatus) {
-      sql += ` AND po.po_status = ?`;
+      whereSql += ` AND po.po_status = ?`;
       params.push(String(poStatus));
     }
     if (supplierId) {
-      sql += ` AND po.supplier_id = ?`;
+      whereSql += ` AND po.supplier_id = ?`;
       params.push(Number(supplierId));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (po.po_number LIKE ? OR sup.company_name LIKE ? OR s.store_name LIKE ?)`;
+      whereSql += ` AND (po.po_number LIKE ? OR sup.company_name LIKE ? OR s.store_name LIKE ?)`;
       params.push(q, q, q);
     }
 
-    sql += ` ORDER BY po.id DESC`;
-    const [pos] = await pool.query(sql, params);
+    let total = 0;
+    let pos;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_purchase_orders po
+         LEFT JOIN inv_suppliers sup ON po.supplier_id = sup.id
+         LEFT JOIN inv_stores s ON po.receiving_store_id = s.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY po.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      pos = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY po.id DESC`, params);
+      pos = rows;
+    }
 
     if (pos.length > 0) {
       const poIds = pos.map((p) => p.id);
@@ -278,7 +336,7 @@ class InventoryProcurementModel {
       }
     }
 
-    return pos;
+    return pg.enabled ? formatPaginatedResult(pos, total, pg) : pos;
   }
 
   static async createPurchaseOrder(schoolId, resolvedBranchId, creatorUserId, payload) {
@@ -297,13 +355,41 @@ class InventoryProcurementModel {
       await conn.beginTransaction();
 
       const [storeRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [receivingStoreId, schoolId]
       );
       if (storeRows.length === 0) {
-        throw new Error('Receiving store not found.');
+        const err = new Error('Receiving store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
       const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      const [supplierRows] = await conn.query(
+        `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+        [supplierId, schoolId]
+      );
+      if (supplierRows.length === 0) {
+        const err = new Error('Selected supplier is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const poItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
+      if (poItemIds.length === 0) {
+        const err = new Error('At least one valid PO line item is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const [activePoItems] = await conn.query(
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+        [poItemIds, schoolId]
+      );
+      if (activePoItems.length !== poItemIds.length) {
+        const err = new Error('One or more PO catalog items are invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
 
       const settings = await InventorySettingModel.getSettings(schoolId, conn);
       const poNo = await InventorySettingModel.generateVoucherNumber(
@@ -466,8 +552,11 @@ class InventoryProcurementModel {
   // =========================================================
   // 3. GOODS RECEIPT NOTE - GRN (inv_grn & inv_grn_items)
   // =========================================================
-  static async getGrns(schoolId, branchId = null, { supplierId = '', storeId = '', search = '' } = {}) {
-    let sql = `
+  static async getGrns(schoolId, branchId = null, query = {}) {
+    const { supplierId = '', storeId = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT g.*,
              sup.company_name AS supplier_name,
              sup.supplier_code,
@@ -481,30 +570,48 @@ class InventoryProcurementModel {
       LEFT JOIN branch_master bm ON g.branch_id = bm.id
       LEFT JOIN inv_purchase_orders po ON g.po_id = po.id
       LEFT JOIN user_master u ON g.received_by = u.id
-      WHERE g.school_id = ? AND g.status != 4
     `;
+    let whereSql = ` WHERE g.school_id = ? AND g.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND g.branch_id = ?`;
+      whereSql += ` AND g.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (supplierId) {
-      sql += ` AND g.supplier_id = ?`;
+      whereSql += ` AND g.supplier_id = ?`;
       params.push(Number(supplierId));
     }
     if (storeId) {
-      sql += ` AND g.store_id = ?`;
+      whereSql += ` AND g.store_id = ?`;
       params.push(Number(storeId));
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      sql += ` AND (g.grn_number LIKE ? OR g.vendor_invoice_no LIKE ? OR sup.company_name LIKE ?)`;
+      whereSql += ` AND (g.grn_number LIKE ? OR g.vendor_invoice_no LIKE ? OR sup.company_name LIKE ?)`;
       params.push(q, q, q);
     }
 
-    sql += ` ORDER BY g.id DESC`;
-    const [grns] = await pool.query(sql, params);
+    let total = 0;
+    let grns;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_grn g
+         LEFT JOIN inv_suppliers sup ON g.supplier_id = sup.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY g.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      grns = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY g.id DESC`, params);
+      grns = rows;
+    }
 
     if (grns.length > 0) {
       const grnIds = grns.map((g) => g.id);
@@ -527,12 +634,12 @@ class InventoryProcurementModel {
       }
     }
 
-    return grns;
+    return pg.enabled ? formatPaginatedResult(grns, total, pg) : grns;
   }
 
   /**
    * Post GRN: Atomically creates inv_grn, inv_grn_items, batches/serials, updates PO progress,
-   * recalculates Weighted Average Cost via InventoryStockModel.applyMovement, and updates vendor quality rating.
+   * and recalculates Weighted Average Cost via InventoryStockModel.applyMovement.
    */
   static async postGrn(schoolId, resolvedBranchId, actorUserId, payload) {
     const supplierId = Number(payload.supplier_id);
@@ -567,13 +674,27 @@ class InventoryProcurementModel {
       }
 
       const [storeRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [storeId, schoolId]
       );
       if (storeRows.length === 0) {
-        throw new Error('Receiving store not found.');
+        const err = new Error('Receiving store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
       const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      if (supplierId) {
+        const [supRows] = await conn.query(
+          `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+          [supplierId, schoolId]
+        );
+        if (supRows.length === 0) {
+          const err = new Error('Selected supplier is invalid or inactive.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
 
       if (poId) {
         const [poRows] = await conn.query(
@@ -623,8 +744,6 @@ class InventoryProcurementModel {
       const grnId = grnIns.insertId;
 
       let totalAcceptedValue = 0;
-      let totalChallanQty = 0;
-      let totalRejectedQty = 0;
 
       for (const it of items) {
         const itemId = Number(it.item_id);
@@ -637,11 +756,13 @@ class InventoryProcurementModel {
         if (!itemId || (acceptedQty <= 0 && rejectedQty <= 0)) continue;
 
         const [itemRows] = await conn.query(
-          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
           [itemId, schoolId]
         );
         if (itemRows.length === 0) {
-          throw new Error(`Catalog item #${itemId} not found.`);
+          const err = new Error(`Catalog item #${itemId} is invalid or inactive.`);
+          err.statusCode = 400;
+          throw err;
         }
         const item = itemRows[0];
         const uomFactor = Math.max(0.0001, parseFloat(item.uom_conversion_factor) || 1);
@@ -655,8 +776,6 @@ class InventoryProcurementModel {
           : landedUnitCost;
 
         totalAcceptedValue += acceptedQty * landedUnitCost;
-        totalChallanQty += challanQty;
-        totalRejectedQty += rejectedQty;
 
         // 1. Handle Batch layer if item is batch-tracked
         let batchId = null;
@@ -803,18 +922,6 @@ class InventoryProcurementModel {
         await conn.query(
           `UPDATE inv_purchase_orders SET po_status = ? WHERE id = ? AND school_id = ?`,
           [nextPoStatus, poId, schoolId]
-        );
-      }
-
-      // Dynamically update vendor quality rating based on gate acceptance ratio
-      if (totalChallanQty > 0) {
-        const acceptanceRatio = Math.max(0, (totalChallanQty - totalRejectedQty) / totalChallanQty);
-        const deliveryScore = Number((1 + 4 * acceptanceRatio).toFixed(2));
-        await conn.query(
-          `UPDATE inv_suppliers
-           SET rating = ROUND((rating * 0.8) + (? * 0.2), 2)
-           WHERE id = ? AND school_id = ?`,
-          [deliveryScore, supplierId, schoolId]
         );
       }
 

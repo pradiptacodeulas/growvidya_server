@@ -1,13 +1,17 @@
 const { pool } = require('../config/db.config');
 const InventorySettingModel = require('./inventorySetting.model');
 const InventoryStockModel = require('./inventoryStock.model');
+const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryAuditReportModel {
   // =========================================================
   // 1. PHYSICAL STOCK AUDITS (inv_stock_audits & inv_stock_audit_items)
   // =========================================================
-  static async getAudits(schoolId, branchId = null, { storeId = '', auditStatus = '' } = {}) {
-    let sql = `
+  static async getAudits(schoolId, branchId = null, query = {}) {
+    const { storeId = '', auditStatus = '', search = '' } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT a.*,
              s.store_name,
              s.store_code,
@@ -19,25 +23,48 @@ class InventoryAuditReportModel {
       LEFT JOIN branch_master bm ON a.branch_id = bm.id
       LEFT JOIN user_master uc ON a.conducted_by = uc.id
       LEFT JOIN user_master ua ON a.approved_by = ua.id
-      WHERE a.school_id = ? AND a.status != 4
     `;
+    let whereSql = ` WHERE a.school_id = ? AND a.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND a.branch_id = ?`;
+      whereSql += ` AND a.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (storeId) {
-      sql += ` AND a.store_id = ?`;
+      whereSql += ` AND a.store_id = ?`;
       params.push(Number(storeId));
     }
     if (auditStatus) {
-      sql += ` AND a.audit_status = ?`;
+      whereSql += ` AND a.audit_status = ?`;
       params.push(String(auditStatus));
     }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (a.audit_number LIKE ? OR s.store_name LIKE ? OR s.store_code LIKE ?)`;
+      params.push(q, q, q);
+    }
 
-    sql += ` ORDER BY a.id DESC`;
-    const [audits] = await pool.query(sql, params);
+    let total = 0;
+    let audits;
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_stock_audits a
+         INNER JOIN inv_stores s ON a.store_id = s.id
+         ${whereSql}`,
+        params
+      );
+      total = countRow?.total || 0;
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY a.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      audits = rows;
+    } else {
+      const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY a.id DESC`, params);
+      audits = rows;
+    }
 
     if (audits.length > 0) {
       const auditIds = audits.map((a) => a.id);
@@ -59,7 +86,7 @@ class InventoryAuditReportModel {
       }
     }
 
-    return audits;
+    return pg.enabled ? formatPaginatedResult(audits, total, pg) : audits;
   }
 
   /**
@@ -78,13 +105,33 @@ class InventoryAuditReportModel {
       await conn.beginTransaction();
 
       const [storeRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [storeId, schoolId]
       );
       if (storeRows.length === 0) {
-        throw new Error('Store not found.');
+        const err = new Error('Selected store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
       }
       const branchId = storeRows[0].branch_id || resolvedBranchId;
+
+      const customCounts = Array.isArray(payload.items) ? payload.items : [];
+      if (customCounts.length > 0) {
+        const auditItemIds = [
+          ...new Set(customCounts.map((ci) => Number(ci.item_id)).filter((x) => Number.isInteger(x) && x > 0)),
+        ];
+        if (auditItemIds.length > 0) {
+          const [activeAuditItems] = await conn.query(
+            `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+            [auditItemIds, schoolId]
+          );
+          if (activeAuditItems.length !== auditItemIds.length) {
+            const err = new Error('One or more audited catalog items are invalid or inactive.');
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+      }
 
       const auditNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
@@ -112,7 +159,6 @@ class InventoryAuditReportModel {
       );
       const auditId = ins.insertId;
 
-      const customCounts = Array.isArray(payload.items) ? payload.items : [];
       if (customCounts.length > 0) {
         for (const ci of customCounts) {
           const itemId = Number(ci.item_id);
@@ -253,12 +299,11 @@ class InventoryAuditReportModel {
   // =========================================================
   // 2. BIN CARD LEDGER & ANALYTICAL REPORTS
   // =========================================================
-  static async getStockLedger(
-    schoolId,
-    branchId = null,
-    { storeId = '', itemId = '', txnType = '', startDate = '', endDate = '', limit = 200 } = {}
-  ) {
-    let sql = `
+  static async getStockLedger(schoolId, branchId = null, query = {}) {
+    const { storeId = '', itemId = '', txnType = '', startDate = '', endDate = '', search = '', limit = 200 } = query || {};
+    const pg = parseOptInPagination(query);
+
+    const selectSql = `
       SELECT l.*,
              s.store_name,
              s.store_code,
@@ -277,39 +322,60 @@ class InventoryAuditReportModel {
       LEFT JOIN inv_stock_batches b ON l.batch_id = b.id
       LEFT JOIN inv_asset_serials a ON l.asset_serial_id = a.id
       LEFT JOIN user_master usr ON l.actor_user_id = usr.id
-      WHERE l.school_id = ?
     `;
+    let whereSql = ` WHERE l.school_id = ?`;
     const params = [schoolId];
 
     if (branchId) {
-      sql += ` AND l.branch_id = ?`;
+      whereSql += ` AND l.branch_id = ?`;
       params.push(Number(branchId));
     }
     if (storeId) {
-      sql += ` AND l.store_id = ?`;
+      whereSql += ` AND l.store_id = ?`;
       params.push(Number(storeId));
     }
     if (itemId) {
-      sql += ` AND l.item_id = ?`;
+      whereSql += ` AND l.item_id = ?`;
       params.push(Number(itemId));
     }
     if (txnType) {
-      sql += ` AND l.txn_type = ?`;
+      whereSql += ` AND l.txn_type = ?`;
       params.push(String(txnType));
     }
     if (startDate) {
-      sql += ` AND DATE(l.created_at) >= ?`;
+      whereSql += ` AND DATE(l.created_at) >= ?`;
       params.push(String(startDate));
     }
     if (endDate) {
-      sql += ` AND DATE(l.created_at) <= ?`;
+      whereSql += ` AND DATE(l.created_at) <= ?`;
       params.push(String(endDate));
     }
+    if (search && String(search).trim()) {
+      const q = `%${String(search).trim()}%`;
+      whereSql += ` AND (l.ref_voucher_no LIKE ? OR i.item_name LIKE ? OR i.sku_code LIKE ? OR s.store_name LIKE ?)`;
+      params.push(q, q, q, q);
+    }
 
-    sql += ` ORDER BY l.created_at DESC, l.id DESC LIMIT ?`;
-    params.push(Math.min(1000, Math.max(10, parseInt(limit, 10) || 200)));
+    if (pg.enabled) {
+      const [[countRow]] = await pool.query(
+        `SELECT COUNT(*) AS total
+         FROM inv_stock_ledger l
+         INNER JOIN inv_stores s ON l.store_id = s.id
+         INNER JOIN inv_items i ON l.item_id = i.id
+         ${whereSql}`,
+        params
+      );
+      const [rows] = await pool.query(
+        `${selectSql} ${whereSql} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
+        [...params, pg.limit, pg.offset]
+      );
+      return formatPaginatedResult(rows, countRow?.total || 0, pg);
+    }
 
-    const [rows] = await pool.query(sql, params);
+    const [rows] = await pool.query(
+      `${selectSql} ${whereSql} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
+      [...params, Math.min(1000, Math.max(10, parseInt(limit, 10) || 200))]
+    );
     return rows;
   }
 
@@ -389,15 +455,18 @@ class InventoryAuditReportModel {
     // 5. Category-wise Stock Valuation Breakdown
     let catValSql = `
       SELECT c.category_name,
+             c.default_item_type_id,
+             COALESCE(dit.type_name, c.default_item_type) AS default_item_type_name,
              c.default_item_type,
              COUNT(DISTINCT i.id) AS items_count,
              COALESCE(SUM(sb.on_hand_qty), 0) AS total_qty,
              ROUND(COALESCE(SUM(sb.on_hand_qty * sb.avg_unit_cost), 0), 2) AS valuation
       FROM inv_categories c
+      LEFT JOIN inv_item_types dit ON c.default_item_type_id = dit.id
       LEFT JOIN inv_items i ON i.category_id = c.id AND i.status = 1
       LEFT JOIN inv_stock_balances sb ON sb.item_id = i.id AND sb.school_id = c.school_id ${parsedBranchId ? 'AND sb.branch_id = ' + parsedBranchId : ''}
       WHERE c.school_id = ? AND c.status = 1
-      GROUP BY c.id, c.category_name, c.default_item_type
+      GROUP BY c.id, c.category_name, c.default_item_type_id, dit.type_name, c.default_item_type
       ORDER BY valuation DESC, c.category_name ASC
     `;
 

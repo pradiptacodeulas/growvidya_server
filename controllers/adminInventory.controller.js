@@ -98,7 +98,7 @@ class AdminInventoryController {
   static async getUnits(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);
-      const list = await InventoryCatalogModel.getUnits(scope.schoolId, scope.branchId);
+      const list = await InventoryCatalogModel.getUnits(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Units of measure fetched successfully.', list);
     } catch (err) {
       next(err);
@@ -134,6 +134,132 @@ class AdminInventoryController {
       const scope = DataScope.getDataScope(req);
       await InventoryCatalogModel.deleteUnit(req.params.id, scope.schoolId);
       return ApiResponse.success(res, 'Unit of measure deleted successfully.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getStoreTypes(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const list = await InventoryCatalogModel.getStoreTypes(scope.schoolId, scope.branchId, req.query);
+      return ApiResponse.success(res, 'Store types fetched successfully.', list);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async createStoreType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
+      const branchId = isSchoolWide
+        ? null
+        : req.body.branch_id
+        ? await scope.resolveBranchForCreate(req.body.branch_id)
+        : scope.branchId;
+      const id = await InventoryCatalogModel.createStoreType(scope.schoolId, {
+        ...req.body,
+        branch_id: branchId,
+      });
+      return ApiResponse.success(res, 'Store type created successfully.', { id }, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateStoreType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
+      const branchId = isSchoolWide
+        ? null
+        : req.body.branch_id
+        ? await scope.resolveBranchForCreate(req.body.branch_id)
+        : scope.branchId;
+      await InventoryCatalogModel.updateStoreType(req.params.id, scope.schoolId, {
+        ...req.body,
+        branch_id: branchId,
+      });
+      return ApiResponse.success(res, 'Store type updated successfully.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteStoreType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      await InventoryCatalogModel.deleteStoreType(req.params.id, scope.schoolId);
+      return ApiResponse.success(res, 'Store type deleted successfully.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getItemTypes(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const list = await InventoryCatalogModel.getItemTypes(scope.schoolId, scope.branchId, req.query);
+      return ApiResponse.success(res, 'Item types fetched successfully.', list);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async createItemType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
+      const branchId = isSchoolWide
+        ? null
+        : req.body.branch_id
+        ? await scope.resolveBranchForCreate(req.body.branch_id)
+        : scope.branchId;
+      const id = await InventoryCatalogModel.createItemType(scope.schoolId, {
+        ...req.body,
+        branch_id: branchId,
+      });
+      return ApiResponse.success(res, 'Item type created successfully.', { id }, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateItemType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
+      const branchId = isSchoolWide
+        ? null
+        : req.body.branch_id
+        ? await scope.resolveBranchForCreate(req.body.branch_id)
+        : scope.branchId;
+      await InventoryCatalogModel.updateItemType(req.params.id, scope.schoolId, {
+        ...req.body,
+        branch_id: branchId,
+      });
+      return ApiResponse.success(res, 'Item type updated successfully.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteItemType(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      await InventoryCatalogModel.deleteItemType(req.params.id, scope.schoolId);
+      return ApiResponse.success(res, 'Item type deleted successfully.');
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getStoreKeepers(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const list = await InventoryCatalogModel.getStoreKeepers(scope.schoolId, scope.branchId);
+      return ApiResponse.success(res, 'Store keepers fetched successfully.', list);
     } catch (err) {
       next(err);
     }
@@ -186,6 +312,19 @@ class AdminInventoryController {
       const scope = DataScope.getDataScope(req);
       const list = await InventoryCatalogModel.getItems(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Items catalog fetched successfully.', list);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getItemById(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const item = await InventoryCatalogModel.getItemById(req.params.id, scope.schoolId, scope.branchId);
+      if (!item) {
+        return ApiResponse.notFound(res, 'Catalog item not found.');
+      }
+      return ApiResponse.success(res, 'Catalog item fetched successfully.', item);
     } catch (err) {
       next(err);
     }
@@ -318,6 +457,19 @@ class AdminInventoryController {
       const scope = DataScope.getDataScope(req);
       const list = await InventoryCatalogModel.getKitBundles(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Academic kit bundles fetched successfully.', list);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getKitBundleById(req, res, next) {
+    try {
+      const scope = DataScope.getDataScope(req);
+      const bundle = await InventoryCatalogModel.getKitBundleById(req.params.id, scope.schoolId, scope.branchId);
+      if (!bundle) {
+        return ApiResponse.notFound(res, 'Academic kit bundle not found.');
+      }
+      return ApiResponse.success(res, 'Academic kit bundle fetched successfully.', bundle);
     } catch (err) {
       next(err);
     }
