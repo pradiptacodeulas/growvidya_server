@@ -1,7 +1,7 @@
 const { pool } = require('../config/db.config');
 const { hashPassword } = require('../utils/password.util');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
-const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
+const { generateEntityCode, validateCustomStaffCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 
 class StaffModel {
   /**
@@ -337,15 +337,37 @@ class StaffModel {
     const [result] = await pool.query(sql, params);
     const userId = result.insertId;
 
-    // Assign immutable globally unique 8-char staff_code derived from user_master.id
+    // Assign immutable globally unique staff_code (custom non-S/T code if provided, else 10-char E<YY><FL><5 digits>)
     if (userId) {
-      await withEntityCodeRetry(async () => {
-        const staffCode = await generateEntityCode(pool, {
-          entityType: 'staff',
-          sourceId: userId,
+      const rawCustomStaffCode = data.staff_code !== undefined ? String(data.staff_code || '').trim() : '';
+      if (rawCustomStaffCode) {
+        const check = validateCustomStaffCode(rawCustomStaffCode);
+        if (!check.ok) {
+          const err = new Error(check.reason);
+          err.statusCode = 400;
+          throw err;
+        }
+        try {
+          await pool.query(`UPDATE user_master SET staff_code = ? WHERE id = ?`, [check.code, userId]);
+        } catch (dupErr) {
+          if (dupErr?.code === 'ER_DUP_ENTRY' || dupErr?.errno === 1062) {
+            const err = new Error(`Staff code "${check.code}" is already in use.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          throw dupErr;
+        }
+      } else {
+        await withEntityCodeRetry(async () => {
+          const staffCode = await generateEntityCode(pool, {
+            entityType: 'staff',
+            sourceId: userId,
+            firstName: data.first_name || '',
+            lastName: data.last_name || '',
+          });
+          await pool.query(`UPDATE user_master SET staff_code = ? WHERE id = ?`, [staffCode, userId]);
         });
-        await pool.query(`UPDATE user_master SET staff_code = ? WHERE id = ?`, [staffCode, userId]);
-      });
+      }
     }
 
     // 1. Bank & Beneficiary Master (user_type = 1)

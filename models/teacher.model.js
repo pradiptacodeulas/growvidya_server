@@ -944,6 +944,8 @@ class TeacherModel {
       const teacherCode = await generateEntityCode(pool, {
         entityType: 'teacher',
         sourceId: resolvedTeacherId,
+        firstName: first_name || '',
+        lastName: last_name || '',
       });
       return pool.query(
         `INSERT INTO teacher_master 

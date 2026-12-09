@@ -1517,6 +1517,8 @@ class StudentModel {
         const studentCode = await generateEntityCode(conn, {
           entityType: 'student',
           sourceId: data.admission_number || null,
+          firstName: data.first_name || '',
+          lastName: data.last_name || '',
         });
         return conn.execute(sql, [
           data.school_id,
@@ -3214,6 +3216,8 @@ class StudentModel {
                 const code = await generateEntityCode(connection, {
                   entityType: 'student',
                   sourceId: current.admission_number || current.id,
+                  firstName: current.first_name || '',
+                  lastName: current.last_name || '',
                 });
                 await connection.query(
                   `UPDATE student_master SET student_code = ? WHERE id = ? AND school_id = ?`,

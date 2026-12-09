@@ -1,18 +1,12 @@
 const { pool } = require('../config/db.config');
 const { nowInTz, normalizeTime, DEFAULT_TZ } = require('../utils/schoolTime.util');
-const { ENTITY_CODE_REGEX } = require('../utils/entityCode.util');
+const { classifyEntityCode } = require('../utils/entityCode.util');
 
 const ATTENDANCE_LABELS = {
   0: 'Absent',
   1: 'Present',
   2: 'Late',
   3: 'Halfday',
-};
-
-const PREFIX_TO_ENTITY = {
-  S: 'student',
-  T: 'teacher',
-  N: 'staff',
 };
 
 const MONTH_MAP = {
@@ -422,7 +416,7 @@ class AttendanceDeviceModel {
   }
 
   /**
-   * Process a mixed batch of Student (S), Teacher (T), and Staff (N) attendance punches.
+   * Process a mixed batch of Student (S), Teacher (T), and Staff (any prefix other than S/T) punches.
    * Partial batch success: invalid/unknown items are reported individually while valid items are saved.
    */
   static async processBatchUpload({
@@ -444,38 +438,27 @@ class AttendanceDeviceModel {
     const teacherCodesSet = new Set();
     const staffCodesSet = new Set();
 
-    // 1. Validate code format & punchTime for every record independently
+    // 1. Classify code & validate punchTime for every record independently
     const nowDate = new Date();
     for (let i = 0; i < records.length; i += 1) {
       const rawRec = records[i] && typeof records[i] === 'object' ? records[i] : {};
       const rawCode = rawRec.code ?? rawRec.userCode ?? rawRec.entityCode ?? '';
-      const code = String(rawCode).trim().toUpperCase();
       const rawPunchTime = rawRec.punchTime ?? rawRec.timestamp ?? rawRec.punch_time ?? rawRec.dateTime ?? null;
       const customNotes = rawRec.notes ? String(rawRec.notes).trim() : '';
 
-      if (!code) {
+      const classified = classifyEntityCode(rawCode);
+      if (!classified.ok) {
         resultsByIndex[i] = {
           index: i,
-          code: '',
+          code: classified.code,
           status: 'failed',
-          reasonCode: 'MISSING_CODE',
-          reason: 'Entity code is required.',
+          reasonCode: classified.reasonCode,
+          reason: classified.reason,
         };
         continue;
       }
 
-      if (!ENTITY_CODE_REGEX.test(code)) {
-        resultsByIndex[i] = {
-          index: i,
-          code,
-          status: 'failed',
-          reasonCode: 'INVALID_CODE_FORMAT',
-          reason: `Invalid code "${code}". Expected an 8-character code starting with S, T, or N followed by 7 digits.`,
-        };
-        continue;
-      }
-
-      const entityType = PREFIX_TO_ENTITY[code[0]];
+      const { code, entityType } = classified;
       const parsedTime = parsePunchTimestamp(rawPunchTime, { nowDate });
       if (!parsedTime.ok) {
         resultsByIndex[i] = {

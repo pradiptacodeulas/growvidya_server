@@ -1,5 +1,6 @@
 const AdminUserModel = require('../models/adminUser.model');
 const SubscriptionModel = require('../models/subscription.model');
+const subscriptionGuard = require('../middlewares/subscriptionGuard.middleware');
 const { AttendanceDeviceModel } = require('../models/attendanceDevice.model');
 const { comparePassword } = require('../utils/password.util');
 const { generateToken } = require('../utils/jwt.util');
@@ -81,24 +82,14 @@ class AttendanceDeviceController {
         return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
       }
 
+      // Strictly enforce active/trial subscription for ALL accounts (including Super Admin)
       const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
-      if (!isSuperAdmin) {
-        if (sub && (sub.liveStatus === 'pending' || (sub.status === 'pending' && !sub.isTrial))) {
-          return ApiResponse.error(
-            res,
-            'Your school subscription is currently awaiting approval.',
-            null,
-            403
-          );
-        }
-        if (sub && (sub.status === 'suspended' || sub.liveStatus === 'suspended')) {
-          return ApiResponse.error(
-            res,
-            'Your school subscription has been suspended. Please contact support.',
-            null,
-            403
-          );
-        }
+      const subBlocked = subscriptionGuard.evaluateSubscriptionAccess(sub, {
+        schoolId: user.school_id,
+        isAttendanceDevice: true,
+      });
+      if (subBlocked) {
+        return res.status(subBlocked.statusCode).json(subBlocked.body);
       }
 
       const roleName = isSuperAdmin ? 'Super Admin' : user.role_name || null;
@@ -189,6 +180,19 @@ class AttendanceDeviceController {
           null,
           403
         );
+      }
+
+      // Fail-closed defense-in-depth subscription verification on batch attendance upload
+      const activeSub =
+        req.subscription && req._subscriptionGuardVerified
+          ? req.subscription
+          : await SubscriptionModel.getSchoolSubscription(tokenSchoolId);
+      const subBlocked = subscriptionGuard.evaluateSubscriptionAccess(activeSub, {
+        schoolId: tokenSchoolId,
+        isAttendanceDevice: true,
+      });
+      if (subBlocked) {
+        return res.status(subBlocked.statusCode).json(subBlocked.body);
       }
 
       const { records } = body;

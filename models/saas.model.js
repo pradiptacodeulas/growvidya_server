@@ -645,6 +645,8 @@ class SaasModel {
           const staffCode = await generateEntityCode(connection, {
             entityType: 'staff',
             sourceId: adminUserId,
+            firstName: adminData.first_name || '',
+            lastName: adminData.last_name || '',
           });
           await connection.query(
             'UPDATE user_master SET staff_code = ? WHERE id = ?',
