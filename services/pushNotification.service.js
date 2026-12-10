@@ -151,12 +151,37 @@ class PushNotificationService {
         return { success: false, channel: 'web', error: 'Web Push VAPID credentials are not configured', endpoint_hash };
       }
 
+      let subscription = token;
       try {
-        let subscription = token;
         if (typeof subscription === 'string') {
           subscription = JSON.parse(subscription);
         }
+      } catch (_) {
+        subscription = null;
+      }
 
+      const isValidSubscription =
+        subscription &&
+        typeof subscription === 'object' &&
+        typeof subscription.endpoint === 'string' &&
+        subscription.endpoint.trim().length > 0 &&
+        Boolean(subscription.keys?.p256dh) &&
+        Boolean(subscription.keys?.auth);
+
+      if (!isValidSubscription) {
+        console.warn(
+          `[WebPush]: Deactivated invalid subscription payload for user ${user_id} (${role})`
+        );
+        await DeviceTokenModel.deactivateToken(endpoint_hash).catch(() => {});
+        return {
+          success: false,
+          channel: 'web',
+          error: 'Invalid web push subscription payload',
+          endpoint_hash,
+        };
+      }
+
+      try {
         const deterministicTag =
           data.tag ||
           (category === 'chat' || data.type === 'chat'
@@ -184,13 +209,44 @@ class PushNotificationService {
         await webpush.sendNotification(subscription, payload);
         return { success: true, channel: 'web', endpoint_hash };
       } catch (err) {
-        console.warn(`[WebPush Error for user ${user_id} (${role})]:`, err.message);
-
-        if (err.statusCode === 410 || err.statusCode === 404) {
-          await DeviceTokenModel.deactivateToken(endpoint_hash).catch(() => {});
+        const statusCode = err?.statusCode;
+        const responseBody = typeof err?.body === 'string' ? err.body.trim().slice(0, 200) : '';
+        let endpointHost = 'unknown-host';
+        const rawEndpoint = err?.endpoint || subscription?.endpoint;
+        if (rawEndpoint) {
+          try {
+            endpointHost = new URL(rawEndpoint).hostname || 'unknown-host';
+          } catch (_) {
+            endpointHost = 'invalid-url';
+          }
         }
 
-        return { success: false, channel: 'web', error: err.message, endpoint_hash };
+        if (statusCode === 410 || statusCode === 404) {
+          await DeviceTokenModel.deactivateToken(endpoint_hash).catch(() => {});
+          console.info(
+            `[WebPush]: Deactivated expired subscription (HTTP ${statusCode}) for user ${user_id} (${role})`
+          );
+        } else if (
+          (statusCode === 403 && /vapidpkhashmismatch/i.test(responseBody)) ||
+          statusCode === 400
+        ) {
+          await DeviceTokenModel.deactivateToken(endpoint_hash).catch(() => {});
+          console.warn(
+            `[WebPush]: Deactivated invalid subscription (HTTP ${statusCode}, ${endpointHost}) for user ${user_id} (${role}) - ${responseBody || err.message}`
+          );
+        } else {
+          console.warn(
+            `[WebPush Error for user ${user_id} (${role})]: HTTP ${statusCode || 'N/A'} (${endpointHost}) - ${responseBody || err.message}`
+          );
+        }
+
+        return {
+          success: false,
+          channel: 'web',
+          error: responseBody || err.message,
+          statusCode: statusCode ?? null,
+          endpoint_hash,
+        };
       }
     }
 

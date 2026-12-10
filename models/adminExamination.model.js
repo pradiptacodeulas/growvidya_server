@@ -187,7 +187,7 @@ class AdminExaminationModel {
   // =========================================================
   // HELPER: GET CURRENT ACADEMIC YEAR ID
   // =========================================================
-  static async getCurrentAcademicYearId(schoolId, examId) {
+  static async getCurrentAcademicYearId(schoolId, examId, branchId = null) {
     try {
       if (examId) {
         const [ex] = await pool.query(
@@ -196,6 +196,23 @@ class AdminExaminationModel {
         );
         if (ex.length > 0 && ex[0].academic_year) {
           return parseInt(ex[0].academic_year, 10);
+        }
+      }
+      if (branchId && branchId !== 'all') {
+        const cleanBranchId = Number(branchId);
+        if (!Number.isNaN(cleanBranchId) && cleanBranchId > 0) {
+          const [branchRows] = await pool.query(
+            `SELECT id FROM academic_year_master 
+             WHERE school_id = ?
+               AND (branch_id = ? OR branch_id IS NULL)
+               AND is_current = 1 
+               AND (status != 4 OR status IS NULL) 
+             ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`,
+            [schoolId, cleanBranchId, cleanBranchId]
+          );
+          if (branchRows.length > 0 && branchRows[0].id) {
+            return branchRows[0].id;
+          }
         }
       }
       const [rows] = await pool.query(
@@ -436,7 +453,7 @@ class AdminExaminationModel {
   static async createExam({ schoolId, branchId, academicYear, examName, status }) {
     let resolvedYear = academicYear ? parseInt(academicYear, 10) : null;
     if (!resolvedYear) {
-      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId);
+      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, null, branchId);
     }
     const query = `
       INSERT INTO exam_master (school_id, branch_id, academic_year, exam, status, created_on)
