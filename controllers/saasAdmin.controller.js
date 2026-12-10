@@ -15,7 +15,8 @@ const SubscriptionAlertService = require('../services/subscriptionAlert.service'
 const { BILLING_CYCLES, getActiveBillingCycles } = require('../constants/subscriptionModules.constant');
 const ApiResponse = require('../utils/api.response');
 const { generateToken } = require('../utils/jwt.util');
-const { comparePassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
+const { pool } = require('../config/db.config');
 const { parsePagination } = require('../utils/pagination.util');
 
 class SaasAdminController {
@@ -48,6 +49,15 @@ class SaasAdminController {
         return ApiResponse.error(res, 'Invalid email or password.', null, 401);
       }
 
+      // Transparently upgrade legacy MD5 password hash to bcrypt upon successful login
+      if (isLegacyMd5Hash(user.password)) {
+        hashPassword(password)
+          .then((bcryptHash) =>
+            pool.query('UPDATE saas_admin_users SET password = ? WHERE id = ?', [bcryptHash, user.id])
+          )
+          .catch(() => {});
+      }
+
       // Generate token specifically for SaaSAdminPortal
       const token = generateToken({
         userId: user.id,
@@ -57,12 +67,14 @@ class SaasAdminController {
         portalType: 'SaaSAdminPortal',
       });
 
-      // Set cookie for browser sessions
+      // Set cookie with cross-subdomain compatible flags in production
+      const isProd = process.env.NODE_ENV === 'production';
       const cookieOptions = {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
+        secure: isProd,
+        sameSite: isProd ? 'none' : 'lax',
         maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+        path: '/',
       };
       res.cookie('saas_admin_token', token, cookieOptions);
       res.cookie('growvidya_saas_admin_session', token, cookieOptions);
@@ -114,8 +126,15 @@ class SaasAdminController {
 
   static async logout(req, res, next) {
     try {
-      res.clearCookie('saas_admin_token');
-      res.clearCookie('growvidya_saas_admin_session');
+      const isProd = process.env.NODE_ENV === 'production';
+      const clearOptions = {
+        httpOnly: true,
+        secure: isProd,
+        sameSite: isProd ? 'none' : 'lax',
+        path: '/',
+      };
+      res.clearCookie('saas_admin_token', clearOptions);
+      res.clearCookie('growvidya_saas_admin_session', clearOptions);
       return ApiResponse.success(res, 'Logged out successfully.');
     } catch (error) {
       next(error);
@@ -595,7 +614,6 @@ class SaasAdminController {
         free_trial_days,
         max_students,
         included_storage_gb,
-        included_push_credits,
         included_sms_credits,
         is_popular,
         status,
@@ -638,7 +656,6 @@ class SaasAdminController {
         free_trial_days,
         max_students,
         included_storage_gb,
-        included_push_credits,
         included_sms_credits,
         is_popular,
         status: status !== undefined ? status : 1,
@@ -1653,7 +1670,7 @@ class SaasAdminController {
   static async getNotificationPricing(req, res, next) {
     try {
       const items = await SaasAdminModel.getNotificationPricing();
-      return ApiResponse.success(res, 'Notification credit pricing retrieved successfully.', items);
+      return ApiResponse.success(res, 'SMS credit pricing retrieved successfully.', items);
     } catch (error) {
       next(error);
     }
@@ -1663,10 +1680,10 @@ class SaasAdminController {
     try {
       const rawItems = Array.isArray(req.body) ? req.body : req.body?.items;
       if (!Array.isArray(rawItems)) {
-        return ApiResponse.error(res, 'An items array of notification pricing entries is required.', null, 400);
+        return ApiResponse.error(res, 'An items array of SMS pricing entries is required.', null, 400);
       }
       const updated = await SaasAdminModel.updateNotificationPricing(rawItems);
-      return ApiResponse.success(res, 'Notification credit pricing updated successfully.', updated);
+      return ApiResponse.success(res, 'SMS credit pricing updated successfully.', updated);
     } catch (error) {
       next(error);
     }
@@ -1676,7 +1693,7 @@ class SaasAdminController {
     try {
       const idOrChannel = req.params.id || req.body?.id || req.body?.channel;
       if (!idOrChannel) {
-        return ApiResponse.error(res, 'Notification pricing ID or channel is required.', null, 400);
+        return ApiResponse.error(res, 'SMS pricing ID or channel is required.', null, 400);
       }
       const rawStatus = req.body?.status;
       if (rawStatus !== undefined && ![1, 2, 4].includes(Number(rawStatus))) {
@@ -1684,9 +1701,9 @@ class SaasAdminController {
       }
       const updated = await SaasAdminModel.toggleNotificationPricingStatus(idOrChannel, rawStatus);
       if (!updated) {
-        return ApiResponse.error(res, 'Notification pricing record not found.', null, 404);
+        return ApiResponse.error(res, 'SMS pricing record not found.', null, 404);
       }
-      return ApiResponse.success(res, 'Notification status updated successfully.', updated);
+      return ApiResponse.success(res, 'SMS pricing status updated successfully.', updated);
     } catch (error) {
       next(error);
     }
@@ -1696,7 +1713,7 @@ class SaasAdminController {
     try {
       const { search, page, limit } = req.query;
       const result = await SaasAdminModel.getNotificationBuyers({ search, page, limit });
-      return ApiResponse.success(res, 'Notification credit buyers retrieved successfully.', result);
+      return ApiResponse.success(res, 'SMS credit buyers retrieved successfully.', result);
     } catch (error) {
       next(error);
     }
@@ -1709,7 +1726,7 @@ class SaasAdminController {
         return ApiResponse.error(res, 'Valid school ID is required.', null, 400);
       }
       const ledger = await SaasAdminModel.getNotificationBuyerLedger(schoolId);
-      return ApiResponse.success(res, 'Notification wallet ledger retrieved successfully.', ledger);
+      return ApiResponse.success(res, 'SMS wallet ledger retrieved successfully.', ledger);
     } catch (error) {
       next(error);
     }

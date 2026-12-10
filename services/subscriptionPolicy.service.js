@@ -425,10 +425,10 @@ class SubscriptionPolicyService {
       }
     }
 
-    // 4. SMS & Push Notification Credits (Strictly from notification_pricing_master — never from log table!)
+    // 4. SMS Credits (Strictly from notification_pricing_master, SMS-only — Push notifications are free)
     if (Array.isArray(selected_notifications) && selected_notifications.length > 0) {
       const [pricingRows] = await db.query(
-        'SELECT id, channel, pack_name, unit_price, min_qty, status FROM notification_pricing_master WHERE status = 1'
+        "SELECT id, channel, pack_name, unit_price, min_qty, status FROM notification_pricing_master WHERE status = 1 AND LOWER(channel) = 'sms'"
       );
       const pricingById = new Map();
       const pricingByChannel = new Map();
@@ -443,10 +443,17 @@ class SubscriptionPolicyService {
         const nQty = parseInt(entry.quantity || entry.qty, 10) || 0;
 
         if (nQty > 0) {
-          const pricing = (!isNaN(nId) && pricingById.get(nId)) || pricingByChannel.get(nChannel);
-          if (!pricing || parseFloat(pricing.unit_price) <= 0) {
+          if (nChannel === 'push') {
             throw createPolicyError(
-              `Notification credit pack (${nChannel || nId}) is not currently available for purchase.`,
+              'Push notifications are free for all users and do not require prepaid credit packs.',
+              'INVALID_NOTIFICATION_PACK',
+              400
+            );
+          }
+          const pricing = (!isNaN(nId) && pricingById.get(nId)) || pricingByChannel.get(nChannel);
+          if (!pricing || String(pricing.channel || '').toLowerCase() !== 'sms' || parseFloat(pricing.unit_price) <= 0) {
+            throw createPolicyError(
+              `SMS credit pack (${nChannel || nId}) is not currently available for purchase.`,
               'INVALID_NOTIFICATION_PACK',
               400
             );

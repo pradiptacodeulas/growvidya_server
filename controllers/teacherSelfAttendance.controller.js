@@ -71,7 +71,7 @@ class TeacherSelfAttendanceController {
       throw err;
     }
 
-    const lateAfter = cfg.late_after ? String(cfg.late_after).slice(0, 8) : '09:30:00';
+    const lateAfter = cfg.late_after ? String(cfg.late_after).slice(0, 8) : null;
     const hasPin = isValidLatLng(cfg.latitude, cfg.longitude);
     const geofenceReady = Boolean(cfg.b_id) && hasPin && Number(cfg.geo_attendance_enabled) === 1;
 
@@ -81,7 +81,7 @@ class TeacherSelfAttendanceController {
           longitude: Number(cfg.longitude),
           radius_m: Number(cfg.attendance_radius_m) || 150,
           max_accuracy_m: Number(cfg.gps_max_accuracy_m) || 100,
-          late_after: lateAfter.slice(0, 5),
+          late_after: lateAfter ? lateAfter.slice(0, 5) : null,
           address: cfg.geo_address || null,
         }
       : null;
@@ -111,7 +111,7 @@ class TeacherSelfAttendanceController {
       reason: null,
       message: null,
       extra: {},
-      will_be_late: !halfDayLeave && now.timeStr > lateAfter,
+      will_be_late: Boolean(!halfDayLeave && lateAfter && now.timeStr > lateAfter),
     };
 
     const block = (reason, message, extra = {}) => {
@@ -261,11 +261,11 @@ class TeacherSelfAttendanceController {
         );
       }
 
-      // 9. Decide status: Half Day (approved half-day leave) > Late > Present
-      const lateAfter = `${geofence.late_after}:00`.slice(0, 8);
+      // 9. Decide status: Half Day (approved half-day leave) > Late (only if cutoff set) > Present
+      const lateAfter = geofence.late_after ? `${geofence.late_after}:00`.slice(0, 8) : null;
       let attendance = 1;
       if (status.half_day_leave) attendance = 3;
-      else if (now.timeStr > lateAfter) attendance = 2;
+      else if (lateAfter && now.timeStr > lateAfter) attendance = 2;
 
       const data = {
         schoolId,

@@ -62,7 +62,8 @@ class SupportTicketController {
       }
 
       const { search = '', status = '', priority = '', category = '', page, limit } = req.query;
-      const branchId = req.headers['x-branch-id'] || req.query.branch_id || req.user?.branchId || null;
+      // Use server-verified req.branchId from authMiddleware so non-SuperAdmins cannot spoof branches
+      const branchId = req.branchId ?? req.user?.branchId ?? null;
 
       const { tickets, pagination, counts } = await SupportTicketModel.getSchoolTickets({
         school_id: schoolId,
@@ -465,7 +466,6 @@ class SupportTicketController {
             tag: `support_ticket_${updatedTicket.id}`,
           },
           category: 'support_ticket',
-          billable: false,
         }).catch((err) => console.warn('[SupportTicket Push Error - saas reply]:', err?.message));
       }
 
@@ -519,7 +519,6 @@ class SupportTicketController {
               tag: `support_ticket_${updatedTicket.id}`,
             },
             category: 'support_ticket',
-            billable: false,
           }).catch((err) => console.warn('[SupportTicket Push Error - status]:', err?.message));
         }
 

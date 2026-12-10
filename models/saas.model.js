@@ -45,7 +45,7 @@ class SaasModel {
   static async getActivePlans() {
     const query = `
       SELECT id, plan_name, plan_code, plan_group, tier_rank, description, price, original_price, billing_cycle,
-             free_trial_days, max_students, included_storage_gb, included_push_credits, included_sms_credits,
+             free_trial_days, max_students, included_storage_gb, included_sms_credits,
              is_popular, features_json, status, created_at
       FROM subscription_plans
       WHERE status = 1
@@ -83,7 +83,6 @@ class SaasModel {
             ? 0
             : Number(row.tier_rank) || 1,
         included_storage_gb: Math.max(0, parseInt(row.included_storage_gb, 10) || 0),
-        included_push_credits: Math.max(0, parseInt(row.included_push_credits, 10) || 0),
         included_sms_credits: Math.max(0, parseInt(row.included_sms_credits, 10) || 0),
         is_popular: Number(row.is_popular) === 1 ? 1 : 0,
         max_students: Number(row.max_students) || 0,
@@ -662,7 +661,7 @@ class SaasModel {
         );
       }
 
-      // 10. Atomically fulfill subscription + storage + hardware + RFID + SMS/Push wallet + Zero-GST Invoice!
+      // 10. Atomically fulfill subscription + storage + hardware + RFID + SMS wallet + Zero-GST Invoice!
       const fulfilled = await SubscriptionFulfillmentService.fulfillPaidOrder({
         orderId: lockedOrder.id,
         razorpayPaymentId: razorpayPaymentId || null,

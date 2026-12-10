@@ -1,7 +1,46 @@
 const crypto = require('crypto');
 const { pool } = require('../config/db.config');
-const { generateToken, verifyToken } = require('../utils/jwt.util');
+const { generateScopedToken, verifyScopedToken } = require('../utils/jwt.util');
 const EmailService = require('./email.service');
+
+// Allowed tables that store OTP codes (prevents dynamic SQL injection if misused)
+const ALLOWED_OTP_TABLES = new Set([
+  'user_master',
+  'teacher_master',
+  'parent_master',
+  'student_master',
+]);
+
+// Compact 1-character purpose prefixes so purpose-bound OTPs ("L:123456" = 8 chars)
+// fit cleanly inside existing VARCHAR(10) otp columns without requiring schema ALTERs.
+const PURPOSE_PREFIX_MAP = {
+  login: 'L',
+  forgot_password: 'R',
+  change_password: 'C',
+  branch_delete: 'D',
+};
+
+const MAX_OTP_ATTEMPTS = 5;
+
+// In-memory failed OTP attempt tracker: `${tableName}:${recordId}` -> failed count
+const otpAttemptMap = new Map();
+
+// Consumed single-use password reset token IDs (`jti` -> expiry ms)
+const consumedResetTokens = new Map();
+
+function pruneConsumedResetTokens() {
+  const now = Date.now();
+  for (const [jti, expMs] of consumedResetTokens.entries()) {
+    if (expMs <= now) consumedResetTokens.delete(jti);
+  }
+}
+
+function constantTimeEquals(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 class PasscodeService {
   /**
@@ -39,22 +78,34 @@ class PasscodeService {
   }
 
   /**
-   * Store the generated 6-digit OTP and expiry timestamp in the specified table (does not touch passcode column)
+   * Store the generated 6-digit OTP bound to a specific purpose (e.g. 'login', 'forgot_password',
+   * 'change_password', 'branch_delete') and reset any prior failed-attempt counter.
    */
-  static async storePasscode(tableName, recordId, otpCode, expiresInMinutes = 10) {
+  static async storePasscode(tableName, recordId, otpCode, expiresInMinutes = 10, purpose = 'login') {
+    if (!ALLOWED_OTP_TABLES.has(tableName)) {
+      throw new Error(`Unsupported OTP table: ${tableName}`);
+    }
+    const prefix = PURPOSE_PREFIX_MAP[purpose] || 'L';
+    const storedValue = `${prefix}:${String(otpCode).trim()}`;
+    otpAttemptMap.delete(`${tableName}:${recordId}`);
+
     await pool.query(
       `UPDATE ${tableName}
        SET otp = ?, otp_expires_at = DATE_ADD(NOW(), INTERVAL ? MINUTE)
        WHERE id = ?`,
-      [otpCode, expiresInMinutes, recordId]
+      [storedValue, expiresInMinutes, recordId]
     );
     return true;
   }
 
   /**
-   * Clear stored OTP and expiry timestamp (e.g., if email dispatch fails)
+   * Clear stored OTP and expiry timestamp (e.g., if email dispatch fails or attempts exceeded)
    */
   static async clearPasscode(tableName, recordId) {
+    if (!ALLOWED_OTP_TABLES.has(tableName)) {
+      throw new Error(`Unsupported OTP table: ${tableName}`);
+    }
+    otpAttemptMap.delete(`${tableName}:${recordId}`);
     await pool.query(
       `UPDATE ${tableName}
        SET otp = NULL, otp_expires_at = NULL
@@ -210,9 +261,16 @@ class PasscodeService {
   }
 
   /**
-   * Verify the 6-digit OTP against the otp column and check otp_expires_at (does not use passcode column)
+   * Verify the 6-digit OTP against the otp column, validating:
+   * 1. Expiry timestamp
+   * 2. Matching purpose prefix (prevents cross-flow OTP reuse)
+   * 3. Constant-time comparison + max 5 failed-attempt lockout
    */
-  static async verifyPasscode(tableName, recordId, inputOtp) {
+  static async verifyPasscode(tableName, recordId, inputOtp, expectedPurpose = 'login') {
+    if (!ALLOWED_OTP_TABLES.has(tableName)) {
+      throw new Error(`Unsupported OTP table: ${tableName}`);
+    }
+
     const [rows] = await pool.query(
       `SELECT id, otp, otp_expires_at,
               (otp_expires_at IS NOT NULL AND otp_expires_at >= NOW()) AS is_valid_time
@@ -233,54 +291,92 @@ class PasscodeService {
     }
 
     if (!record.is_valid_time) {
+      await this.clearPasscode(tableName, recordId).catch(() => {});
       const msg = 'OTP has expired. Please request a new 6-digit code.';
       return { valid: false, message: msg, reason: msg };
     }
 
+    const storedRaw = String(record.otp).trim();
+    const expectedPrefix = PURPOSE_PREFIX_MAP[expectedPurpose] || 'L';
     const cleanInput = String(inputOtp || '').trim();
-    if (String(record.otp).trim() !== cleanInput) {
-      const msg = 'Invalid 6-digit OTP. Please try again.';
+
+    let isMatch = false;
+    if (storedRaw.includes(':')) {
+      const [storedPrefix, storedCode] = storedRaw.split(':');
+      isMatch = storedPrefix === expectedPrefix && constantTimeEquals(storedCode, cleanInput);
+    } else {
+      // Backward compatibility for any OTP issued right before deployment
+      isMatch = constantTimeEquals(storedRaw, cleanInput);
+    }
+
+    const attemptKey = `${tableName}:${recordId}`;
+    if (!isMatch) {
+      const nextAttempts = (otpAttemptMap.get(attemptKey) || 0) + 1;
+      if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+        await this.clearPasscode(tableName, recordId).catch(() => {});
+        const msg = 'Too many invalid OTP attempts. This code has been invalidated — please request a new one.';
+        return { valid: false, message: msg, reason: msg, locked: true };
+      }
+      otpAttemptMap.set(attemptKey, nextAttempts);
+      const remaining = MAX_OTP_ATTEMPTS - nextAttempts;
+      const msg = `Invalid 6-digit OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`;
       return { valid: false, message: msg, reason: msg };
     }
 
-    await pool.query(
-      `UPDATE ${tableName} SET otp = NULL, otp_expires_at = NULL WHERE id = ?`,
-      [recordId]
-    );
-
+    await this.clearPasscode(tableName, recordId);
     return { valid: true };
   }
 
   /**
-   * Issue a short-lived (10-minute) signed JWT token after verifying a Forgot Password OTP
+   * Issue a single-use, short-lived (10-minute) scoped JWT after verifying a Forgot Password OTP.
+   * Signed with a purpose-derived secret so it can NEVER be used on normal auth routes.
    */
   static issuePasswordResetToken({ userId, portalType, identifier }) {
-    return generateToken(
+    const jti = crypto.randomBytes(16).toString('hex');
+    return generateScopedToken(
       {
-        purpose: 'password_reset',
+        jti,
         userId: Number(userId),
         portalType,
         identifier: String(identifier || '').trim(),
       },
-      { expiresIn: '10m' }
+      'password_reset',
+      '10m'
     );
   }
 
   /**
-   * Verify a Forgot Password resetToken for a specific portalType
+   * Verify a Forgot Password resetToken for a specific portalType and ensure it has not been consumed.
    */
   static verifyPasswordResetToken(resetToken, expectedPortalType) {
     if (!resetToken || typeof resetToken !== 'string') {
       return { valid: false, message: 'Password reset session token is missing. Please verify your OTP again.' };
     }
-    const decoded = verifyToken(resetToken.trim());
-    if (!decoded || decoded.purpose !== 'password_reset' || decoded.portalType !== expectedPortalType || !decoded.userId) {
+    pruneConsumedResetTokens();
+    const decoded = verifyScopedToken(resetToken.trim(), 'password_reset');
+    if (!decoded || decoded.portalType !== expectedPortalType || !decoded.userId) {
       return {
         valid: false,
         message: 'Your password reset session has expired or is invalid. Please request a new OTP.',
       };
     }
+    if (decoded.jti && consumedResetTokens.has(decoded.jti)) {
+      return {
+        valid: false,
+        message: 'This password reset link/token has already been used. Please request a new OTP.',
+      };
+    }
     return { valid: true, payload: decoded };
+  }
+
+  /**
+   * Mark a verified password reset token as single-use consumed after updating the password.
+   */
+  static consumePasswordResetToken(decodedPayload) {
+    if (decodedPayload?.jti) {
+      const expMs = decodedPayload.exp ? Number(decodedPayload.exp) * 1000 : Date.now() + 10 * 60 * 1000;
+      consumedResetTokens.set(decodedPayload.jti, expMs);
+    }
   }
 }
 

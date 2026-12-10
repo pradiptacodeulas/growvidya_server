@@ -274,6 +274,7 @@ class BranchModel {
         b.attendance_radius_m,
         b.gps_max_accuracy_m,
         b.late_after,
+        b.staff_late_after,
         b.working_days,
         b.geo_attendance_enabled,
         b.created_at,
@@ -348,6 +349,7 @@ class BranchModel {
         b.attendance_radius_m,
         b.gps_max_accuracy_m,
         b.late_after,
+        b.staff_late_after,
         b.working_days,
         b.geo_attendance_enabled,
         b.created_at,
@@ -625,7 +627,7 @@ class BranchModel {
     const [result] = await pool.execute(
       `UPDATE branch_master SET
          latitude = ?, longitude = ?, geo_address = ?, attendance_radius_m = ?,
-         gps_max_accuracy_m = ?, late_after = ?, working_days = ?, geo_attendance_enabled = ?
+         gps_max_accuracy_m = ?, late_after = ?, staff_late_after = ?, working_days = ?, geo_attendance_enabled = ?
        WHERE id = ? AND school_id = ?`,
       [
         geo.latitude,
@@ -634,6 +636,7 @@ class BranchModel {
         geo.attendance_radius_m,
         geo.gps_max_accuracy_m,
         geo.late_after,
+        geo.staff_late_after,
         geo.working_days,
         geo.geo_attendance_enabled,
         Number(id),
@@ -902,6 +905,7 @@ class BranchModel {
         b.attendance_radius_m,
         b.gps_max_accuracy_m,
         b.late_after,
+        b.staff_late_after,
         b.working_days,
         b.geo_attendance_enabled,
         b.created_at,

@@ -1,10 +1,11 @@
 const ParentModel = require('../models/parent.model');
-const { comparePassword, hashPassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
 const { generateToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 
 class ParentAuthController {
   /**
@@ -120,19 +121,47 @@ class ParentAuthController {
         return ApiResponse.error(res, emailCheck.message, null, 400);
       }
 
-      const parent = await ParentModel.findByLoginIdentifier(emailCheck.email);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await ParentModel.findAllByLoginIdentifier(emailCheck.email, schoolFilter);
 
-      if (!parent || Number(parent.status) !== 1) {
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. Parent account not found or inactive.', null, 401);
       }
 
-      let isPasswordValid = false;
-      if (parent.password) {
-        isPasswordValid = await comparePassword(password, parent.password);
+      const matchedParents = [];
+      for (const candidate of candidates) {
+        if (candidate.password && (await comparePassword(password, candidate.password))) {
+          matchedParents.push(candidate);
+        }
       }
 
-      if (!isPasswordValid) {
+      if (matchedParents.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple parent accounts exist across schools for this email. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: matchedParents.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+
+      if (matchedParents.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
+      }
+
+      const parent = matchedParents[0];
+      if (isLegacyMd5Hash(parent.password)) {
+        hashPassword(password)
+          .then((bcryptHash) =>
+            pool.query('UPDATE parent_master SET password = ? WHERE id = ?', [bcryptHash, parent.id])
+          )
+          .catch(() => {});
       }
 
       return await ParentAuthController._issueSession(parent, res, 'Parent authentication successful.');
@@ -167,7 +196,7 @@ class ParentAuthController {
       const passcode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('parent_master', parent.id, passcode, expiresInMinutes);
+      await PasscodeService.storePasscode('parent_master', parent.id, passcode, expiresInMinutes, 'login');
       const parentName = [parent.first_name, parent.last_name].filter(Boolean).join(' ');
 
       try {
@@ -221,7 +250,7 @@ class ParentAuthController {
         return ApiResponse.error(res, 'Parent account not found or is inactive.', null, 401);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('parent_master', parent.id, passcode);
+      const verifyResult = await PasscodeService.verifyPasscode('parent_master', parent.id, passcode, 'login');
 
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
@@ -254,7 +283,7 @@ class ParentAuthController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('parent_master', parent.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('parent_master', parent.id, otpCode, expiresInMinutes, 'forgot_password');
       const parentName = [parent.first_name, parent.last_name].filter(Boolean).join(' ');
 
       try {
@@ -308,7 +337,7 @@ class ParentAuthController {
         return ApiResponse.error(res, 'Parent account not found or inactive.', null, 404);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('parent_master', parent.id, otpCode);
+      const verifyResult = await PasscodeService.verifyPasscode('parent_master', parent.id, otpCode, 'forgot_password');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
@@ -359,6 +388,8 @@ class ParentAuthController {
         'UPDATE parent_master SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ? AND status = 1',
         [hashedPwd, parentId]
       );
+      PasscodeService.consumePasswordResetToken(tokenVerify.payload);
+      SessionRevocationService.revokeUserSessions('ParentPortal', parentId);
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -534,7 +565,7 @@ class ParentAuthController {
       }
 
       const otpCode = PasscodeService.generatePasscode();
-      await PasscodeService.storePasscode('parent_master', parentId, otpCode, 10);
+      await PasscodeService.storePasscode('parent_master', parentId, otpCode, 10, 'change_password');
 
       const fullName =
         [existingParent.first_name, existingParent.last_name].filter(Boolean).join(' ').trim() ||
@@ -632,7 +663,7 @@ class ParentAuthController {
           return ApiResponse.error(res, 'Current password is incorrect.', null, 400);
         }
 
-        const verification = await PasscodeService.verifyPasscode('parent_master', parentId, cleanOtp);
+        const verification = await PasscodeService.verifyPasscode('parent_master', parentId, cleanOtp, 'change_password');
         if (!verification.valid) {
           return ApiResponse.error(res, verification.message || verification.reason || 'Invalid or expired OTP.', null, 400);
         }

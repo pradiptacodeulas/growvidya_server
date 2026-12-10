@@ -134,11 +134,8 @@ class SubscriptionSchemaModel {
     if (!cols.has('included_storage_gb')) {
       alterParts.push('ADD COLUMN `included_storage_gb` INT(11) NOT NULL DEFAULT 0 AFTER `max_students`');
     }
-    if (!cols.has('included_push_credits')) {
-      alterParts.push('ADD COLUMN `included_push_credits` INT(11) NOT NULL DEFAULT 0 AFTER `included_storage_gb`');
-    }
     if (!cols.has('included_sms_credits')) {
-      alterParts.push('ADD COLUMN `included_sms_credits` INT(11) NOT NULL DEFAULT 0 AFTER `included_push_credits`');
+      alterParts.push('ADD COLUMN `included_sms_credits` INT(11) NOT NULL DEFAULT 0 AFTER `included_storage_gb`');
     }
     if (!cols.has('max_teachers')) {
       alterParts.push('ADD COLUMN `max_teachers` INT(11) NOT NULL DEFAULT 0 AFTER `max_students`');
@@ -509,7 +506,7 @@ class SubscriptionSchemaModel {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS \`notification_pricing_master\` (
         \`id\` INT(11) NOT NULL AUTO_INCREMENT,
-        \`channel\` ENUM('sms','push') NOT NULL,
+        \`channel\` VARCHAR(30) NOT NULL DEFAULT 'sms',
         \`pack_name\` VARCHAR(150) NOT NULL,
         \`unit_price\` DECIMAL(10,4) NOT NULL DEFAULT 0.0000,
         \`min_qty\` INT(11) NOT NULL DEFAULT 1,
@@ -522,7 +519,7 @@ class SubscriptionSchemaModel {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    // Migrate existing legacy notification_master rows if notification_pricing_master is empty (no hardcoded rates)
+    // Migrate existing legacy SMS notification_master rows if notification_pricing_master is empty (no hardcoded rates)
     const [[countRow]] = await pool.query('SELECT COUNT(*) AS cnt FROM notification_pricing_master');
     if ((Number(countRow?.cnt) || 0) === 0) {
       try {
@@ -531,16 +528,11 @@ class SubscriptionSchemaModel {
         );
         for (const r of legacyRows) {
           const ch = String(r.type || '').toLowerCase();
-          if ((ch === 'sms' || ch === 'push') && parseFloat(r.cost) > 0) {
+          if (ch === 'sms' && parseFloat(r.cost) > 0) {
             await pool.query(
               `INSERT IGNORE INTO notification_pricing_master (channel, pack_name, unit_price, min_qty, description, status)
-               VALUES (?, ?, ?, 1, ?, 1)`,
-              [
-                ch,
-                ch === 'sms' ? 'SMS Notification Credits' : 'Push Notification Credits',
-                parseFloat(r.cost),
-                r.message || '',
-              ]
+               VALUES ('sms', 'SMS Credits', ?, 1, ?, 1)`,
+              [parseFloat(r.cost), r.message || '']
             );
           }
         }
@@ -552,11 +544,8 @@ class SubscriptionSchemaModel {
         \`id\` INT(11) NOT NULL AUTO_INCREMENT,
         \`school_id\` INT(11) NOT NULL,
         \`sms_balance\` INT(11) NOT NULL DEFAULT 0,
-        \`push_balance\` INT(11) NOT NULL DEFAULT 0,
         \`total_sms_purchased\` INT(11) NOT NULL DEFAULT 0,
-        \`total_push_purchased\` INT(11) NOT NULL DEFAULT 0,
         \`total_sms_used\` INT(11) NOT NULL DEFAULT 0,
-        \`total_push_used\` INT(11) NOT NULL DEFAULT 0,
         \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         PRIMARY KEY (\`id\`),
         UNIQUE KEY \`uq_wallet_school\` (\`school_id\`)
@@ -567,7 +556,7 @@ class SubscriptionSchemaModel {
       CREATE TABLE IF NOT EXISTS \`school_notification_ledger\` (
         \`id\` BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,
         \`school_id\` INT(11) NOT NULL,
-        \`channel\` ENUM('sms','push') NOT NULL,
+        \`channel\` VARCHAR(30) NOT NULL DEFAULT 'sms',
         \`entry_type\` ENUM('credit','debit','adjustment') NOT NULL,
         \`units\` INT(11) NOT NULL,
         \`balance_after\` INT(11) NOT NULL DEFAULT 0,

@@ -41,46 +41,37 @@ function buildFeaturesMap(planFeaturesJson = null, planItems = []) {
 
 class SubscriptionModel {
   /**
-   * Fetch school SMS & Push Notification Wallet balances
+   * Fetch school SMS Wallet balances
    */
   static async getNotificationWallet(schoolId) {
     const parsedSchoolId = parseInt(schoolId, 10);
     if (!parsedSchoolId) {
       return {
         sms_balance: 0,
-        push_balance: 0,
         total_sms_purchased: 0,
         total_sms_used: 0,
-        total_push_purchased: 0,
-        total_push_used: 0,
       };
     }
 
     try {
       const [rows] = await pool.query(
-        'SELECT * FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
+        'SELECT sms_balance, total_sms_purchased, total_sms_used FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
         [parsedSchoolId]
       );
       if (rows.length > 0) {
         const w = rows[0];
         return {
           sms_balance: parseInt(w.sms_balance, 10) || 0,
-          push_balance: parseInt(w.push_balance, 10) || 0,
           total_sms_purchased: parseInt(w.total_sms_purchased, 10) || 0,
           total_sms_used: parseInt(w.total_sms_used, 10) || 0,
-          total_push_purchased: parseInt(w.total_push_purchased, 10) || 0,
-          total_push_used: parseInt(w.total_push_used, 10) || 0,
         };
       }
     } catch (_) {}
 
     return {
       sms_balance: 0,
-      push_balance: 0,
       total_sms_purchased: 0,
       total_sms_used: 0,
-      total_push_purchased: 0,
-      total_push_used: 0,
     };
   }
 
@@ -129,7 +120,6 @@ class SubscriptionModel {
         p.free_trial_days,
         COALESCE(s.snapshot_max_students, p.max_students) AS max_students,
         COALESCE(s.snapshot_storage_gb, p.included_storage_gb) AS included_storage_gb,
-        p.included_push_credits,
         p.included_sms_credits,
         p.is_popular,
         p.features_json
@@ -375,7 +365,6 @@ class SubscriptionModel {
       school_state_name: schoolStateName,
       tier_rank: Number(sub.tier_rank) || 1,
       included_storage_gb: Math.max(0, parseInt(sub.included_storage_gb, 10) || 0),
-      included_push_credits: Math.max(0, parseInt(sub.included_push_credits, 10) || 0),
       included_sms_credits: Math.max(0, parseInt(sub.included_sms_credits, 10) || 0),
       total_storage_gb: storageAllocation ? storageAllocation.totalAllowedGb : Math.max(0, parseInt(sub.included_storage_gb, 10) || 0),
       addon_storage_gb: storageAllocation ? storageAllocation.addonStorageGb : 0,
@@ -411,7 +400,7 @@ class SubscriptionModel {
   static async getUpgradePlans(schoolId = null) {
     const query = `
       SELECT id, plan_name, plan_code, plan_group, tier_rank, description, price, original_price, billing_cycle,
-             free_trial_days, max_students, included_storage_gb, included_push_credits, included_sms_credits, is_popular, features_json
+             free_trial_days, max_students, included_storage_gb, included_sms_credits, is_popular, features_json
       FROM subscription_plans
       WHERE status = 1 AND LOWER(billing_cycle) != 'trial' AND price > 0
       ORDER BY tier_rank ASC, price ASC
@@ -495,7 +484,6 @@ class SubscriptionModel {
           : 0,
         tier_rank: Number(row.tier_rank) || 1,
         included_storage_gb: Math.max(0, parseInt(row.included_storage_gb, 10) || 0),
-        included_push_credits: Math.max(0, parseInt(row.included_push_credits, 10) || 0),
         included_sms_credits: Math.max(0, parseInt(row.included_sms_credits, 10) || 0),
         is_popular: Number(row.is_popular) === 1 ? 1 : 0,
         max_students: Number(row.max_students) || 0,
@@ -537,7 +525,7 @@ class SubscriptionModel {
 
     const [rows] = await pool.query(
       `SELECT id, plan_name, plan_code, plan_group, tier_rank, description, price, original_price, billing_cycle,
-              free_trial_days, max_students, included_storage_gb, included_push_credits, included_sms_credits, is_popular, features_json, status
+              free_trial_days, max_students, included_storage_gb, included_sms_credits, is_popular, features_json, status
        FROM subscription_plans
        WHERE id = ? LIMIT 1`,
       [targetPlanId]
@@ -666,7 +654,7 @@ class SubscriptionModel {
     );
 
     const [notificationPricing] = await pool.query(
-      'SELECT id, channel, pack_name, unit_price, min_qty, description, status FROM notification_pricing_master WHERE status = 1 ORDER BY id ASC'
+      "SELECT id, channel, pack_name, unit_price, min_qty, description, status FROM notification_pricing_master WHERE status = 1 AND LOWER(channel) = 'sms' ORDER BY id ASC"
     );
 
     const enrichedStoragePlans = (storagePlans || []).map((sp) => {

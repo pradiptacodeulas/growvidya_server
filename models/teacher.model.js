@@ -1757,11 +1757,11 @@ class TeacherModel {
     return true;
   }
 
-  static async findByLoginIdentifier(identifier) {
+  static async findAllByLoginIdentifier(identifier, schoolFilter = null) {
     const trimmed = String(identifier || '').trim();
-    if (!trimmed) return null;
+    if (!trimmed) return [];
 
-    const sql = `
+    let sql = `
       SELECT 
         t.*,
         bm.branch_name,
@@ -1782,6 +1782,7 @@ class TeacherModel {
         COALESCE(bg.blood_group, t.blood_group) AS blood_group_name,
         COALESCE(mm.marital_status, IF(t.marital_status = '1' OR t.marital_status = 1, 'Single', IF(t.marital_status = '2' OR t.marital_status = 2, 'Married', t.marital_status))) AS marital_status_name,
         sch.school_name,
+        sch.school_code,
         sch.school_logo,
         sch.address AS school_address,
         sch.phone_number AS school_phone,
@@ -1804,11 +1805,26 @@ class TeacherModel {
       )
       WHERE (t.email_address = ? OR t.teacher_id = ?)
         AND t.status != 4
-      ORDER BY (t.status = 1) DESC, t.id DESC
-      LIMIT 1
     `;
+    const params = [trimmed, trimmed];
+    if (schoolFilter) {
+      const numericId = Number(schoolFilter);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        sql += ` AND t.school_id = ?`;
+        params.push(numericId);
+      } else {
+        sql += ` AND UPPER(sch.school_code) = ?`;
+        params.push(String(schoolFilter).trim().toUpperCase());
+      }
+    }
+    sql += ` ORDER BY (t.status = 1) DESC, t.id DESC LIMIT 10`;
 
-    const [rows] = await pool.query(sql, [trimmed, trimmed]);
+    const [rows] = await pool.query(sql, params);
+    return rows || [];
+  }
+
+  static async findByLoginIdentifier(identifier) {
+    const rows = await this.findAllByLoginIdentifier(identifier);
     return rows && rows.length > 0 ? rows[0] : null;
   }
 

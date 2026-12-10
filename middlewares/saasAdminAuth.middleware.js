@@ -1,6 +1,7 @@
 const { verifyToken } = require('../utils/jwt.util');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 
 const saasAdminAuthMiddleware = async (req, res, next) => {
   try {
@@ -25,8 +26,8 @@ const saasAdminAuthMiddleware = async (req, res, next) => {
         req.headers['auth-token'];
     }
 
-    // Check Query Param
-    if (!token && req.query) {
+    // Check Query Param (restricted to read-only GET/HEAD file/export requests)
+    if (!token && req.query && (req.method === 'GET' || req.method === 'HEAD')) {
       token = req.query.token || req.query.auth_token;
     }
 
@@ -61,7 +62,7 @@ const saasAdminAuthMiddleware = async (req, res, next) => {
       return ApiResponse.error(res, 'Invalid or expired session token. Please log in again.', null, 401);
     }
 
-    if (!decoded || decoded.portalType !== 'SaaSAdminPortal') {
+    if (!decoded || decoded.portalType !== 'SaaSAdminPortal' || decoded.purpose) {
       return ApiResponse.error(
         res,
         'Access denied. Only authorized SaaS administrators can access this data.',
@@ -71,6 +72,9 @@ const saasAdminAuthMiddleware = async (req, res, next) => {
     }
 
     const adminId = decoded.userId || decoded.id;
+    if (SessionRevocationService.isTokenRevoked('SaaSAdminPortal', adminId, decoded.iat)) {
+      return ApiResponse.error(res, 'Your session has been invalidated. Please sign in again.', null, 401);
+    }
     const [rows] = await pool.query(
       `SELECT 
         sau.id, 

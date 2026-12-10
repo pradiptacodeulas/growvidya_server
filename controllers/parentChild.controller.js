@@ -1,5 +1,6 @@
 const ParentModel = require('../models/parent.model');
 const ApiResponse = require('../utils/api.response');
+const { isNoticeVisibleToParent } = require('../utils/noticeAudience.util');
 
 class ParentChildController {
   // Helper to determine studentId with IDOR protection
@@ -481,59 +482,14 @@ class ParentChildController {
 
       const allNotices = await AnnouncementModel.getAllNotices(schoolId, branchId, true);
 
-      const filtered = allNotices.filter((n) => {
-        if (Number(n.status ?? 1) !== 1) return false;
-        const type = n.target_type || 'all';
-
-        if (type === 'class_section') {
-          const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-          const isTargetedRole = roles.length === 0 || roles.includes('student') || roles.includes('parent');
-          if (!isTargetedRole) return false;
-
-          const noticeClasses = (n.target_classes || []).map(Number);
-          const noticeSections = (n.target_sections || []).map(Number);
-
-          // If classes specified, must match student's class
-          if (noticeClasses.length > 0 && (!studentClass || !noticeClasses.includes(studentClass))) {
-            return false;
-          }
-
-          // If sections specified, must match student's section
-          if (noticeSections.length > 0 && (!studentSection || !noticeSections.includes(studentSection))) {
-            return false;
-          }
-
-          return true;
-        }
-
-        if (type === 'specific_users') {
-          return (n.target_user_ids || []).some((u) => {
-            if (typeof u === 'object' && u !== null) {
-              const uRole = String(u.role || '').toLowerCase();
-              const uId = Number(u.id);
-              if (uRole === 'parent') return Boolean(parentId && uId === Number(parentId));
-              if (uRole === 'student') return Boolean(studentId && uId === Number(studentId));
-              return false;
-            }
-            return false;
-          });
-        }
-
-        // Default: 'all' / School-Wide
-        const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-        const msgTo = (n.message_to || []).map((m) => String(m).toLowerCase());
-        if (roles.length === 0 && msgTo.length === 0) return true;
-        return (
-          roles.includes('student') ||
-          roles.includes('parent') ||
-          roles.includes('all') ||
-          msgTo.includes('student') ||
-          msgTo.includes('parent') ||
-          msgTo.includes('1') ||
-          msgTo.includes('2') ||
-          msgTo.includes('all')
-        );
-      });
+      // Strictly honors Parent role targeting (Student-only notices do not bleed into Parent portal)
+      const filtered = (allNotices || []).filter((n) =>
+        isNoticeVisibleToParent(n, {
+          parentId,
+          classId: studentClass,
+          sectionId: studentSection,
+        })
+      );
 
       return ApiResponse.success(res, 'School notices fetched successfully.', filtered);
     } catch (error) {

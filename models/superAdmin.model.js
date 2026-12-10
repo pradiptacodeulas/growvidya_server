@@ -234,8 +234,18 @@ class SuperAdminModel {
       pool.query(stfAttSql, attParams),
     ]);
 
+    const parseStudentAtt = (rows) => {
+      const out = { present: 0, absent: 0, late: 0, halfday: 0 };
+      (rows || []).forEach((r) => {
+        const c = Number(r.count || 0);
+        if (r.attendance === 1 || r.attendance === 2 || r.attendance === 3) out.present += c;
+        else if (r.attendance === 0) out.absent += c;
+      });
+      return out;
+    };
+
     const attendanceSummary = {
-      students: parseAtt(stuAttRows),
+      students: parseStudentAtt(stuAttRows),
       teachers: parseAtt(tchAttRows),
       staff: parseAtt(stfAttRows),
     };
@@ -665,9 +675,8 @@ class SuperAdminModel {
     );
     let stuPresent = 0, stuAbsent = 0, stuLate = 0;
     stuAtt.forEach((r) => {
-      if (r.attendance === 1) stuPresent += Number(r.count);
+      if (r.attendance === 1 || r.attendance === 2 || r.attendance === 3) stuPresent += Number(r.count);
       else if (r.attendance === 0) stuAbsent += Number(r.count);
-      else if (r.attendance === 2) stuLate += Number(r.count);
     });
 
     // 3. Financial Stats

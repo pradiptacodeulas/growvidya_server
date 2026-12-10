@@ -369,6 +369,23 @@ class AdminStudentController {
         return ApiResponse.error(res, 'First name and Class selection are required.', null, 400);
       }
 
+      // Check existing lifecycle status upfront to block edits to archived (Promoted = 3 / Graduated = 5) records
+      // and prevent student quota bypass when restoring soft-deleted (status = 4) records
+      const [existingStatusRows] = await pool.query(
+        'SELECT status FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
+        [studentId, schoolId]
+      );
+      const currentRecordStatus = existingStatusRows.length > 0 ? Number(existingStatusRows[0].status) : null;
+      if (currentRecordStatus === 3 || currentRecordStatus === 5) {
+        const statusLabel = currentRecordStatus === 5 ? 'Graduated' : 'Promoted';
+        return ApiResponse.error(
+          res,
+          `This student record is archived (${statusLabel}) and cannot be edited or re-activated. Please manage their current active session record instead.`,
+          { code: 'ARCHIVED_STUDENT_IMMUTABLE' },
+          400
+        );
+      }
+
       // Validate Admission Date if provided
       let effectiveAdmissionDate = null;
       if (admission_date !== undefined && admission_date !== null && String(admission_date).trim() !== '') {
@@ -425,24 +442,18 @@ class AdminStudentController {
       }
 
       // Prevent student quota bypass via restoring a soft-deleted student (status: 4 -> 1 or 2)
-      if (req.body.status !== undefined && [1, 2].includes(Number(req.body.status))) {
-        const [existingStatusRows] = await pool.query(
-          'SELECT status FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
-          [studentId, schoolId]
-        );
-        if (existingStatusRows.length > 0 && Number(existingStatusRows[0].status) === 4) {
-          const quotaCheck = await SubscriptionModel.checkQuota(schoolId, 'students');
-          if (!quotaCheck.allowed) {
-            return ApiResponse.error(
-              res,
-              quotaCheck.message,
-              {
-                code: 'STUDENT_QUOTA_EXCEEDED',
-                quota: quotaCheck,
-              },
-              403
-            );
-          }
+      if (req.body.status !== undefined && [1, 2].includes(Number(req.body.status)) && currentRecordStatus === 4) {
+        const quotaCheck = await SubscriptionModel.checkQuota(schoolId, 'students');
+        if (!quotaCheck.allowed) {
+          return ApiResponse.error(
+            res,
+            quotaCheck.message,
+            {
+              code: 'STUDENT_QUOTA_EXCEEDED',
+              quota: quotaCheck,
+            },
+            403
+          );
         }
       }
 
@@ -526,17 +537,16 @@ class AdminStudentController {
   static async _notifyParentsOnActivityAdded(schoolId, branchId, entries = []) {
     try {
       if (!Array.isArray(entries) || entries.length === 0) {
-        return { pushSent: false, notifiedParentsCount: 0, quotaExhausted: false };
+        return { pushSent: false, notifiedParentsCount: 0 };
       }
 
       const { pool } = require('../config/db.config');
-      const NotificationRecordModel = require('../models/notificationRecord.model');
       const PushNotificationService = require('../services/pushNotification.service');
-      const { getIO } = require('../services/socket.service');
+      const { getIO, getUserRoom } = require('../services/socket.service');
 
       const studentIds = [...new Set(entries.map((e) => Number(e.student_id)).filter((id) => id > 0))];
       if (studentIds.length === 0) {
-        return { pushSent: false, notifiedParentsCount: 0, quotaExhausted: false };
+        return { pushSent: false, notifiedParentsCount: 0 };
       }
 
       // Resolve active students and their active linked parents
@@ -558,7 +568,7 @@ class AdminStudentController {
       );
 
       if (!rows || rows.length === 0) {
-        return { pushSent: false, notifiedParentsCount: 0, quotaExhausted: false };
+        return { pushSent: false, notifiedParentsCount: 0 };
       }
 
       const studentInfoMap = new Map();
@@ -594,19 +604,7 @@ class AdminStudentController {
         return {
           pushSent: false,
           notifiedParentsCount: 0,
-          quotaExhausted: false,
           message: 'No linked parent accounts found for the selected student(s).',
-        };
-      }
-
-      // Check Push Notification Quota in school wallet
-      const creditCheck = await NotificationRecordModel.checkWalletCredits(schoolId, 'push', 1);
-      if (!creditCheck.allowed || creditCheck.balance <= 0) {
-        return {
-          pushSent: false,
-          notifiedParentsCount: 0,
-          quotaExhausted: true,
-          message: 'Push notification quota exhausted. Parents can refresh their portal to view the latest activities.',
         };
       }
 
@@ -644,15 +642,14 @@ class AdminStudentController {
 
       let totalDevicesSent = 0;
       const notifiedParentSet = new Set();
-      const io = getIO();
+      let io = null;
+      try {
+        io = getIO();
+      } catch (_) {
+        io = null;
+      }
 
       for (const grp of groupsMap.values()) {
-        // Re-check quota before each group in case multiple distinct descriptions were submitted
-        const currentCredit = await NotificationRecordModel.checkWalletCredits(schoolId, 'push', 1);
-        if (!currentCredit.allowed || currentCredit.balance <= 0) {
-          break;
-        }
-
         const isSingleStudent = grp.studentNames.length === 1;
         const title = isSingleStudent
           ? `New Activity: ${grp.studentNames[0]}`
@@ -662,12 +659,14 @@ class AdminStudentController {
           : `${grp.description} (${grp.date})`;
         const truncatedBody = bodyText.length > 140 ? `${bodyText.substring(0, 137)}...` : bodyText;
 
-        const parentList = Array.from(grp.parentIds).slice(0, currentCredit.balance);
+        const parentList = Array.from(grp.parentIds);
         const recipients = parentList.map((pid) => ({ id: pid, role: 'parent' }));
+        const eventKey = `activity_${grp.date}_${Array.from(grp.studentIds).sort((a, b) => a - b).join('_')}_${Date.now()}`;
 
         const pushPayload = {
           type: 'activity',
           category: 'activity',
+          eventKey,
           date: grp.date,
           url: '/parent/activities',
         };
@@ -680,37 +679,16 @@ class AdminStudentController {
           body: truncatedBody,
           data: pushPayload,
           category: 'activity',
-          billable: true,
         });
 
-        const sentDevices = Number(pushRes?.totalDevices || pushRes?.sentCount || 0);
+        const sentDevices = Number(pushRes?.sentCount || 0);
         totalDevicesSent += sentDevices;
 
-        // If no Web/FCM device tokens were registered for these parents, log billable push for real-time socket alert (capped to balance)
-        if (sentDevices === 0 && io && parentList.length > 0) {
-          for (const pid of parentList) {
-            await NotificationRecordModel.logPush({
-              school_id: schoolId,
-              branch_id: grp.branchId,
-              recipient_device_token: `socket_parent_${pid}`,
-              recipient_device_type: 'web',
-              title,
-              message: truncatedBody,
-              payload: pushPayload,
-              recipient_role: 'parent',
-              recipient_id: pid,
-              category: 'activity',
-              status: 'sent',
-              provider: 'webpush',
-              billable: true,
-            }).catch(() => {});
-          }
-        }
-
-        // Emit real-time Socket.IO event to parents (within quota) and students
+        // Emit real-time Socket.IO event to each linked parent's tenant-scoped room
         if (io) {
           const socketPayload = {
-            id: `act_${Date.now()}`,
+            id: eventKey,
+            eventKey,
             type: 'activity',
             category: 'activity',
             title,
@@ -725,8 +703,9 @@ class AdminStudentController {
 
           for (const pid of parentList) {
             notifiedParentSet.add(pid);
-            io.to(`user_parent_${pid}`).emit('student_activity_added', socketPayload);
-            io.to(`user_parent_${pid}`).emit('new_notice', socketPayload);
+            const parentRoom = getUserRoom(schoolId, 'parent', pid);
+            io.to(parentRoom).emit('student_activity_added', socketPayload);
+            io.to(parentRoom).emit('new_notice', socketPayload);
           }
         } else {
           for (const pid of parentList) {
@@ -739,11 +718,10 @@ class AdminStudentController {
         pushSent: notifiedParentSet.size > 0 || totalDevicesSent > 0,
         notifiedParentsCount: notifiedParentSet.size,
         totalDevicesSent,
-        quotaExhausted: false,
       };
     } catch (err) {
       console.error('[Student Activity Push Notification Error]:', err.message);
-      return { pushSent: false, notifiedParentsCount: 0, quotaExhausted: false };
+      return { pushSent: false, notifiedParentsCount: 0 };
     }
   }
 

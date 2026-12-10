@@ -12,6 +12,7 @@ const GEO_FIELDS = [
   'attendance_radius_m',
   'gps_max_accuracy_m',
   'late_after',
+  'staff_late_after',
   'working_days',
   'geo_attendance_enabled',
 ];
@@ -22,7 +23,8 @@ const GEO_DEFAULTS = {
   geo_address: null,
   attendance_radius_m: 150,
   gps_max_accuracy_m: 100,
-  late_after: '09:30:00',
+  late_after: null,
+  staff_late_after: null,
   working_days: '1,2,3,4,5,6',
   geo_attendance_enabled: 0,
 };
@@ -86,9 +88,20 @@ function normalizeBranchLocation(body = {}, existing = null) {
     return { value: null, error: `Max GPS accuracy must be between ${ACCURACY_MIN} and ${ACCURACY_MAX} meters.` };
   }
 
-  const lateAfter = normalizeTime(merged.late_after);
-  if (!lateAfter) {
-    return { value: null, error: 'Late-after time must be a valid time (HH:mm).' };
+  let lateAfter = null;
+  if (!isBlank(merged.late_after)) {
+    lateAfter = normalizeTime(merged.late_after);
+    if (!lateAfter) {
+      return { value: null, error: 'Teacher late-after time must be a valid time (HH:mm).' };
+    }
+  }
+
+  let staffLateAfter = null;
+  if (!isBlank(merged.staff_late_after)) {
+    staffLateAfter = normalizeTime(merged.staff_late_after);
+    if (!staffLateAfter) {
+      return { value: null, error: 'Staff late-after time must be a valid time (HH:mm).' };
+    }
   }
 
   const daysSource = Array.isArray(merged.working_days) ? merged.working_days : String(merged.working_days || '').split(',');
@@ -109,6 +122,7 @@ function normalizeBranchLocation(body = {}, existing = null) {
       attendance_radius_m: Math.round(radius),
       gps_max_accuracy_m: Math.round(accuracy),
       late_after: lateAfter,
+      staff_late_after: staffLateAfter,
       working_days: days.join(','),
       geo_attendance_enabled: enabled,
     },

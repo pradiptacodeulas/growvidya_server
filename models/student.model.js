@@ -30,14 +30,29 @@ class StudentModel {
       params.push(Number(branchId));
     }
 
-    if (String(status) === '1') {
+    const targetAcademicYear = academicYear || academic_year || academicYearId;
+    const hasSpecificAcademicYear = Boolean(
+      targetAcademicYear &&
+      String(targetAcademicYear).trim() &&
+      String(targetAcademicYear).toLowerCase() !== 'all'
+    );
+
+    const normalizedStatus = status !== undefined && status !== null ? String(status).trim() : '';
+    if (normalizedStatus === '1') {
       whereClauses.push('s.status = 1');
-    } else if (String(status) === '2') {
+    } else if (normalizedStatus === '2') {
       whereClauses.push('s.status = 2');
+    } else if (normalizedStatus === '3') {
+      whereClauses.push('s.status = 3');
+    } else if (normalizedStatus === '5') {
+      whereClauses.push('s.status = 5');
+    } else if (!hasSpecificAcademicYear) {
+      // Default "All" view without a specific Academic Year filter: hide archived promoted (3) rows
+      // so promoted students don't appear duplicated alongside their new active session record.
+      whereClauses.push('s.status != 3');
     }
 
-    const targetAcademicYear = academicYear || academic_year || academicYearId;
-    if (targetAcademicYear && String(targetAcademicYear).trim() && String(targetAcademicYear).toLowerCase() !== 'all') {
+    if (hasSpecificAcademicYear) {
       const cleanYear = String(targetAcademicYear).trim();
       if (/^\d+$/.test(cleanYear)) {
         whereClauses.push('s.academic_year = ?');
@@ -290,6 +305,74 @@ class StudentModel {
         }
       });
     } catch (e) {}
+
+    // Enrich archived (Promoted = 3 / Graduated = 5) rows with outgoing promotion metadata
+    const archivedIds = (rows || [])
+      .filter((st) => [3, 5].includes(Number(st.status)))
+      .map((st) => Number(st.id))
+      .filter(Boolean);
+
+    if (archivedIds.length > 0) {
+      try {
+        const AcademicModel = require('./academic.model');
+        const placeholders = archivedIds.map(() => '?').join(',');
+        const [promoMetaRows] = await pool.query(
+          `SELECT
+             sph.id,
+             sph.student_id,
+             sph.new_student_id,
+             sph.promotion_status,
+             tcm.class_name AS to_class_name,
+             tsec.section_name AS to_section_name,
+             tay.id AS to_academic_year_id,
+             tay.academic_year AS to_academic_year,
+             tay.start_date AS to_academic_year_start_date,
+             tay.end_date AS to_academic_year_end_date
+           FROM student_promotion_history sph
+           LEFT JOIN class_master tcm ON sph.to_class_id = tcm.id
+           LEFT JOIN section_master tsec ON sph.to_section_id = tsec.id
+           LEFT JOIN academic_year_master tay ON sph.to_academic_year = tay.id
+           WHERE sph.school_id = ? AND sph.student_id IN (${placeholders})
+           ORDER BY sph.id DESC`,
+          [schoolId, ...archivedIds]
+        );
+        const promoMap = new Map();
+        for (const pr of promoMetaRows || []) {
+          const sid = Number(pr.student_id);
+          const existing = promoMap.get(sid);
+          const hasDistinctNew = Boolean(pr.new_student_id && Number(pr.new_student_id) !== sid);
+          if (!existing || (!existing._hasDistinctNew && hasDistinctNew)) {
+            const formattedTargetYear =
+              pr.to_academic_year_id || pr.to_academic_year
+                ? AcademicModel.formatYearRange({
+                    id: pr.to_academic_year_id,
+                    academic_year: pr.to_academic_year,
+                    start_date: pr.to_academic_year_start_date,
+                    end_date: pr.to_academic_year_end_date,
+                  }) || pr.to_academic_year
+                : null;
+            promoMap.set(sid, {
+              _hasDistinctNew: hasDistinctNew,
+              promoted_to_student_id: hasDistinctNew ? Number(pr.new_student_id) : null,
+              promoted_to_class_name: pr.to_class_name || null,
+              promoted_to_section_name: pr.to_section_name || null,
+              promoted_to_academic_year: formattedTargetYear || null,
+              promotion_action: pr.promotion_status ? Number(pr.promotion_status) : null,
+            });
+          }
+        }
+        (rows || []).forEach((st) => {
+          const meta = promoMap.get(Number(st.id));
+          if (meta) {
+            st.promoted_to_student_id = meta.promoted_to_student_id;
+            st.promoted_to_class_name = meta.promoted_to_class_name;
+            st.promoted_to_section_name = meta.promoted_to_section_name;
+            st.promoted_to_academic_year = meta.promoted_to_academic_year;
+            st.promotion_action = meta.promotion_action;
+          }
+        });
+      } catch (_) {}
+    }
 
     return { students: rows || [], total };
   }
@@ -759,6 +842,8 @@ class StudentModel {
            sph.*,
            fay.academic_year AS from_academic_year_name,
            tay.academic_year AS to_academic_year_name,
+           tay.start_date AS to_academic_year_start_date,
+           tay.end_date AS to_academic_year_end_date,
            fcm.class_name AS from_class_name,
            tcm.class_name AS to_class_name,
            fsec.section_name AS from_section_name,
@@ -796,6 +881,41 @@ class StudentModel {
       student.promotion_history = [];
     }
 
+    const outgoingPromo =
+      (student.promotion_history || []).find(
+        (r) =>
+          Number(r.student_id) === Number(student.id) &&
+          r.new_student_id &&
+          Number(r.new_student_id) !== Number(student.id)
+      ) ||
+      (student.promotion_history || []).find((r) => Number(r.student_id) === Number(student.id)) ||
+      null;
+
+    student.is_archived_record = [3, 5].includes(Number(student.status));
+    student.promoted_to_student_id =
+      outgoingPromo && outgoingPromo.new_student_id && Number(outgoingPromo.new_student_id) !== Number(student.id)
+        ? Number(outgoingPromo.new_student_id)
+        : null;
+    student.promoted_to_class_name = outgoingPromo?.to_class_name || null;
+    student.promoted_to_section_name = outgoingPromo?.to_section_name || null;
+    student.promoted_to_academic_year = outgoingPromo?.to_academic_year_name || null;
+    student.promotion_action = outgoingPromo?.promotion_status ? Number(outgoingPromo.promotion_status) : null;
+
+    if (student.is_archived_record && !student.promoted_to_student_id && Number(student.status) === 3 && student.admission_number) {
+      try {
+        const [activeRows] = await pool.execute(
+          `SELECT id FROM student_master
+           WHERE school_id = ? AND id != ? AND status = 1
+             AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
+           ORDER BY id DESC LIMIT 1`,
+          [student.school_id, student.id, String(student.admission_number).trim()]
+        );
+        if (activeRows && activeRows.length > 0) {
+          student.promoted_to_student_id = Number(activeRows[0].id);
+        }
+      } catch (_) {}
+    }
+
     try {
       if (student.admission_date && /^0{4}-0{2}-0{2}/.test(String(student.admission_date))) {
         student.admission_date = null;
@@ -818,6 +938,17 @@ class StudentModel {
         student.academic_year_name = formatted;
         student.academic_year_range = formatted;
         student.academic_year_display = formatted;
+      }
+      if (outgoingPromo && (outgoingPromo.to_academic_year || outgoingPromo.to_academic_year_name)) {
+        const formattedToYear = AcademicModel.formatYearRange({
+          id: outgoingPromo.to_academic_year,
+          academic_year: outgoingPromo.to_academic_year_name,
+          start_date: outgoingPromo.to_academic_year_start_date,
+          end_date: outgoingPromo.to_academic_year_end_date,
+        });
+        if (formattedToYear) {
+          student.promoted_to_academic_year = formattedToYear;
+        }
       }
     } catch (e) {}
 
@@ -1712,9 +1843,10 @@ class StudentModel {
     let existingAdmissionDate = null;
     let existingAcademicYear = null;
     let existingSectionId = null;
+    let existingAdmissionNumber = null;
     try {
       const [stRow] = await pool.query(
-        'SELECT branch_id, picture, status, admission_date, academic_year, section FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
+        'SELECT branch_id, picture, status, admission_date, academic_year, section, admission_number FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
         [id, schoolId]
       );
       if (stRow && stRow.length > 0) {
@@ -1726,8 +1858,70 @@ class StudentModel {
         existingAdmissionDate = stRow[0].admission_date ? String(stRow[0].admission_date).slice(0, 10) : null;
         existingAcademicYear = stRow[0].academic_year || null;
         existingSectionId = stRow[0].section || null;
+        existingAdmissionNumber = stRow[0].admission_number ? String(stRow[0].admission_number).trim() : null;
       }
     } catch (e) {}
+
+    // Lifecycle guard: Archived Promoted (3) and Graduated (5) student records are immutable
+    if (oldStudentStatus === 3 || oldStudentStatus === 5) {
+      const statusLabel = oldStudentStatus === 5 ? 'Graduated' : 'Promoted';
+      const err = new Error(
+        `This student record is archived (${statusLabel}) and cannot be edited or re-activated. Please manage their current active session record instead.`
+      );
+      err.statusCode = 400;
+      err.code = 'ARCHIVED_STUDENT_IMMUTABLE';
+      throw err;
+    }
+
+    const targetStatus = Number(data.status) === 2 ? 2 : 1;
+    // Lifecycle guard: Prevent re-activating an inactive/legacy record if the student is already promoted or active in another session
+    if (oldStudentStatus !== 1 && targetStatus === 1) {
+      const checkAdmNum = String(existingAdmissionNumber || data.admission_number || '').trim();
+      if (checkAdmNum) {
+        const [activeSiblingRows] = await pool.query(
+          `SELECT id FROM student_master
+           WHERE school_id = ? AND id != ? AND status = 1
+             AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
+           LIMIT 1`,
+          [schoolId, id, checkAdmNum]
+        );
+        if (activeSiblingRows && activeSiblingRows.length > 0) {
+          const err = new Error(
+            'This student already has an active record in another academic session and cannot be re-activated here.'
+          );
+          err.statusCode = 400;
+          err.code = 'STUDENT_ALREADY_ACTIVE_IN_ANOTHER_SESSION';
+          throw err;
+        }
+      }
+
+      let hasOutgoingSuccessor = false;
+      try {
+        const [promoOutRows] = await pool.query(
+          `SELECT sph.new_student_id
+           FROM student_promotion_history sph
+           INNER JOIN student_master sm_new ON sm_new.id = sph.new_student_id AND sm_new.school_id = sph.school_id
+           WHERE sph.school_id = ? AND sph.student_id = ?
+             AND sph.new_student_id IS NOT NULL AND sph.new_student_id != ?
+             AND sm_new.status != 4
+           LIMIT 1`,
+          [schoolId, id, id]
+        );
+        if (promoOutRows && promoOutRows.length > 0) {
+          hasOutgoingSuccessor = true;
+        }
+      } catch (_) {}
+
+      if (hasOutgoingSuccessor) {
+        const err = new Error(
+          'This student record has already been promoted to a newer academic session and cannot be re-activated.'
+        );
+        err.statusCode = 400;
+        err.code = 'STUDENT_ALREADY_PROMOTED';
+        throw err;
+      }
+    }
+
     resolvedBranchId = await StudentModel.resolveBranchId(schoolId, resolvedBranchId);
 
     // 1. Validate & Normalize Admission Date
@@ -1865,7 +2059,7 @@ class StudentModel {
       data.caste || null,
       data.mother_tongue || null,
       data.language_known || null,
-      Number(data.status) === 2 ? 2 : 1,
+      targetStatus,
       savedStudentPic !== undefined ? savedStudentPic : null,
       id,
       schoolId,
@@ -2528,9 +2722,10 @@ class StudentModel {
     let linkedParentIds = [];
     let oldStudentPic = null;
     let oldDocPaths = [];
+    let existingStatus = null;
 
     try {
-      let stSql = `SELECT picture FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
+      let stSql = `SELECT picture, status FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
       const stParams = [id, schoolId];
       if (branchId) {
         stSql += ` AND branch_id = ?`;
@@ -2538,6 +2733,7 @@ class StudentModel {
       }
       const [stRows] = await pool.execute(stSql + ' LIMIT 1', stParams);
       oldStudentPic = stRows?.[0]?.picture || null;
+      existingStatus = stRows?.[0]?.status !== undefined ? Number(stRows[0].status) : null;
 
       const [docRows] = await pool.execute(
         `SELECT attachments FROM student_document WHERE student_id = ? AND school_id = ? AND status != 4`,
@@ -2545,6 +2741,16 @@ class StudentModel {
       );
       oldDocPaths = (docRows || []).map((r) => (r.attachments || '').trim()).filter(Boolean);
     } catch (_) {}
+
+    if (existingStatus === 3 || existingStatus === 5) {
+      const statusLabel = existingStatus === 5 ? 'graduated' : 'promoted';
+      const err = new Error(
+        `Archived (${statusLabel}) student records cannot be deleted in order to preserve academic history.`
+      );
+      err.statusCode = 400;
+      err.code = 'ARCHIVED_STUDENT_DELETE_FORBIDDEN';
+      throw err;
+    }
 
     try {
       const [stpRows] = await pool.execute(
@@ -3172,12 +3378,15 @@ class StudentModel {
             [nextClassId, nextSectionId, newRollNumber, effectiveBranchId, studentId, schoolId]
           );
         } else {
-          // 1. Mark the previous academic year student record as Inactive (status = 2)
+          // 1. Archive the previous academic year student record:
+          //    status = 5 (Graduated / Alumni) for statusAction === 4
+          //    status = 3 (Promoted / Archived) for Promote (1), Detained (2), or cross-year Hold (3)
+          const archivedStatus = statusAction === 4 ? 5 : 3;
           await connection.query(
             `UPDATE student_master
-             SET status = 2
+             SET status = ?
              WHERE id = ? AND school_id = ?`,
-            [studentId, schoolId]
+            [archivedStatus, studentId, schoolId]
           );
 
           if (statusAction === 4) {

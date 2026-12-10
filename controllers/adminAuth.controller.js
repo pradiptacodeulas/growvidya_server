@@ -3,11 +3,12 @@ const StaffModel = require('../models/staff.model');
 const PermissionModel = require('../models/permission.model');
 const SubscriptionModel = require('../models/subscription.model');
 const { pool } = require('../config/db.config');
-const { comparePassword, hashPassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
 const { generateToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const PasscodeService = require('../services/passcode.service');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 
 class AdminAuthController {
   /**
@@ -142,11 +143,28 @@ class AdminAuthController {
       }
 
       const cleanIdent = emailCheck.email;
-      const user = await AdminUserModel.findByLoginIdentifier(cleanIdent);
-
-      if (!user) {
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Admin account not found with this email address.', null, 404);
       }
+      const activeCandidates = candidates.filter((c) => Number(c.status) === 1);
+      if (activeCandidates.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple school accounts exist for this email. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: activeCandidates.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+      const user = activeCandidates[0] || candidates[0];
 
       if (Number(user.status) !== 1) {
         return ApiResponse.error(
@@ -214,7 +232,7 @@ class AdminAuthController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('user_master', user.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('user_master', user.id, otpCode, expiresInMinutes, 'login');
       const adminName = [user.first_name, user.last_name].filter(Boolean).join(' ');
 
       try {
@@ -263,7 +281,9 @@ class AdminAuthController {
       }
 
       const cleanIdent = emailCheck.email;
-      const user = await AdminUserModel.findByLoginIdentifier(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      const user = candidates.find((c) => Number(c.status) === 1) || candidates[0] || null;
 
       if (!user) {
         return ApiResponse.error(res, 'Admin account not found.', null, 401);
@@ -295,7 +315,7 @@ class AdminAuthController {
         return ApiResponse.error(res, 'Access denied. Account does not have administrative privileges.', null, 403);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('user_master', user.id, otpCode);
+      const verifyResult = await PasscodeService.verifyPasscode('user_master', user.id, otpCode, 'login');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
@@ -353,7 +373,7 @@ class AdminAuthController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('user_master', user.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('user_master', user.id, otpCode, expiresInMinutes, 'forgot_password');
       const adminName = [user.first_name, user.last_name].filter(Boolean).join(' ');
 
       try {
@@ -407,7 +427,7 @@ class AdminAuthController {
         return ApiResponse.error(res, 'Admin account not found or inactive.', null, 404);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('user_master', user.id, otpCode);
+      const verifyResult = await PasscodeService.verifyPasscode('user_master', user.id, otpCode, 'forgot_password');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
@@ -458,6 +478,8 @@ class AdminAuthController {
         'UPDATE user_master SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ? AND status = 1',
         [hashedPwd, userId]
       );
+      PasscodeService.consumePasswordResetToken(tokenVerify.payload);
+      SessionRevocationService.revokeUserSessions('AdminPortal', userId);
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -485,10 +507,44 @@ class AdminAuthController {
         return ApiResponse.error(res, emailCheck.message, null, 400);
       }
 
-      const user = await AdminUserModel.findByLoginIdentifier(emailCheck.email);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(emailCheck.email, schoolFilter);
 
-      if (!user) {
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. User not found or inactive.', null, 401);
+      }
+
+      let matchedInactiveUser = null;
+      const matchedActiveUsers = [];
+      for (const candidate of candidates) {
+        if (candidate.password && (await comparePassword(password, candidate.password))) {
+          if (Number(candidate.status) === 1) {
+            matchedActiveUsers.push(candidate);
+          } else if (!matchedInactiveUser) {
+            matchedInactiveUser = candidate;
+          }
+        }
+      }
+
+      if (matchedActiveUsers.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple school accounts match these credentials. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: matchedActiveUsers.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+
+      const user = matchedActiveUsers[0] || matchedInactiveUser || (candidates.length === 1 ? candidates[0] : null);
+      if (!user) {
+        return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
       }
 
       if (Number(user.status) !== 1) {
@@ -519,9 +575,17 @@ class AdminAuthController {
         return ApiResponse.error(res, 'Access denied. Account does not have administrative privileges.', null, 403);
       }
 
-      const isPasswordValid = await comparePassword(password, user.password);
-      if (!isPasswordValid) {
+      if (matchedActiveUsers.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
+      }
+
+      // Transparently upgrade legacy MD5 password hash to bcrypt upon successful login
+      if (isLegacyMd5Hash(user.password)) {
+        hashPassword(password)
+          .then((bcryptHash) =>
+            pool.execute('UPDATE user_master SET password = ? WHERE id = ?', [bcryptHash, user.id])
+          )
+          .catch(() => {});
       }
 
       return await AdminAuthController._issueAdminSession(user, res, 'Admin authentication successful.');
@@ -701,7 +765,7 @@ class AdminAuthController {
       }
 
       const otpCode = PasscodeService.generatePasscode();
-      await PasscodeService.storePasscode('user_master', userId, otpCode, 10);
+      await PasscodeService.storePasscode('user_master', userId, otpCode, 10, 'change_password');
 
       const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || 'Admin';
       try {
@@ -788,7 +852,7 @@ class AdminAuthController {
             return ApiResponse.error(res, 'Current password is incorrect.', null, 400);
           }
 
-          const verification = await PasscodeService.verifyPasscode('user_master', userId, otp);
+          const verification = await PasscodeService.verifyPasscode('user_master', userId, otp, 'change_password');
           if (!verification.valid) {
             return ApiResponse.error(res, verification.message || verification.reason || 'Invalid or expired OTP.', null, 400);
           }

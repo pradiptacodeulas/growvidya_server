@@ -11,12 +11,13 @@ const NotificationController = require('../controllers/notification.controller')
 const WebhookController = require('../controllers/webhook.controller');
 const saasAdminAuthMiddleware = require('../middlewares/saasAdminAuth.middleware');
 const { checkPermission } = require('../middlewares/saasPermission.middleware');
+const { authLoginLimiter } = require('../middlewares/rateLimit.middleware');
 const { upload, machineImageMiddleware, rfidImageMiddleware, bankImageMiddleware, supportTicketAttachmentMiddleware } = require('../middlewares/upload.middleware');
 
 // ==========================================
 // 1. PUBLIC SAAS ADMIN ROUTES
 // ==========================================
-router.post('/login', SaasAdminController.login);
+router.post('/login', authLoginLimiter, SaasAdminController.login);
 router.post('/validate-coupon', SaasAdminController.validateCoupon);
 router.get('/genders', SaasAdminController.getGenders);
 router.get('/notifications/vapid-public-key', NotificationController.getVapidPublicKey);
@@ -31,9 +32,10 @@ router.get('/profile', SaasAdminController.getProfile);
 router.put('/profile', upload.single('profile_image'), SaasAdminController.updateProfile);
 router.post('/logout', SaasAdminController.logout);
 
-// Web Push Notification Token Registration (SaaS Admin Portal)
+// Web Push Notification Token Registration & Self-Test (SaaS Admin Portal)
 router.post('/notifications/device-token', NotificationController.registerDeviceToken);
 router.delete('/notifications/device-token', NotificationController.unregisterDeviceToken);
+router.post('/notifications/test', NotificationController.sendTestPush);
 
 // Modules Lookup
 router.get('/modules', SaasAdminController.getModules);

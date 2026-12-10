@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const SaasController = require('../controllers/saas.controller');
 const StorageMasterController = require('../controllers/storageMaster.controller');
+const { otpRequestLimiter, otpVerifyLimiter } = require('../middlewares/rateLimit.middleware');
 
 // Public SaaS routes (no auth required)
 router.get('/plans', SaasController.getPlans);
@@ -13,8 +14,8 @@ router.get('/trial-eligibility', SaasController.checkTrialEligibility);
 router.post('/check-trial-eligibility', SaasController.checkTrialEligibility);
 router.get('/check-availability', SaasController.checkAvailability);
 router.post('/check-availability', SaasController.checkAvailability);
-router.post('/send-registration-otp', SaasController.sendRegistrationOtp);
-router.post('/verify-registration-otp', SaasController.verifyRegistrationOtp);
+router.post('/send-registration-otp', otpRequestLimiter, SaasController.sendRegistrationOtp);
+router.post('/verify-registration-otp', otpVerifyLimiter, SaasController.verifyRegistrationOtp);
 router.post('/create-order', SaasController.createRegistrationOrder);
 router.post('/record-payment-failure', SaasController.recordPaymentFailure);
 router.get('/orders/:orderNo', SaasController.getPublicOrderDetails);

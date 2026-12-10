@@ -787,18 +787,13 @@ class ReportModel {
           for (let d = 1; d <= daysInMonth; d++) {
             const rawVal = sAtt[d];
             let status = '-';
-            if (rawVal === 1 || rawVal === '1') {
+            // Students only have Present (1) or Absent (0); coalesce any legacy 2/3 to Present
+            if (rawVal === 1 || rawVal === '1' || rawVal === 2 || rawVal === '2' || rawVal === 3 || rawVal === '3') {
               status = 'P';
               p++;
-            } else if (rawVal === 2 || rawVal === '2') {
-              status = 'L';
-              l++;
             } else if (rawVal === 0 || rawVal === '0') {
               status = 'A';
               a++;
-            } else if (rawVal === 3 || rawVal === '3') {
-              status = 'H';
-              h++;
             } else if (rawVal === 4 || rawVal === '4' || rawVal === 5 || rawVal === '5') {
               status = 'F';
               f++;
@@ -806,8 +801,8 @@ class ReportModel {
             days[d] = status;
           }
 
-          const recordedDays = p + l + a + h + f;
-          const percentage = recordedDays > 0 ? Math.round(((p + l * 0.5 + h * 0.5) / recordedDays) * 100) : 0;
+          const recordedDays = p + a;
+          const percentage = recordedDays > 0 ? Math.round((p / recordedDays) * 100) : 0;
 
           return {
             id: student.entity_id,

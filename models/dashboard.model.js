@@ -95,10 +95,8 @@ class DashboardModel {
 
       let stuPresent = 0, stuAbsent = 0, stuLate = 0, stuHalfday = 0;
       stuAtt.forEach((r) => {
-        if (r.attendance === 1) stuPresent += Number(r.count);
+        if (r.attendance === 1 || r.attendance === 2 || r.attendance === 3) stuPresent += Number(r.count);
         else if (r.attendance === 0) stuAbsent += Number(r.count);
-        else if (r.attendance === 2) stuLate += Number(r.count);
-        else if (r.attendance === 3) stuHalfday += Number(r.count);
       });
 
       // Teacher Attendance
@@ -177,12 +175,12 @@ class DashboardModel {
         gender: lr.gender,
       }));
 
-      // 7. Notice Board (Real data)
+      // 7. Notice Board (Active published notices only — excludes Draft=2, Scheduled=3, Deleted=4)
       const noticeParams = [schoolId];
       let noticeSql = `SELECT id, title, message, notice_date, publish_on, created_at,
            DATEDIFF(publish_on, CURDATE()) AS days_diff
          FROM notice
-         WHERE school_id = ? AND status != 4`;
+         WHERE school_id = ? AND status = 1`;
       if (branchId) {
         noticeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
         noticeParams.push(Number(branchId));

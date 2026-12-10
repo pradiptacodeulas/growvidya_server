@@ -196,7 +196,7 @@ class MessageController {
         io.to(getUserRoom(schoolId, role, userId)).emit('message_sent', savedMessage);
       } catch (_) {}
 
-      // Dispatch background push notification (Web Push and Mobile Expo Push)
+      // Dispatch background push notification (Web Push & Mobile FCM)
       try {
         const messagePreview = message
           ? (String(message).length > 100 ? String(message).substring(0, 97) + '...' : String(message))
@@ -216,6 +216,8 @@ class MessageController {
           body: messagePreview,
           data: {
             type: 'chat',
+            messageId: savedMessage.id,
+            eventKey: `chat_msg_${savedMessage.id}`,
             senderId: userId,
             senderRole: role,
             senderName: savedMessage.sender_name,

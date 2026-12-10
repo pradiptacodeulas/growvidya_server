@@ -2,7 +2,8 @@ const AdminUserModel = require('../models/adminUser.model');
 const SubscriptionModel = require('../models/subscription.model');
 const subscriptionGuard = require('../middlewares/subscriptionGuard.middleware');
 const { AttendanceDeviceModel } = require('../models/attendanceDevice.model');
-const { comparePassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
+const { pool } = require('../config/db.config');
 const { generateToken } = require('../utils/jwt.util');
 const ApiResponse = require('../utils/api.response');
 
@@ -80,6 +81,15 @@ class AttendanceDeviceController {
       const isPasswordValid = await comparePassword(password, user.password);
       if (!isPasswordValid) {
         return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
+      }
+
+      // Transparently upgrade legacy MD5 password hash to bcrypt upon successful login
+      if (isLegacyMd5Hash(user.password)) {
+        hashPassword(password)
+          .then((bcryptHash) =>
+            pool.query('UPDATE user_master SET password = ? WHERE id = ?', [bcryptHash, user.id])
+          )
+          .catch(() => {});
       }
 
       // Strictly enforce active/trial subscription for ALL accounts (including Super Admin)
@@ -182,6 +192,23 @@ class AttendanceDeviceController {
         );
       }
 
+      const rawBodyBranchId = body.branchId ?? body.branch_id;
+      const bodyBranchId = Number(rawBodyBranchId);
+      if (
+        rawBodyBranchId === undefined ||
+        rawBodyBranchId === null ||
+        String(rawBodyBranchId).trim() === '' ||
+        !Number.isInteger(bodyBranchId) ||
+        bodyBranchId <= 0
+      ) {
+        return ApiResponse.error(
+          res,
+          'branchId is required and must be a valid positive integer.',
+          null,
+          400
+        );
+      }
+
       // Fail-closed defense-in-depth subscription verification on batch attendance upload
       const activeSub =
         req.subscription && req._subscriptionGuardVerified
@@ -217,12 +244,40 @@ class AttendanceDeviceController {
       const tokenBranchId = Number(user.branchId ?? user.branch_id) || null;
       const markedBy = Number(user.userId || user.id) || null;
 
+      if (!isSuperAdmin && tokenBranchId && bodyBranchId !== tokenBranchId) {
+        return ApiResponse.error(
+          res,
+          'Branch ID mismatch. You are not authorized to upload attendance for another branch.',
+          null,
+          403
+        );
+      }
+
+      const branch = await AttendanceDeviceModel.getBranchForSchool(bodyBranchId, tokenSchoolId);
+      if (!branch) {
+        return ApiResponse.error(
+          res,
+          'Invalid branchId. Branch not found for this school.',
+          null,
+          404
+        );
+      }
+
+      if (Number(branch.status) !== 1) {
+        return ApiResponse.error(
+          res,
+          'Selected branch is inactive. Cannot upload attendance.',
+          null,
+          403
+        );
+      }
+
       const deviceId = body.deviceId || body.deviceSerial || body.device_id || null;
       const deviceName = body.deviceName || body.deviceLocation || body.device_name || null;
 
       const result = await AttendanceDeviceModel.processBatchUpload({
         schoolId: tokenSchoolId,
-        branchId: tokenBranchId,
+        branchId: bodyBranchId,
         isSuperAdmin,
         markedBy,
         deviceId,

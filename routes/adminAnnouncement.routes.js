@@ -9,8 +9,13 @@ router.use(authMiddleware);
 
 // Dynamic module & action RBAC middleware for announcement routes
 router.use((req, res, next) => {
-  // Read-only access to notices, events, and holidays is available to any authenticated school user
-  // (e.g. for Navbar notification bell, dashboard feeds, and school calendar)
+  // User directory lookup for targeted notices is strictly Admin/Staff-only
+  if (req.path.startsWith('/search-users')) {
+    return authorizeRoles(['Super Admin', 'Admin'], 'announcement/notice', 'view')(req, res, next);
+  }
+
+  // Read-only access to active notices, events, and holidays is shared across portals
+  // (non-admin callers are automatically filtered to status = 1 in the controller)
   if (req.method === 'GET') {
     return next();
   }

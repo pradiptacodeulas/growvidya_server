@@ -383,7 +383,7 @@ class AdminSubscriptionController {
 
   /**
    * POST /api/v1/admin/subscription/create-addon-order
-   * Creates a Razorpay order for standalone mid-cycle Add-on purchases (Storage, Hardware, RFID, SMS/Push Credits)
+   * Creates a Razorpay order for standalone mid-cycle Add-on purchases (Storage, Hardware, RFID, SMS Credits)
    */
   static async createAddonOrder(req, res, next) {
     try {
@@ -405,7 +405,7 @@ class AdminSubscriptionController {
       ) {
         return ApiResponse.badRequest(
           res,
-          'Please select at least one add-on (Cloud Storage, Attendance Machine, RFID Cards, or SMS/Push Credits).'
+          'Please select at least one add-on (Cloud Storage, Attendance Machine, RFID Cards, or SMS Credits).'
         );
       }
 
@@ -572,7 +572,7 @@ class AdminSubscriptionController {
       ) {
         return ApiResponse.badRequest(
           res,
-          'Please select at least one add-on product (Cloud Storage, Attendance Machine, RFID Card, or SMS/Push Credits).'
+          'Please select at least one add-on product (Cloud Storage, Attendance Machine, RFID Card, or SMS Credits).'
         );
       }
 
@@ -892,7 +892,7 @@ class AdminSubscriptionController {
 
   /**
    * GET /api/v1/admin/subscription/notification-wallet
-   * School SMS & Push Notification Wallet balances + recent ledger entries
+   * School SMS Wallet balances + recent ledger entries
    */
   static async getNotificationWallet(req, res, next) {
     try {
@@ -905,13 +905,13 @@ class AdminSubscriptionController {
       const [ledger] = await pool.query(
         `SELECT id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note, created_at
          FROM school_notification_ledger
-         WHERE school_id = ?
+         WHERE school_id = ? AND LOWER(channel) = 'sms'
          ORDER BY id DESC
          LIMIT 50`,
         [parseInt(schoolId, 10)]
       );
 
-      return ApiResponse.success(res, 'Notification wallet retrieved successfully.', {
+      return ApiResponse.success(res, 'SMS wallet retrieved successfully.', {
         wallet,
         ledger: ledger || [],
       });

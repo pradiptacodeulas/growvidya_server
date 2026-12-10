@@ -55,7 +55,7 @@ class SubscriptionFulfillmentService {
               p.price AS catalog_price,
               COALESCE(s.snapshot_max_students, p.max_students) AS max_students,
               COALESCE(s.snapshot_storage_gb, p.included_storage_gb) AS included_storage_gb,
-              p.included_push_credits, p.included_sms_credits, p.free_trial_days,
+              p.included_sms_credits, p.free_trial_days,
               DATEDIFF(s.end_date, ?) AS days_left
        FROM school_subscriptions s
        JOIN subscription_plans p ON s.plan_id = p.id
@@ -638,14 +638,21 @@ class SubscriptionFulfillmentService {
   }
 
   /**
-   * Credit school's SMS & Push Notification Wallet inside an active DB transaction
+   * Credit school's SMS Wallet inside an active DB transaction
    */
   static async _creditNotificationWallet(conn, { schoolId, paymentOrderId, notifications = [] }) {
     if (!Array.isArray(notifications) || notifications.length === 0) return;
 
+    const smsItems = notifications.filter((item) => {
+      const channel = String(item.channel || item.type || '').toLowerCase();
+      const qty = Math.max(0, parseInt(item.quantity, 10) || 0);
+      return channel === 'sms' && qty > 0;
+    });
+    if (smsItems.length === 0) return;
+
     await conn.query(
-      `INSERT IGNORE INTO school_notification_wallets (school_id, sms_balance, push_balance)
-       VALUES (?, 0, 0)`,
+      `INSERT IGNORE INTO school_notification_wallets (school_id, sms_balance)
+       VALUES (?, 0)`,
       [schoolId]
     );
 
@@ -654,30 +661,16 @@ class SubscriptionFulfillmentService {
       [schoolId]
     );
     let smsBalance = parseInt(walletRows[0]?.sms_balance, 10) || 0;
-    let pushBalance = parseInt(walletRows[0]?.push_balance, 10) || 0;
 
-    for (const item of notifications) {
-      const channel = String(item.channel || item.type || '').toLowerCase();
+    for (const item of smsItems) {
       const qty = Math.max(0, parseInt(item.quantity, 10) || 0);
-      if (qty <= 0 || !['sms', 'push'].includes(channel)) continue;
-
-      if (channel === 'sms') {
-        smsBalance += qty;
-        await conn.query(
-          `UPDATE school_notification_wallets
-           SET sms_balance = sms_balance + ?, total_sms_purchased = total_sms_purchased + ?
-           WHERE school_id = ?`,
-          [qty, qty, schoolId]
-        );
-      } else {
-        pushBalance += qty;
-        await conn.query(
-          `UPDATE school_notification_wallets
-           SET push_balance = push_balance + ?, total_push_purchased = total_push_purchased + ?
-           WHERE school_id = ?`,
-          [qty, qty, schoolId]
-        );
-      }
+      smsBalance += qty;
+      await conn.query(
+        `UPDATE school_notification_wallets
+         SET sms_balance = sms_balance + ?, total_sms_purchased = total_sms_purchased + ?
+         WHERE school_id = ?`,
+        [qty, qty, schoolId]
+      );
 
       const itemNetTotal =
         item.net_total_price !== undefined
@@ -687,38 +680,36 @@ class SubscriptionFulfillmentService {
       await conn.query(
         `INSERT INTO school_notification_ledger
            (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note)
-         VALUES (?, ?, 'credit', ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, 'sms', 'credit', ?, ?, ?, ?, ?, ?)`,
         [
           schoolId,
-          channel,
           qty,
-          channel === 'sms' ? smsBalance : pushBalance,
+          smsBalance,
           parseFloat(item.unit_price) || 0,
           itemNetTotal,
           paymentOrderId,
-          `Purchased ${qty.toLocaleString()} ${channel.toUpperCase()} credits (Order #${paymentOrderId})`,
+          `Purchased ${qty.toLocaleString()} SMS credits (Order #${paymentOrderId})`,
         ]
       );
     }
   }
 
   /**
-   * Credit any Push or SMS Notification Credits bundled inside a Subscription Plan (`included_push_credits`, `included_sms_credits`)
+   * Credit any SMS Credits bundled inside a Subscription Plan (`included_sms_credits`)
    * into `school_notification_wallets` and `school_notification_ledger` inside an active DB transaction.
-   * Free plan-included credits increase wallet balance without inflating `total_sms_purchased` / `total_push_purchased`.
+   * Free plan-included credits increase wallet balance without inflating `total_sms_purchased`.
    */
   static async _creditIncludedPlanNotifications(conn, { schoolId, plan, paymentOrderId = null }) {
     if (!plan || !schoolId) return;
 
     const includedSms = Math.max(0, parseInt(plan.included_sms_credits, 10) || 0);
-    const includedPush = Math.max(0, parseInt(plan.included_push_credits, 10) || 0);
-    if (includedSms <= 0 && includedPush <= 0) return;
+    if (includedSms <= 0) return;
 
     // Idempotency guard per paymentOrderId
     if (paymentOrderId) {
       const [existing] = await conn.query(
         `SELECT id FROM school_notification_ledger
-         WHERE school_id = ? AND payment_order_id = ? AND reference_note LIKE 'Included with %'
+         WHERE school_id = ? AND payment_order_id = ? AND LOWER(channel) = 'sms' AND reference_note LIKE 'Included with %'
          LIMIT 1`,
         [schoolId, paymentOrderId]
       );
@@ -726,8 +717,8 @@ class SubscriptionFulfillmentService {
     }
 
     await conn.query(
-      `INSERT IGNORE INTO school_notification_wallets (school_id, sms_balance, push_balance)
-       VALUES (?, 0, 0)`,
+      `INSERT IGNORE INTO school_notification_wallets (school_id, sms_balance)
+       VALUES (?, 0)`,
       [schoolId]
     );
 
@@ -736,52 +727,27 @@ class SubscriptionFulfillmentService {
       [schoolId]
     );
     let smsBalance = parseInt(walletRows[0]?.sms_balance, 10) || 0;
-    let pushBalance = parseInt(walletRows[0]?.push_balance, 10) || 0;
     const planLabel = plan.plan_name || 'Subscription';
 
-    if (includedSms > 0) {
-      smsBalance += includedSms;
-      await conn.query(
-        `UPDATE school_notification_wallets
-         SET sms_balance = sms_balance + ?
-         WHERE school_id = ?`,
-        [includedSms, schoolId]
-      );
-      await conn.query(
-        `INSERT INTO school_notification_ledger
-           (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note)
-         VALUES (?, 'sms', 'credit', ?, ?, 0, 0, ?, ?)`,
-        [
-          schoolId,
-          includedSms,
-          smsBalance,
-          paymentOrderId,
-          `Included with ${planLabel} plan (${includedSms.toLocaleString()} SMS credits)`,
-        ]
-      );
-    }
-
-    if (includedPush > 0) {
-      pushBalance += includedPush;
-      await conn.query(
-        `UPDATE school_notification_wallets
-         SET push_balance = push_balance + ?
-         WHERE school_id = ?`,
-        [includedPush, schoolId]
-      );
-      await conn.query(
-        `INSERT INTO school_notification_ledger
-           (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note)
-         VALUES (?, 'push', 'credit', ?, ?, 0, 0, ?, ?)`,
-        [
-          schoolId,
-          includedPush,
-          pushBalance,
-          paymentOrderId,
-          `Included with ${planLabel} plan (${includedPush.toLocaleString()} Push credits)`,
-        ]
-      );
-    }
+    smsBalance += includedSms;
+    await conn.query(
+      `UPDATE school_notification_wallets
+       SET sms_balance = sms_balance + ?
+       WHERE school_id = ?`,
+      [includedSms, schoolId]
+    );
+    await conn.query(
+      `INSERT INTO school_notification_ledger
+         (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note)
+       VALUES (?, 'sms', 'credit', ?, ?, 0, 0, ?, ?)`,
+      [
+        schoolId,
+        includedSms,
+        smsBalance,
+        paymentOrderId,
+        `Included with ${planLabel} plan (${includedSms.toLocaleString()} SMS credits)`,
+      ]
+    );
   }
 
   /**
@@ -1097,7 +1063,7 @@ class SubscriptionFulfillmentService {
           [activatedSubscriptionId, targetSchoolId, activatedSubscriptionId]
         );
 
-        // Credit any Push or SMS Notification Credits bundled with this subscription plan
+        // Credit any SMS Credits bundled with this subscription plan
         await SubscriptionFulfillmentService._creditIncludedPlanNotifications(conn, {
           schoolId: targetSchoolId,
           plan: targetPlan,
@@ -1150,7 +1116,7 @@ class SubscriptionFulfillmentService {
         });
       }
 
-      // 4. Credit SMS & Push Notification Wallet
+      // 4. Credit SMS Wallet
       if (Array.isArray(breakdown.notifications) && breakdown.notifications.length > 0) {
         await SubscriptionFulfillmentService._creditNotificationWallet(conn, {
           schoolId: targetSchoolId,
@@ -1489,7 +1455,7 @@ class SubscriptionFulfillmentService {
       if (order.school_id) {
         alertInfo = {
           schoolId: order.school_id,
-          planName: 'Add-ons & Notification Credits',
+          planName: 'Add-ons & SMS Credits',
           utrNumber: order.utr_number || order.order_no,
           notes: cleanReason,
         };

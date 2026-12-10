@@ -24,7 +24,6 @@ const MONTH_MAP = {
   dec: 12, december: 12,
 };
 
-const DEFAULT_LATE_AFTER = '09:30:00';
 const CLOCK_SKEW_TOLERANCE_SEC = 5 * 60; // 5 minutes tolerance for slight device clock drift
 
 function pad2(n) {
@@ -208,11 +207,12 @@ function parsePunchTimestamp(rawValue, { nowDate = new Date(), tz = DEFAULT_TZ }
 }
 
 /**
- * Determine Present (1) vs Late (2) using branch late_after threshold.
+ * Determine Present (1) vs Late (2) using an optional branch late_after threshold.
+ * When lateAfter is null/blank, no late cutoff applies and check-ins are always Present (1).
  */
-function resolveAttendanceStatus(timeStr, lateAfter = DEFAULT_LATE_AFTER) {
-  const normalizedCutoff = normalizeTime(lateAfter) || DEFAULT_LATE_AFTER;
-  const attendance = timeStr > normalizedCutoff ? 2 : 1;
+function resolveAttendanceStatus(timeStr, lateAfter = null) {
+  const normalizedCutoff = lateAfter ? normalizeTime(lateAfter) : null;
+  const attendance = normalizedCutoff && timeStr > normalizedCutoff ? 2 : 1;
   return {
     attendance,
     attendanceLabel: ATTENDANCE_LABELS[attendance],
@@ -221,15 +221,28 @@ function resolveAttendanceStatus(timeStr, lateAfter = DEFAULT_LATE_AFTER) {
 }
 
 class AttendanceDeviceModel {
+  static async getBranchForSchool(branchId, schoolId) {
+    const [rows] = await pool.query(
+      `SELECT id, branch_name, status, late_after, staff_late_after
+       FROM branch_master
+       WHERE id = ? AND school_id = ?
+       LIMIT 1`,
+      [Number(branchId), Number(schoolId)]
+    );
+    return rows && rows[0] ? rows[0] : null;
+  }
+
   static async getBranchLateAfterMap(schoolId) {
     const [rows] = await pool.query(
-      `SELECT id, late_after FROM branch_master WHERE school_id = ?`,
+      `SELECT id, late_after, staff_late_after FROM branch_master WHERE school_id = ?`,
       [schoolId]
     );
     const map = new Map();
     for (const row of rows || []) {
-      const normalized = normalizeTime(row.late_after) || DEFAULT_LATE_AFTER;
-      map.set(Number(row.id), normalized);
+      map.set(Number(row.id), {
+        teacherLateAfter: row.late_after ? normalizeTime(row.late_after) : null,
+        staffLateAfter: row.staff_late_after ? normalizeTime(row.staff_late_after) : null,
+      });
     }
     return map;
   }
@@ -242,24 +255,34 @@ class AttendanceDeviceModel {
     return rows && rows[0] ? Number(rows[0].id) : 0;
   }
 
-  static async bulkResolveEntities(schoolId, { studentCodes = [], teacherCodes = [], staffCodes = [] }) {
+  static async bulkResolveEntities(
+    schoolId,
+    { studentCodes = [], teacherCodes = [], staffCodes = [], branchId = null }
+  ) {
     const resolved = {
       student: new Map(),
       teacher: new Map(),
       staff: new Map(),
     };
+    const targetBranchId = branchId ? Number(branchId) : null;
 
     if (studentCodes.length > 0) {
+      const orderSql = targetBranchId
+        ? 'ORDER BY (branch_id = ?) DESC, (status = 1) DESC, id DESC'
+        : 'ORDER BY (status = 1) DESC, id DESC';
+      const params = targetBranchId
+        ? [schoolId, studentCodes, targetBranchId]
+        : [schoolId, studentCodes];
       const [rows] = await pool.query(
         `SELECT id, branch_id, academic_year, first_name, last_name, student_code, status
          FROM student_master
          WHERE school_id = ? AND student_code IN (?) AND status != 4
-         ORDER BY (status = 1) DESC, id DESC`,
-        [schoolId, studentCodes]
+         ${orderSql}`,
+        params
       );
       for (const row of rows || []) {
         const key = String(row.student_code || '').trim().toUpperCase();
-        // Keep the highest-priority row (active status=1 first, then latest id for promoted students)
+        // Keep the highest-priority row (matching branch first, active status=1, then latest id for promoted students)
         if (key && !resolved.student.has(key)) {
           resolved.student.set(key, {
             id: Number(row.id),
@@ -273,12 +296,18 @@ class AttendanceDeviceModel {
     }
 
     if (teacherCodes.length > 0) {
+      const orderSql = targetBranchId
+        ? 'ORDER BY (branch_id = ?) DESC, (status = 1) DESC, id DESC'
+        : 'ORDER BY (status = 1) DESC, id DESC';
+      const params = targetBranchId
+        ? [schoolId, teacherCodes, targetBranchId]
+        : [schoolId, teacherCodes];
       const [rows] = await pool.query(
         `SELECT id, branch_id, first_name, last_name, teacher_code, status
          FROM teacher_master
          WHERE school_id = ? AND teacher_code IN (?) AND status != 4
-         ORDER BY (status = 1) DESC, id DESC`,
-        [schoolId, teacherCodes]
+         ${orderSql}`,
+        params
       );
       for (const row of rows || []) {
         const key = String(row.teacher_code || '').trim().toUpperCase();
@@ -294,12 +323,18 @@ class AttendanceDeviceModel {
     }
 
     if (staffCodes.length > 0) {
+      const orderSql = targetBranchId
+        ? 'ORDER BY (branch_id = ?) DESC, (status = 1) DESC, id DESC'
+        : 'ORDER BY (status = 1) DESC, id DESC';
+      const params = targetBranchId
+        ? [schoolId, staffCodes, targetBranchId]
+        : [schoolId, staffCodes];
       const [rows] = await pool.query(
         `SELECT id, branch_id, first_name, last_name, staff_code, status
          FROM user_master
          WHERE school_id = ? AND staff_code IN (?) AND status != 4
-         ORDER BY (status = 1) DESC, id DESC`,
-        [schoolId, staffCodes]
+         ${orderSql}`,
+        params
       );
       for (const row of rows || []) {
         const key = String(row.staff_code || '').trim().toUpperCase();
@@ -350,7 +385,12 @@ class AttendanceDeviceModel {
 
     if (existingRows && existingRows.length > 0) {
       const existing = existingRows[0];
-      if (Number(existing.status) === 1) {
+      const isSystemAutoAbsent =
+        Number(existing.status) === 1 &&
+        Number(existing.attendance) === 0 &&
+        String(existing.source || '').toLowerCase() === 'system';
+
+      if (Number(existing.status) === 1 && !isSystemAutoAbsent) {
         return {
           saved: false,
           skipped: true,
@@ -361,7 +401,7 @@ class AttendanceDeviceModel {
         };
       }
 
-      // Inactive / soft-deleted row blocking the unique daily key -> reactivate with machine punch
+      // Inactive / soft-deleted row or system auto-absent row -> upgrade with machine punch
       if (entityType === 'student') {
         await pool.query(
           `UPDATE student_attendance
@@ -488,11 +528,14 @@ class AttendanceDeviceModel {
     }
 
     // 2. Bulk lookup entities & branch late_after cutoffs (zero N+1 queries)
+    const scopedBranchId = branchId ? Number(branchId) : null;
+
     const [resolvedEntities, branchLateAfterMap, defaultAcademicYearId] = await Promise.all([
       AttendanceDeviceModel.bulkResolveEntities(schoolId, {
         studentCodes: Array.from(studentCodesSet),
         teacherCodes: Array.from(teacherCodesSet),
         staffCodes: Array.from(staffCodesSet),
+        branchId: scopedBranchId,
       }),
       AttendanceDeviceModel.getBranchLateAfterMap(schoolId),
       studentCodesSet.size > 0
@@ -501,7 +544,6 @@ class AttendanceDeviceModel {
     ]);
 
     const resolvedCandidates = [];
-    const scopedBranchId = !isSuperAdmin && branchId ? Number(branchId) : null;
 
     for (const item of parsedValidItems) {
       const entity = resolvedEntities[item.entityType].get(item.code);
@@ -534,7 +576,13 @@ class AttendanceDeviceModel {
         continue;
       }
 
-      if (scopedBranchId && entity.branchId && entity.branchId !== scopedBranchId) {
+      const isBranchMismatch =
+        scopedBranchId &&
+        (item.entityType === 'staff'
+          ? Boolean(entity.branchId) && entity.branchId !== scopedBranchId
+          : !entity.branchId || entity.branchId !== scopedBranchId);
+
+      if (isBranchMismatch) {
         resultsByIndex[item.index] = {
           index: item.index,
           code: item.code,
@@ -544,7 +592,7 @@ class AttendanceDeviceModel {
           punchTime: item.dateTimeStr,
           status: 'failed',
           reasonCode: 'BRANCH_MISMATCH',
-          reason: `Code ${item.code} belongs to a different branch than your authorized branch.`,
+          reason: `Code ${item.code} belongs to a different branch than branchId ${scopedBranchId}.`,
         };
         continue;
       }
@@ -581,9 +629,24 @@ class AttendanceDeviceModel {
       }
       seenInBatch.add(dedupKey);
 
-      const effectiveBranchId = item.entity.branchId || (branchId ? Number(branchId) : null);
-      const lateAfter = (effectiveBranchId && branchLateAfterMap.get(effectiveBranchId)) || DEFAULT_LATE_AFTER;
-      const { attendance, attendanceLabel } = resolveAttendanceStatus(item.timeStr, lateAfter);
+      const effectiveBranchId = scopedBranchId || item.entity.branchId || null;
+      let attendance = 1;
+      let attendanceLabel = ATTENDANCE_LABELS[1];
+
+      if (item.entityType === 'student') {
+        // Students only have Present (1) or Absent (0) — never Late on punch-in
+        attendance = 1;
+        attendanceLabel = ATTENDANCE_LABELS[1];
+      } else {
+        const branchCutoffs = effectiveBranchId ? branchLateAfterMap.get(effectiveBranchId) : null;
+        const lateAfter =
+          item.entityType === 'staff'
+            ? branchCutoffs?.staffLateAfter || null
+            : branchCutoffs?.teacherLateAfter || null;
+        const resolved = resolveAttendanceStatus(item.timeStr, lateAfter);
+        attendance = resolved.attendance;
+        attendanceLabel = resolved.attendanceLabel;
+      }
 
       const notes =
         item.customNotes ||
@@ -666,6 +729,7 @@ class AttendanceDeviceModel {
     }
 
     return {
+      branchId: scopedBranchId,
       summary: {
         total: records.length,
         saved,

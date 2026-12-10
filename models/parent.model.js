@@ -19,10 +19,12 @@ class ParentModel {
         p.picture,
         p.status,
         p.created_at,
+        MAX(brm.branch_name) AS branch_name,
         COUNT(DISTINCT COALESCE(NULLIF(LOWER(TRIM(s.admission_number)), ''), CAST(s.id AS CHAR))) AS total_children
       FROM parent_master p
       LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1
       LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4
+      LEFT JOIN branch_master brm ON s.branch_id = brm.id
       WHERE (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
 
@@ -553,14 +555,15 @@ class ParentModel {
   // PARENT AUTH & PORTAL METHODS
   // ==========================================
 
-  static async findByLoginIdentifier(identifier) {
+  static async findAllByLoginIdentifier(identifier, schoolFilter = null) {
     const trimmed = String(identifier || '').trim();
-    if (!trimmed) return null;
+    if (!trimmed) return [];
 
-    const sql = `
+    let sql = `
       SELECT 
         p.*,
         sch.school_name,
+        sch.school_code,
         sch.school_logo,
         sch.address AS school_address,
         sch.phone_number AS school_phone,
@@ -569,10 +572,26 @@ class ParentModel {
       LEFT JOIN school_master sch ON p.school_id = sch.id
       WHERE p.email = ?
         AND p.status = 1
-      LIMIT 1
     `;
+    const params = [trimmed];
+    if (schoolFilter) {
+      const numericId = Number(schoolFilter);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        sql += ` AND p.school_id = ?`;
+        params.push(numericId);
+      } else {
+        sql += ` AND UPPER(sch.school_code) = ?`;
+        params.push(String(schoolFilter).trim().toUpperCase());
+      }
+    }
+    sql += ` ORDER BY p.id DESC LIMIT 10`;
 
-    const [rows] = await pool.query(sql, [trimmed]);
+    const [rows] = await pool.query(sql, params);
+    return rows || [];
+  }
+
+  static async findByLoginIdentifier(identifier) {
+    const rows = await this.findAllByLoginIdentifier(identifier);
     return rows && rows.length > 0 ? rows[0] : null;
   }
 
@@ -897,20 +916,25 @@ class ParentModel {
     sql += ` ORDER BY sa.date DESC`;
     const [rows] = await pool.query(sql, params);
 
-    // Calculate Summary
+    // Calculate Summary (Students only have Present or Absent; coalesce any legacy 2/3 to Present)
     let present = 0;
     let absent = 0;
-    let late = 0;
-    let halfday = 0;
+    const late = 0;
+    const halfday = 0;
     for (const r of rows) {
       const val = String(r.attendance).toLowerCase();
-      if (val === '1' || val === 'present' || val === 'p') present++;
-      else if (val === '0' || val === 'absent' || val === 'a') absent++;
-      else if (val === '2' || val === 'late' || val === 'l') late++;
-      else if (val === '3' || val === 'halfday' || val === 'half_day' || val === 'hd') halfday++;
+      if (val === '0' || val === 'absent' || val === 'a') {
+        absent++;
+      } else if (
+        val === '1' || val === 'present' || val === 'p' ||
+        val === '2' || val === 'late' || val === 'l' ||
+        val === '3' || val === 'halfday' || val === 'half_day' || val === 'hd'
+      ) {
+        present++;
+      }
     }
-    const total = rows.length;
-    const percentage = total > 0 ? Math.round(((present + late * 0.5 + halfday * 0.5) / total) * 100) : 0;
+    const total = present + absent;
+    const percentage = total > 0 ? Math.round((present / total) * 100) : 0;
 
     return {
       records: rows || [],

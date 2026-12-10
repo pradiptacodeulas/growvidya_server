@@ -1,10 +1,11 @@
 const StudentModel = require('../models/student.model');
-const { comparePassword, hashPassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
 const { generateToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 /**
@@ -56,53 +57,40 @@ function getDobVariations(dobRaw) {
 }
 
 /**
- * Robustly verify candidate credential against student record.
+ * Verify candidate credential against a student record safely and efficiently.
  * Supports:
- * - Direct password hash match (bcrypt or MD5)
- * - Any valid format of student's Date of Birth
- * - Active Passcode (OTP)
- * - Admission Number, Contact Number, or default '123456'
+ * 1. Direct password hash match (bcrypt or legacy MD5).
+ * 2. Equivalent Date of Birth formats ONLY when the entered input actually matches one
+ *    of the student's DOB formats (O(1) string check first — prevents 15x bcrypt CPU DoS).
  */
 async function verifyStudentCredential(candidatePassword, student) {
   if (!candidatePassword || !student) return false;
   const cleanInput = String(candidatePassword).trim();
   if (!cleanInput) return false;
 
-  // 1. Direct password match (handles custom passwords, bcrypt, or direct MD5)
+  // 1. Direct password match (handles custom passwords, bcrypt, or legacy MD5)
   if (student.password) {
     const isDirectMatch = await comparePassword(cleanInput, student.password);
     if (isDirectMatch) return true;
   }
 
-  // 2. Date of Birth check
+  // 2. Date of Birth format normalization (only runs bcrypt if input IS a valid DOB string)
   if (student.date_of_birth) {
     const variations = getDobVariations(student.date_of_birth);
     const cleanNoDelim = cleanInput.replace(/[\/\-\s.]/g, '');
+    const inputMatchesDob = variations.some(
+      (v) => cleanInput === v || cleanNoDelim === v.replace(/[\/\-\s.]/g, '')
+    );
 
-    // Check if stored password was generated from DOB
-    let storedPasswordIsDob = !student.password;
-    if (student.password) {
+    if (inputMatchesDob) {
+      if (!student.password) {
+        return true;
+      }
       for (const v of variations) {
         if (await comparePassword(v, student.password)) {
-          storedPasswordIsDob = true;
-          break;
-        }
-      }
-    }
-
-    if (storedPasswordIsDob) {
-      for (const v of variations) {
-        if (cleanInput === v || cleanNoDelim === v.replace(/[\/\-\s.]/g, '')) {
           return true;
         }
       }
-    }
-  }
-
-  // 3. Admission number match if no custom password is set
-  if (!student.password) {
-    if (student.admission_number && cleanInput === String(student.admission_number).trim()) {
-      return true;
     }
   }
 
@@ -111,17 +99,18 @@ async function verifyStudentCredential(candidatePassword, student) {
 
 class StudentAuthController {
   /**
-   * Lookup active student by Email Address or Student ID (admission_number) only
+   * Lookup ALL active student matches by Email Address or Admission Number,
+   * optionally scoped by school_code or school_id (prevents multi-tenant collisions).
    */
-  static async _findStudentByEmailOrId(rawIdent) {
+  static async _findStudentsByEmailOrId(rawIdent, schoolFilter = null) {
     const cleanIdent = String(rawIdent || '').trim();
-    if (!cleanIdent) return null;
-    const [students] = await pool.query(
-      `SELECT 
+    if (!cleanIdent) return [];
+    let sql = `SELECT 
         s.*,
         cm.class_name,
         sec.section_name,
         sch.school_name,
+        sch.school_code,
         sch.school_logo
        FROM student_master s
        LEFT JOIN class_master cm ON s.class = cm.id
@@ -130,12 +119,26 @@ class StudentAuthController {
        WHERE (
          s.admission_number = ? OR 
          s.email_address = ?
-       ) AND s.status = 1
-       ORDER BY s.id DESC
-       LIMIT 1`,
-      [cleanIdent, cleanIdent]
-    );
-    return students && students.length > 0 ? students[0] : null;
+       ) AND s.status = 1`;
+    const params = [cleanIdent, cleanIdent];
+    if (schoolFilter) {
+      const numericId = Number(schoolFilter);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        sql += ` AND s.school_id = ?`;
+        params.push(numericId);
+      } else {
+        sql += ` AND UPPER(sch.school_code) = ?`;
+        params.push(String(schoolFilter).trim().toUpperCase());
+      }
+    }
+    sql += ` ORDER BY s.id DESC LIMIT 10`;
+    const [students] = await pool.query(sql, params);
+    return students || [];
+  }
+
+  static async _findStudentByEmailOrId(rawIdent, schoolFilter = null) {
+    const students = await StudentAuthController._findStudentsByEmailOrId(rawIdent, schoolFilter);
+    return students.length > 0 ? students[0] : null;
   }
   /**
    * Helper to issue session cookie & JWT token for student
@@ -220,16 +223,47 @@ class StudentAuthController {
       }
 
       const cleanIdent = String(emailOrAdmNo).trim();
-      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent);
-      if (!student) {
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await StudentAuthController._findStudentsByEmailOrId(cleanIdent, schoolFilter);
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Student account not found with this Email or Student ID, or is inactive.', null, 401);
       }
 
-      // Verify password & credentials
-      const isPasswordValid = await verifyStudentCredential(password, student);
+      // Test password across all matching active accounts so multi-tenant Admission No. collisions never lock out a school
+      const matchedStudents = [];
+      for (const candidate of candidates) {
+        if (await verifyStudentCredential(password, candidate)) {
+          matchedStudents.push(candidate);
+        }
+      }
 
-      if (!isPasswordValid) {
+      if (matchedStudents.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple student accounts match these credentials across schools. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: matchedStudents.map((s) => ({
+              schoolId: s.school_id,
+              schoolCode: s.school_code || null,
+              schoolName: s.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+
+      if (matchedStudents.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. Please check your password or Date of Birth.', null, 401);
+      }
+
+      const student = matchedStudents[0];
+      if (isLegacyMd5Hash(student.password)) {
+        hashPassword(String(password).trim())
+          .then((bcryptHash) =>
+            pool.query('UPDATE student_master SET password = ? WHERE id = ?', [bcryptHash, student.id])
+          )
+          .catch(() => {});
       }
 
       return await StudentAuthController._issueSession(student, res, 'Student login successful.');
@@ -251,10 +285,27 @@ class StudentAuthController {
       }
 
       const cleanIdent = String(emailOrAdmNo).trim();
-      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent);
-      if (!student) {
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await StudentAuthController._findStudentsByEmailOrId(cleanIdent, schoolFilter);
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Student account not found with this Email or Student ID, or is inactive.', null, 404);
       }
+      if (candidates.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple student accounts match this ID/email across schools. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: candidates.map((s) => ({
+              schoolId: s.school_id,
+              schoolCode: s.school_code || null,
+              schoolName: s.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+      const student = candidates[0];
 
       const targetEmail = String(student.email_address || '').trim();
       if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
@@ -269,7 +320,7 @@ class StudentAuthController {
       const passcode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('student_master', student.id, passcode, expiresInMinutes);
+      await PasscodeService.storePasscode('student_master', student.id, passcode, expiresInMinutes, 'login');
       const studentName = [student.first_name, student.last_name].filter(Boolean).join(' ');
 
       try {
@@ -323,7 +374,7 @@ class StudentAuthController {
         return ApiResponse.error(res, 'Student account not found or is inactive.', null, 401);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('student_master', student.id, passcode);
+      const verifyResult = await PasscodeService.verifyPasscode('student_master', student.id, passcode, 'login');
 
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
@@ -365,7 +416,7 @@ class StudentAuthController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('student_master', student.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('student_master', student.id, otpCode, expiresInMinutes, 'forgot_password');
       const studentName = [student.first_name, student.last_name].filter(Boolean).join(' ');
 
       try {
@@ -418,7 +469,7 @@ class StudentAuthController {
         return ApiResponse.error(res, 'Student account not found or inactive.', null, 404);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('student_master', student.id, otpCode);
+      const verifyResult = await PasscodeService.verifyPasscode('student_master', student.id, otpCode, 'forgot_password');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
@@ -469,6 +520,8 @@ class StudentAuthController {
         'UPDATE student_master SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ? AND status = 1',
         [hashedPwd, studentId]
       );
+      PasscodeService.consumePasswordResetToken(tokenVerify.payload);
+      SessionRevocationService.revokeUserSessions('StudentPortal', studentId);
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -585,7 +638,7 @@ class StudentAuthController {
       }
 
       const otpCode = PasscodeService.generatePasscode();
-      await PasscodeService.storePasscode('student_master', studentId, otpCode, 10);
+      await PasscodeService.storePasscode('student_master', studentId, otpCode, 10, 'change_password');
 
       const fullName =
         [student.first_name, student.last_name].filter(Boolean).join(' ').trim() || 'Student';
@@ -669,7 +722,7 @@ class StudentAuthController {
         return ApiResponse.error(res, 'Current password does not match.', null, 400);
       }
 
-      const verification = await PasscodeService.verifyPasscode('student_master', studentId, otp);
+      const verification = await PasscodeService.verifyPasscode('student_master', studentId, otp, 'change_password');
       if (!verification.valid) {
         return ApiResponse.error(res, verification.message || verification.reason || 'Invalid or expired OTP.', null, 400);
       }

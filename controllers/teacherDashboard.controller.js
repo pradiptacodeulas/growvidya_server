@@ -3,6 +3,10 @@ const TeacherModel = require('../models/teacher.model');
 const AnnouncementModel = require('../models/announcement.model');
 const AttendanceModel = require('../models/attendance.model');
 const ApiResponse = require('../utils/api.response');
+const {
+  getTeacherClassSectionScope,
+  isNoticeVisibleToTeacher,
+} = require('../utils/noticeAudience.util');
 
 function calculateTeacherAttendanceStats(attRows, now = new Date()) {
   const parseStatus = (val) => {
@@ -306,10 +310,20 @@ class TeacherDashboardController {
         console.error('Error fetching todayClasses:', err.message);
       }
 
-      // 6. Recent Notices & Announcements
+      // 6. Recent Notices & Announcements (strictly Active & audience-filtered for this teacher)
       let notices = [];
       try {
-        notices = await AnnouncementModel.getAllNotices(schoolId, branchId);
+        const [allNotices, teacherScope] = await Promise.all([
+          AnnouncementModel.getAllNotices(schoolId, branchId, true),
+          getTeacherClassSectionScope(schoolId, branchId, teacherId),
+        ]);
+        notices = (allNotices || []).filter((n) =>
+          isNoticeVisibleToTeacher(n, {
+            teacherId,
+            assignedClassIds: teacherScope.assignedClassIds,
+            assignedClassSections: teacherScope.assignedClassSections,
+          })
+        );
       } catch (err) {
         console.error('Error fetching notices:', err.message);
       }

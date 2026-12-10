@@ -2,6 +2,20 @@ const { verifyToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
+const SessionRevocationService = require('../services/sessionRevocation.service');
+
+/**
+ * Determine whether a decoded JWT is a restricted non-session token
+ * (password reset, onboarding handover, email verification, or SaaS admin)
+ * that must never be accepted by school portal routes.
+ */
+function isDisallowedSchoolSessionToken(decoded) {
+  if (!decoded || typeof decoded !== 'object') return true;
+  if (decoded.purpose) return true;
+  if (decoded.type === 'onboarding_handover') return true;
+  if (decoded.portalType === 'SaaSAdminPortal') return true;
+  return false;
+}
 
 /**
  * Universal Authentication Middleware
@@ -19,12 +33,12 @@ async function authMiddleware(req, res, next) {
       token = req.headers.authorization.split(' ')[1];
       authSource = 'bearer_header';
     }
-    // 2. Query param token (useful for direct file downloads and previews)
-    else if (req.query?.token) {
+    // 2. Query param token (restricted to safe read-only GET/HEAD file previews & downloads)
+    else if (req.query?.token && (req.method === 'GET' || req.method === 'HEAD')) {
       token = req.query.token;
       authSource = 'query_token';
     }
-    // 3. Web Browser Sessions: Check Cookies (unsigned & signed cookies)
+    // 3. Web Browser Sessions: Check Cookies strictly scoped to the target portal
     else if (req.cookies || req.signedCookies) {
       const getCookie = (name) => req.cookies?.[name] || req.signedCookies?.[name];
       const url = (req.baseUrl || '') + (req.path || '') + (req.originalUrl || '');
@@ -34,6 +48,8 @@ async function authMiddleware(req, res, next) {
       const isParentPortal = portalHeader === 'ParentPortal' || url.includes('/v1/parent/') || url.includes('/parentchild') || url.includes('/parentaccount');
       const isStudentPortal = portalHeader === 'StudentPortal' || url.includes('/v1/student/') || url.includes('/studentaccount');
       const isAdminPortal = !isTeacherPortal && !isParentPortal && !isStudentPortal && (url.includes('/v1/admin/') || url.includes('/admin/'));
+
+      const isExplicitPortalRequest = isTeacherPortal || isParentPortal || isStudentPortal || isAdminPortal;
 
       if (isTeacherPortal) {
         token = getCookie('growvidya_teacher_session');
@@ -45,7 +61,9 @@ async function authMiddleware(req, res, next) {
         token = getCookie('growvidya_admin_session') || getCookie(config.cookie?.name || 'growvidya_session');
       }
 
-      if (!token) {
+      // Only fall back across portal cookies on shared multi-portal endpoints
+      // (e.g. /messages, /notifications, /upload, /common) — never bleed across explicit portals.
+      if (!token && !isExplicitPortalRequest) {
         token =
           getCookie('growvidya_admin_session') ||
           getCookie(config.cookie?.name || 'growvidya_session') ||
@@ -71,8 +89,22 @@ async function authMiddleware(req, res, next) {
     }
 
     const decoded = verifyToken(token);
-    if (!decoded) {
+    if (!decoded || isDisallowedSchoolSessionToken(decoded)) {
       return ApiResponse.error(res, 'Invalid or expired authentication session/token.', null, 401);
+    }
+
+    // Reject sessions revoked by password change / reset
+    const sessionPortal = decoded.portalType || 'AdminPortal';
+    const sessionActorId = Number(
+      decoded.userId || decoded.studentId || decoded.teacherId || decoded.parentId || decoded.id
+    );
+    if (SessionRevocationService.isTokenRevoked(sessionPortal, sessionActorId, decoded.iat)) {
+      return ApiResponse.error(
+        res,
+        'Your session has been invalidated after a security update. Please sign in again.',
+        null,
+        401
+      );
     }
 
     // Attach decoded user payload and authentication source to request
@@ -145,8 +177,33 @@ async function authMiddleware(req, res, next) {
       const isStudentUser =
         roleStr === 'student' ||
         req.user.portalType === 'StudentPortal' ||
-        Boolean(req.user.studentId);
+        (Boolean(req.user.studentId) && req.user.portalType !== 'ParentPortal' && roleStr !== 'parent');
+      const isParentUser =
+        roleStr === 'parent' ||
+        req.user.portalType === 'ParentPortal' ||
+        Boolean(req.user.parentId);
       let userAssignedBranch = Number(req.user.branchId ?? req.user.branch_id) || null;
+
+      // For parents, verify parent_master is still active so deactivated accounts are immediately blocked
+      if (isParentUser && (req.user.parentId || req.user.userId || req.user.id)) {
+        const { pool } = require('../config/db.config');
+        const pId = Number(req.user.parentId || req.user.userId || req.user.id);
+        const [pRows] = await pool.query(
+          'SELECT status FROM parent_master WHERE id = ? LIMIT 1',
+          [pId]
+        );
+        if (!pRows || pRows.length === 0) {
+          return ApiResponse.error(res, 'Parent account not found or has been removed.', null, 401);
+        }
+        if (Number(pRows[0].status) !== 1) {
+          return ApiResponse.error(
+            res,
+            'Your parent account has been deactivated. Please contact your school administrator.',
+            null,
+            403
+          );
+        }
+      }
 
       // For students, always resolve the live active student_master record so cross-year
       // promotions (old id status=2 -> new id status=1) seamlessly remap the JWT without re-login.

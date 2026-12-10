@@ -3,7 +3,7 @@ const crypto = require('crypto');
 
 class DeviceTokenModel {
   /**
-   * Ensure user_device_tokens and notification_records support role = 'saas_admin'
+   * Ensure user_device_tokens supports role = 'saas_admin'
    */
   static async initTable() {
     try {
@@ -13,16 +13,37 @@ class DeviceTokenModel {
           "ALTER TABLE user_device_tokens MODIFY COLUMN role ENUM('student','parent','teacher','admin','staff','saas_admin','other') NOT NULL COMMENT 'User role'"
         );
       }
-
-      const [nrCols] = await pool.query("SHOW COLUMNS FROM notification_records LIKE 'recipient_role'");
-      if (nrCols[0] && !String(nrCols[0].Type).includes('saas_admin')) {
-        await pool.query(
-          "ALTER TABLE notification_records MODIFY COLUMN recipient_role ENUM('student','parent','teacher','staff','admin','saas_admin','other') DEFAULT 'other' COMMENT 'Recipient role'"
-        );
-      }
     } catch (err) {
       console.error('Error initializing deviceToken ENUM columns:', err.message);
     }
+  }
+
+  /**
+   * Expand logical user roles to the stored ENUM roles used in `user_device_tokens`.
+   * School staff, admins, and drivers authenticate via the Admin/Staff portal and
+   * are stored under 'admin' or 'staff'.
+   */
+  static expandRoleAliases(role) {
+    const normalized = String(role || '').toLowerCase().trim();
+    if (!normalized) return [];
+    if (['admin', 'staff', 'user', 'driver'].includes(normalized)) {
+      return ['admin', 'staff'];
+    }
+    return [normalized];
+  }
+
+  /**
+   * Prune revoked/expired device tokens older than `olderThanDays` to prevent table bloat.
+   */
+  static async pruneInactiveTokens(olderThanDays = 30) {
+    const days = Math.max(1, Number(olderThanDays) || 30);
+    const [result] = await pool.query(
+      `DELETE FROM user_device_tokens
+       WHERE is_active = 0
+         AND updated_at < DATE_SUB(NOW(), INTERVAL ? DAY)`,
+      [days]
+    );
+    return { deletedRows: result.affectedRows || 0 };
   }
 
   /**
@@ -107,7 +128,7 @@ class DeviceTokenModel {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
       ON DUPLICATE KEY UPDATE
         school_id = VALUES(school_id),
-        branch_id = COALESCE(VALUES(branch_id), branch_id),
+        branch_id = VALUES(branch_id),
         device_type = VALUES(device_type),
         token = VALUES(token),
         device_name = COALESCE(VALUES(device_name), device_name),
@@ -164,15 +185,20 @@ class DeviceTokenModel {
    * Fetch all active device tokens for a specific user
    */
   static async getActiveTokensForUser(userId, role, schoolId = null) {
-    const normalizedRole = String(role || '').toLowerCase();
-    const isStaffOrAdmin = ['admin', 'staff', 'user'].includes(normalizedRole);
+    const resolvedRoles = this.expandRoleAliases(role);
+    if (resolvedRoles.length === 0) return [];
+
+    const roleClause =
+      resolvedRoles.length === 1
+        ? 'role = ?'
+        : `role IN (${resolvedRoles.map(() => '?').join(', ')})`;
 
     let query = `
       SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
       FROM user_device_tokens
-      WHERE user_id = ? AND ${isStaffOrAdmin ? "role IN ('admin', 'staff')" : 'role = ?'} AND is_active = 1
+      WHERE user_id = ? AND ${roleClause} AND is_active = 1
     `;
-    const params = isStaffOrAdmin ? [userId] : [userId, normalizedRole];
+    const params = [userId, ...resolvedRoles];
 
     if (schoolId !== null && schoolId !== undefined) {
       query += ` AND school_id = ?`;
@@ -260,7 +286,9 @@ class DeviceTokenModel {
 
     const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
     if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL OR role = 'admin')`;
+      // Super Admins have branch_id IS NULL so they receive all branch notifications,
+      // while branch-restricted admins only receive notifications for their own branch.
+      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
       params.push(parsedBranchId);
     }
 
@@ -276,11 +304,11 @@ class DeviceTokenModel {
 
     const roleMap = {};
     for (const r of recipients) {
-      const role = String(r.role).toLowerCase();
       const id = Number(r.id);
-      if (role && id) {
-        if (!roleMap[role]) roleMap[role] = new Set();
-        roleMap[role].add(id);
+      if (!id) continue;
+      for (const mappedRole of this.expandRoleAliases(r.role)) {
+        if (!roleMap[mappedRole]) roleMap[mappedRole] = new Set();
+        roleMap[mappedRole].add(id);
       }
     }
 
@@ -307,7 +335,7 @@ class DeviceTokenModel {
 
     const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
     if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL OR role = 'admin')`;
+      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
       params.push(parsedBranchId);
     }
 

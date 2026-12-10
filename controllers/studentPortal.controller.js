@@ -3,6 +3,7 @@ const ParentModel = require('../models/parent.model');
 const AcademicModel = require('../models/academic.model');
 const AnnouncementModel = require('../models/announcement.model');
 const { pool } = require('../config/db.config');
+const { isNoticeVisibleToStudent } = require('../utils/noticeAudience.util');
 
 /**
  * Helper to check if an assignment deadline has passed
@@ -185,48 +186,9 @@ class StudentPortalController {
       let notices = [];
       try {
         const allNotices = await AnnouncementModel.getAllNotices(schoolId, branchId, true);
-        const filteredNotices = (allNotices || []).filter((n) => {
-          if (Number(n.status ?? 1) !== 1) return false;
-          const type = n.target_type || 'all';
-
-          if (type === 'class_section') {
-            const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-            const isTargetedRole = roles.length === 0 || roles.includes('student');
-            if (!isTargetedRole) return false;
-
-            const noticeClasses = (n.target_classes || []).map(Number);
-            const noticeSections = (n.target_sections || []).map(Number);
-
-            if (noticeClasses.length > 0 && (!classId || !noticeClasses.includes(Number(classId)))) {
-              return false;
-            }
-            if (noticeSections.length > 0 && (!sectionId || !noticeSections.includes(Number(sectionId)))) {
-              return false;
-            }
-            return true;
-          }
-
-          if (type === 'specific_users') {
-            return (n.target_user_ids || []).some((u) => {
-              if (typeof u === 'object' && u !== null) {
-                const uRole = String(u.role || '').toLowerCase();
-                return Number(u.id) === Number(studentId) && (!uRole || uRole === 'student');
-              }
-              return false;
-            });
-          }
-
-          const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-          const msgTo = (n.message_to || []).map((m) => String(m).toLowerCase());
-          if (roles.length === 0 && msgTo.length === 0) return true;
-          return (
-            roles.includes('student') ||
-            roles.includes('all') ||
-            msgTo.includes('student') ||
-            msgTo.includes('1') ||
-            msgTo.includes('all')
-          );
-        });
+        const filteredNotices = (allNotices || []).filter((n) =>
+          isNoticeVisibleToStudent(n, { studentId, classId, sectionId })
+        );
 
         notices = filteredNotices.slice(0, 5);
       } catch (e) {
@@ -792,53 +754,13 @@ class StudentPortalController {
 
       const allNotices = await AnnouncementModel.getAllNotices(schoolId, branchId, true);
 
-      const filtered = (allNotices || []).filter((n) => {
-        if (Number(n.status ?? 1) !== 1) return false;
-        const type = n.target_type || 'all';
-
-        if (type === 'class_section') {
-          const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-          const isTargetedRole = roles.length === 0 || roles.includes('student');
-          if (!isTargetedRole) return false;
-
-          const noticeClasses = (n.target_classes || []).map(Number);
-          const noticeSections = (n.target_sections || []).map(Number);
-
-          // If classes specified, must match student's class
-          if (noticeClasses.length > 0 && (!studentClass || !noticeClasses.includes(studentClass))) {
-            return false;
-          }
-
-          // If sections specified, must match student's section
-          if (noticeSections.length > 0 && (!studentSection || !noticeSections.includes(studentSection))) {
-            return false;
-          }
-
-          return true;
-        }
-
-        if (type === 'specific_users') {
-          return (n.target_user_ids || []).some((u) => {
-            if (typeof u === 'object' && u !== null) {
-              const uRole = String(u.role || '').toLowerCase();
-              return Number(u.id) === Number(studentId) && (!uRole || uRole === 'student');
-            }
-            return false;
-          });
-        }
-
-        // Default: 'all' / School-Wide
-        const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-        const msgTo = (n.message_to || []).map((m) => String(m).toLowerCase());
-        if (roles.length === 0 && msgTo.length === 0) return true;
-        return (
-          roles.includes('student') ||
-          roles.includes('all') ||
-          msgTo.includes('student') ||
-          msgTo.includes('1') ||
-          msgTo.includes('all')
-        );
-      });
+      const filtered = (allNotices || []).filter((n) =>
+        isNoticeVisibleToStudent(n, {
+          studentId,
+          classId: studentClass,
+          sectionId: studentSection,
+        })
+      );
 
       if (hasPaginationParams(req.query)) {
         const q = String(req.query.search || '').trim().toLowerCase();

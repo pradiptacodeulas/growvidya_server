@@ -41,10 +41,10 @@ class AdminUserModel {
     return rows[0] || null;
   }
 
-  static async findByLoginIdentifier(identifier) {
+  static async findAllByLoginIdentifier(identifier, schoolFilter = null) {
     const cleanIdent = String(identifier || '').trim();
-    if (!cleanIdent) return null;
-    const sql = `
+    if (!cleanIdent) return [];
+    let sql = `
       SELECT 
         u.id, 
         u.staff_code,
@@ -53,6 +53,7 @@ class AdminUserModel {
         bm.branch_name,
         bm.branch_code,
         sm.school_name,
+        sm.school_code,
         sm.school_logo,
         sm.registration_type,
         sm.status AS school_status,
@@ -74,10 +75,25 @@ class AdminUserModel {
       LEFT JOIN school_master sm ON u.school_id = sm.id
       LEFT JOIN branch_master bm ON u.branch_id = bm.id
       WHERE u.email = ? AND u.status != 4
-      ORDER BY CASE WHEN u.status = 1 THEN 0 ELSE 1 END, u.id ASC
-      LIMIT 1
     `;
-    const [rows] = await pool.execute(sql, [cleanIdent]);
+    const params = [cleanIdent];
+    if (schoolFilter) {
+      const numericId = Number(schoolFilter);
+      if (Number.isInteger(numericId) && numericId > 0) {
+        sql += ` AND u.school_id = ?`;
+        params.push(numericId);
+      } else {
+        sql += ` AND UPPER(sm.school_code) = ?`;
+        params.push(String(schoolFilter).trim().toUpperCase());
+      }
+    }
+    sql += ` ORDER BY CASE WHEN u.status = 1 THEN 0 ELSE 1 END, u.id ASC LIMIT 10`;
+    const [rows] = await pool.execute(sql, params);
+    return rows || [];
+  }
+
+  static async findByLoginIdentifier(identifier) {
+    const rows = await this.findAllByLoginIdentifier(identifier);
     return rows[0] || null;
   }
 

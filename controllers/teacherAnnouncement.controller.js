@@ -1,4 +1,8 @@
 const AnnouncementModel = require('../models/announcement.model');
+const {
+  getTeacherClassSectionScope,
+  isNoticeVisibleToTeacher,
+} = require('../utils/noticeAudience.util');
 
 const getTeacherSchoolId = (req) => {
   const schoolId = req.user?.schoolId || req.user?.school_id;
@@ -16,59 +20,21 @@ exports.getTeacherNotices = async (req, res) => {
     const schoolId = getTeacherSchoolId(req);
     const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
     const teacherId = Number(req.user?.teacherId || req.user?.userId || req.user?.id);
-    const { pool } = require('../config/db.config');
 
-    // 1. Fetch teacher's assigned classes
-    let assignQuery = `SELECT DISTINCT class_id FROM teacher_class_assign 
-       WHERE teacher_id = ? AND school_id = ? AND (status = 1 OR status IS NULL)`;
-    const assignParams = [teacherId, schoolId];
-    if (branchId) {
-      assignQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      assignParams.push(Number(branchId));
-    }
-    const [assignedRows] = await pool.query(assignQuery, assignParams).catch(() => [[]]);
-    const assignedClassIds = new Set((assignedRows || []).map((r) => Number(r.class_id)));
+    // 1. Fetch teacher's assigned classes & sections from BOTH teacher_class_assign and teacher_master
+    const teacherScope = await getTeacherClassSectionScope(schoolId, branchId, teacherId);
 
-    // 2. Fetch active school notices
+    // 2. Fetch active (status = 1) school notices (excludes Draft=2 and Scheduled=3)
     const allNotices = await AnnouncementModel.getAllNotices(schoolId, branchId, true);
 
-    // 3. Filter notices relevant to this teacher
-    const teacherNotices = allNotices.filter((n) => {
-      if (Number(n.status ?? 1) !== 1) return false;
-      const type = n.target_type || 'all';
-
-      if (type === 'class_section') {
-        const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-        const isTeacherTargeted = roles.length === 0 || roles.includes('teacher');
-        if (!isTeacherTargeted) return false;
-
-        const noticeClasses = (n.target_classes || []).map(Number);
-        if (noticeClasses.length === 0) return true;
-        return noticeClasses.some((cid) => assignedClassIds.has(cid));
-      }
-
-      if (type === 'specific_users') {
-        return (n.target_user_ids || []).some((u) => {
-          if (typeof u === 'object' && u !== null) {
-            const uRole = String(u.role || '').toLowerCase();
-            return Number(u.id) === teacherId && (!uRole || uRole === 'teacher');
-          }
-          return false;
-        });
-      }
-
-      // Default: 'all' / Branch-Wide
-      const roles = (n.target_roles || []).map((r) => String(r).toLowerCase());
-      const msgTo = (n.message_to || []).map((m) => String(m).toLowerCase());
-      if (roles.length === 0 && msgTo.length === 0) return true;
-      return (
-        roles.includes('teacher') ||
-        roles.includes('all') ||
-        msgTo.includes('teacher') ||
-        msgTo.includes('3') ||
-        msgTo.includes('all')
-      );
-    });
+    // 3. Filter notices strictly relevant to this teacher
+    const teacherNotices = allNotices.filter((n) =>
+      isNoticeVisibleToTeacher(n, {
+        teacherId,
+        assignedClassIds: teacherScope.assignedClassIds,
+        assignedClassSections: teacherScope.assignedClassSections,
+      })
+    );
 
     const summary = {
       totalNotices: teacherNotices.length,
@@ -133,11 +99,24 @@ exports.getTeacherNoticeById = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
     const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const teacherId = Number(req.user?.teacherId || req.user?.userId || req.user?.id);
     const { id } = req.params;
     const notice = await AnnouncementModel.getNoticeById(id, schoolId, branchId);
     if (!notice || Number(notice.status ?? 1) !== 1) {
       return res.status(404).json({ success: false, message: 'Notice not found' });
     }
+
+    // Enforce audience eligibility so teachers cannot access private or other-role notices by ID
+    const teacherScope = await getTeacherClassSectionScope(schoolId, branchId, teacherId);
+    const canView = isNoticeVisibleToTeacher(notice, {
+      teacherId,
+      assignedClassIds: teacherScope.assignedClassIds,
+      assignedClassSections: teacherScope.assignedClassSections,
+    });
+    if (!canView) {
+      return res.status(404).json({ success: false, message: 'Notice not found' });
+    }
+
     return res.status(200).json({ success: true, data: notice });
   } catch (err) {
     console.error('Error in getTeacherNoticeById:', err);

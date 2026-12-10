@@ -1,10 +1,11 @@
 const TeacherModel = require('../models/teacher.model');
-const { comparePassword, hashPassword } = require('../utils/password.util');
+const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
 const { generateToken } = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 
 class TeacherAuthController {
   /**
@@ -90,28 +91,60 @@ class TeacherAuthController {
       }
 
       const cleanIdent = String(emailOrIdentifier).trim();
-      const teacher = await TeacherModel.findByLoginIdentifier(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await TeacherModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
 
-      if (!teacher || Number(teacher.status) === 4) {
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. Teacher account not found.', null, 401);
       }
 
-      if (!TeacherAuthController._isTeacherActive(teacher)) {
+      const matchedActive = [];
+      let matchedInactive = null;
+      for (const candidate of candidates) {
+        if (candidate.password && (await comparePassword(password, candidate.password))) {
+          if (TeacherAuthController._isTeacherActive(candidate)) {
+            matchedActive.push(candidate);
+          } else if (!matchedInactive) {
+            matchedInactive = candidate;
+          }
+        }
+      }
+
+      if (matchedActive.length > 1) {
         return ApiResponse.error(
           res,
-          'Your account is currently inactive. Please contact the school administrator.',
-          null,
-          403
+          'Multiple teacher accounts match this ID/email across schools. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: matchedActive.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
         );
       }
 
-      let isPasswordValid = false;
-      if (teacher.password) {
-        isPasswordValid = await comparePassword(password, teacher.password);
+      if (matchedActive.length === 0) {
+        if (matchedInactive || (candidates.length === 1 && !TeacherAuthController._isTeacherActive(candidates[0]))) {
+          return ApiResponse.error(
+            res,
+            'Your account is currently inactive. Please contact the school administrator.',
+            null,
+            403
+          );
+        }
+        return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
       }
 
-      if (!isPasswordValid) {
-        return ApiResponse.error(res, 'Invalid credentials. Incorrect password.', null, 401);
+      const teacher = matchedActive[0];
+      if (isLegacyMd5Hash(teacher.password)) {
+        hashPassword(password)
+          .then((bcryptHash) =>
+            pool.query('UPDATE teacher_master SET password = ? WHERE id = ?', [bcryptHash, teacher.id])
+          )
+          .catch(() => {});
       }
 
       return await TeacherAuthController._issueSession(teacher, res, 'Teacher authentication successful.');
@@ -132,11 +165,28 @@ class TeacherAuthController {
       }
 
       const cleanIdent = String(emailOrIdentifier).trim();
-      const teacher = await TeacherModel.findByLoginIdentifier(cleanIdent);
-
-      if (!teacher || Number(teacher.status) === 4) {
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await TeacherModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'Teacher account not found with this Email or Teacher ID.', null, 404);
       }
+      const activeCandidates = candidates.filter((c) => TeacherAuthController._isTeacherActive(c));
+      if (activeCandidates.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple teacher accounts match this ID/email across schools. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: activeCandidates.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+      const teacher = activeCandidates[0] || candidates[0];
 
       if (!TeacherAuthController._isTeacherActive(teacher)) {
         return ApiResponse.error(
@@ -160,7 +210,7 @@ class TeacherAuthController {
       const passcode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('teacher_master', teacher.id, passcode, expiresInMinutes);
+      await PasscodeService.storePasscode('teacher_master', teacher.id, passcode, expiresInMinutes, 'login');
       const teacherName = [teacher.first_name, teacher.last_name].filter(Boolean).join(' ');
 
       try {
@@ -223,7 +273,7 @@ class TeacherAuthController {
         );
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('teacher_master', teacher.id, passcode);
+      const verifyResult = await PasscodeService.verifyPasscode('teacher_master', teacher.id, passcode, 'login');
 
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
@@ -274,7 +324,7 @@ class TeacherAuthController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('teacher_master', teacher.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('teacher_master', teacher.id, otpCode, expiresInMinutes, 'forgot_password');
       const teacherName = [teacher.first_name, teacher.last_name].filter(Boolean).join(' ');
 
       try {
@@ -327,7 +377,7 @@ class TeacherAuthController {
         return ApiResponse.error(res, 'Teacher account not found or inactive.', null, 404);
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('teacher_master', teacher.id, otpCode);
+      const verifyResult = await PasscodeService.verifyPasscode('teacher_master', teacher.id, otpCode, 'forgot_password');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
@@ -378,6 +428,8 @@ class TeacherAuthController {
         'UPDATE teacher_master SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ? AND status != 4',
         [hashedPwd, teacherId]
       );
+      PasscodeService.consumePasswordResetToken(tokenVerify.payload);
+      SessionRevocationService.revokeUserSessions('TeacherPortal', teacherId);
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -606,7 +658,7 @@ class TeacherAuthController {
       }
 
       const otpCode = PasscodeService.generatePasscode();
-      await PasscodeService.storePasscode('teacher_master', teacherId, otpCode, 10);
+      await PasscodeService.storePasscode('teacher_master', teacherId, otpCode, 10, 'change_password');
 
       const fullName =
         [existingTeacher.first_name, existingTeacher.last_name].filter(Boolean).join(' ').trim() ||
@@ -915,7 +967,7 @@ class TeacherAuthController {
           return ApiResponse.error(res, 'Current password is incorrect.', null, 400);
         }
 
-        const verification = await PasscodeService.verifyPasscode('teacher_master', teacherId, otp);
+        const verification = await PasscodeService.verifyPasscode('teacher_master', teacherId, otp, 'change_password');
         if (!verification.valid) {
           return ApiResponse.error(res, verification.message || verification.reason || 'Invalid or expired OTP.', null, 400);
         }

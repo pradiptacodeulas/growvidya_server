@@ -187,10 +187,8 @@ class AttendanceModel {
         sa.id AS attendance_id,
         sa.attendance,
         CASE 
-          WHEN sa.attendance = 1 THEN 'Present'
-          WHEN sa.attendance = 2 THEN 'Late'
+          WHEN sa.attendance IN (1, 2, 3) THEN 'Present'
           WHEN sa.attendance = 0 THEN 'Absent'
-          WHEN sa.attendance = 3 THEN 'Halfday'
           ELSE 'Not Marked'
         END AS attendance_status_label,
         sa.notes,
@@ -378,7 +376,8 @@ class AttendanceModel {
 
     for (const record of attendanceRecords) {
       const studentId = record.student_id;
-      const attendance = record.attendance !== undefined ? Number(record.attendance) : 1;
+      // Students strictly support Present (1) or Absent (0) only
+      const attendance = Number(record.attendance) === 0 ? 0 : 1;
       const notes = record.notes || '';
 
       // Resolve branch_id from student if not provided
@@ -392,19 +391,28 @@ class AttendanceModel {
 
       // Check existing record
       const [existing] = await pool.query(
-        `SELECT id FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`,
+        `SELECT id, attendance, notes, source FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`,
         [studentId, validDate, schoolId]
       );
 
       if (existing && existing.length > 0) {
+        const prev = existing[0];
+        const shouldSetAdminSource =
+          String(prev.source || '').toLowerCase() === 'system' ||
+          Number(prev.attendance) !== attendance ||
+          String(prev.notes || '') !== String(notes);
         await pool.query(
-          `UPDATE student_attendance SET attendance = ?, notes = ?, academic_year = ?, branch_id = COALESCE(?, branch_id) WHERE id = ?`,
-          [attendance, notes, academic_year || null, recBranchId, existing[0].id]
+          `UPDATE student_attendance
+           SET attendance = ?, notes = ?, academic_year = ?, status = 1,
+               source = ${shouldSetAdminSource ? "'admin'" : 'source'},
+               branch_id = COALESCE(?, branch_id)
+           WHERE id = ?`,
+          [attendance, notes, academic_year || null, recBranchId, prev.id]
         );
       } else {
         await pool.query(
-          `INSERT INTO student_attendance (school_id, branch_id, student_id, attendance, academic_year, notes, date, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+          `INSERT INTO student_attendance (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'admin')`,
           [schoolId, recBranchId, studentId, attendance, academic_year || null, notes, validDate]
         );
       }
@@ -857,19 +865,28 @@ class AttendanceModel {
       }
 
       const [existing] = await pool.query(
-        `SELECT id FROM user_master_attendance WHERE user_master_id = ? AND date = ? AND school_id = ?`,
+        `SELECT id, attendance, notes, source FROM user_master_attendance WHERE user_master_id = ? AND date = ? AND school_id = ?`,
         [userId, validDate, schoolId]
       );
 
       if (existing && existing.length > 0) {
+        const prev = existing[0];
+        const shouldSetAdminSource =
+          String(prev.source || '').toLowerCase() === 'system' ||
+          Number(prev.attendance) !== attendance ||
+          String(prev.notes || '') !== String(notes);
         await pool.query(
-          `UPDATE user_master_attendance SET attendance = ?, notes = ?, branch_id = COALESCE(?, branch_id) WHERE id = ?`,
-          [attendance, notes, recBranchId, existing[0].id]
+          `UPDATE user_master_attendance
+           SET attendance = ?, notes = ?, status = 1,
+               source = ${shouldSetAdminSource ? "'admin'" : 'source'},
+               branch_id = COALESCE(?, branch_id)
+           WHERE id = ?`,
+          [attendance, notes, recBranchId, prev.id]
         );
       } else {
         await pool.query(
-          `INSERT INTO user_master_attendance (school_id, branch_id, user_master_id, attendance, notes, date, status)
-           VALUES (?, ?, ?, ?, ?, ?, 1)`,
+          `INSERT INTO user_master_attendance (school_id, branch_id, user_master_id, attendance, notes, date, status, source)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 'admin')`,
           [schoolId, recBranchId, userId, attendance, notes, validDate]
         );
       }

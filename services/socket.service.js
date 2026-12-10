@@ -26,6 +26,10 @@ function getUserRoom(schoolId, role, userId) {
   return `school_${Number(schoolId)}_user_${String(role).toLowerCase()}_${Number(userId)}`;
 }
 
+function getRoleRoom(schoolId, role) {
+  return `school_${Number(schoolId)}_role_${String(role).toLowerCase()}`;
+}
+
 /**
  * Check if communication is allowed between two roles
  */
@@ -196,10 +200,12 @@ function initSocket(server, config = {}) {
   io.on('connection', (socket) => {
     const { userId, role, schoolId, branchId } = socket.user;
     const userRoom = getUserRoom(schoolId, role, userId);
+    const roleRoom = getRoleRoom(schoolId, role);
     const schoolRoom = `school_${schoolId}`;
     const userKey = `${role}_${userId}`;
 
     socket.join(userRoom);
+    socket.join(roleRoom);
     socket.join(schoolRoom);
 
     // Track online presence scoped strictly to this school
@@ -307,6 +313,8 @@ function initSocket(server, config = {}) {
           body: messagePreview,
           data: {
             type: 'chat',
+            messageId: savedMessage.id,
+            eventKey: `chat_msg_${savedMessage.id}`,
             senderId: userId,
             senderRole: role,
             senderName: savedMessage.sender_name,
@@ -485,6 +493,7 @@ module.exports = {
   initSocket,
   getIO,
   getUserRoom,
+  getRoleRoom,
   isUserOnline,
   isCommunicationAllowed,
 };

@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const SubscriptionAlertService = require('../services/subscriptionAlert.service');
+const DeviceTokenModel = require('../models/deviceToken.model');
 const { getTodayIST } = require('../constants/subscriptionModules.constant');
 
 const REMINDER_MILESTONES = [15, 7, 3, 1, 0];
@@ -52,6 +53,11 @@ class SubscriptionLifecycleJob {
          WHERE status = 'created'
            AND created_at < DATE_SUB(NOW(), INTERVAL 24 HOUR)`
       );
+
+      // 3b. Prune revoked/expired push device tokens older than 30 days
+      await DeviceTokenModel.pruneInactiveTokens(30).catch((pruneErr) => {
+        console.warn('[DeviceToken Prune Warning]:', pruneErr.message);
+      });
 
       // 4. Dispatch deduplicated expiry reminders if Super Admin enabled reminders
       const settings = await SubscriptionAlertService.getSettings();

@@ -1,11 +1,16 @@
 const { pool } = require('../config/db.config');
+const {
+  normalizeNoticeRoles,
+  mapRoleToLegacyMessageToCode,
+} = require('../utils/noticeAudience.util');
 
 const normalizeStatus = (status) => {
   if (status === undefined || status === null) return 1;
   const parsed = parseInt(status, 10);
   if (parsed === 4) return 4;
-  if (parsed === 2 || parsed === 0) return 2;
-  return 1;
+  if (parsed === 3) return 3; // Scheduled (future publish_on)
+  if (parsed === 2 || parsed === 0) return 2; // Inactive / Draft
+  return 1; // Active (Published)
 };
 
 const AnnouncementModel = {
@@ -40,6 +45,10 @@ const AnnouncementModel = {
 
     const messageMap = new Map();
     for (const m of allMessages || []) {
+      // Ignore corrupt legacy 0 rows caused when string role names were inserted into INT message_to
+      if (m.message_to === null || m.message_to === undefined || String(m.message_to).trim() === '0') {
+        continue;
+      }
       const list = messageMap.get(m.notice_id) || [];
       list.push(m.message_to);
       messageMap.set(m.notice_id, list);
@@ -60,11 +69,16 @@ const AnnouncementModel = {
     };
 
     for (const n of notices) {
-      n.message_to = messageMap.get(n.id) || [];
+      const legacyMsgTo = normalizeNoticeRoles(messageMap.get(n.id) || []);
+      const cleanTargetRoles = normalizeNoticeRoles(parseJson(n.target_roles));
+
+      // `notice.target_roles` (JSON) is the authoritative source of truth (supports dynamic custom staff roles).
+      // Fall back to clean non-zero legacy `notice_message` rows only for pre-JSON historical records.
+      n.target_roles = cleanTargetRoles.length > 0 ? cleanTargetRoles : legacyMsgTo;
+      n.message_to = n.target_roles;
       n.target_type = n.target_type || 'all';
       n.target_classes = parseJson(n.target_classes);
       n.target_sections = parseJson(n.target_sections);
-      n.target_roles = parseJson(n.target_roles);
       n.target_user_ids = parseJson(n.target_user_ids);
 
       n.target_class_names = n.target_classes.map(
@@ -137,6 +151,8 @@ const AnnouncementModel = {
       filterWhere += ` AND n.status = 1`;
     } else if (statusFilter === 2) {
       filterWhere += ` AND (n.status = 2 OR n.status = 0)`;
+    } else if (statusFilter === 3) {
+      filterWhere += ` AND n.status = 3`;
     }
 
     if (targetType) {
@@ -156,25 +172,49 @@ const AnnouncementModel = {
 
     if (recipient) {
       const roleCodeMap = {
-        student: '1',
-        parent: '2',
-        teacher: '3',
-        admin: '4',
-        'super admin': '5',
-        super_admin: '5',
-        staff: '6',
+        student: 1,
+        parent: 2,
+        teacher: 3,
+        admin: 4,
+        'super admin': 5,
+        super_admin: 5,
+        staff: 6,
       };
-      const mappedCode = roleCodeMap[recipient] || recipient;
-      const likeRole = `%${recipient}%`;
-      filterWhere += ` AND (
-        LOWER(COALESCE(n.target_roles, '')) LIKE ?
-        OR EXISTS (
-          SELECT 1 FROM notice_message nm
-          WHERE nm.notice_id = n.id
-            AND (LOWER(nm.message_to) = ? OR nm.message_to = ? OR LOWER(nm.message_to) LIKE ?)
-        )
-      )`;
-      filterParams.push(likeRole, recipient, mappedCode, likeRole);
+      const mappedCode = roleCodeMap[recipient] || null;
+
+      if (recipient === 'staff') {
+        // Match generic "Staff", "Admin", "Super Admin", legacy codes 4/5/6,
+        // or any dynamic custom role defined in role_master for this school.
+        filterWhere += ` AND (
+          LOWER(COALESCE(n.target_roles, '')) LIKE '%"staff"%'
+          OR LOWER(COALESCE(n.target_roles, '')) LIKE '%admin%'
+          OR EXISTS (
+            SELECT 1 FROM notice_message nm
+            WHERE nm.notice_id = n.id AND nm.message_to IN (4, 5, 6)
+          )
+          OR EXISTS (
+            SELECT 1 FROM role_master rm
+            WHERE rm.school_id = n.school_id
+              AND COALESCE(rm.status, 1) != 4
+              AND LOWER(COALESCE(n.target_roles, '')) LIKE CONCAT('%"', LOWER(TRIM(rm.role_name)), '"%')
+          )
+        )`;
+      } else {
+        const likeRole = `%"${recipient}"%`;
+        if (mappedCode) {
+          filterWhere += ` AND (
+            LOWER(COALESCE(n.target_roles, '')) LIKE ?
+            OR EXISTS (
+              SELECT 1 FROM notice_message nm
+              WHERE nm.notice_id = n.id AND nm.message_to = ?
+            )
+          )`;
+          filterParams.push(likeRole, mappedCode);
+        } else {
+          filterWhere += ` AND LOWER(COALESCE(n.target_roles, '')) LIKE ?`;
+          filterParams.push(likeRole);
+        }
+      }
     }
 
     if (startDate) {
@@ -198,6 +238,7 @@ const AnnouncementModel = {
           COUNT(*) AS totalNotices,
           SUM(CASE WHEN n.status = 1 THEN 1 ELSE 0 END) AS activeCount,
           SUM(CASE WHEN n.status = 2 OR n.status = 0 THEN 1 ELSE 0 END) AS inactiveCount,
+          SUM(CASE WHEN n.status = 3 THEN 1 ELSE 0 END) AS scheduledCount,
           SUM(CASE WHEN n.target_type = 'class_section' THEN 1 ELSE 0 END) AS classTargetedCount,
           SUM(CASE WHEN n.target_type = 'specific_users' THEN 1 ELSE 0 END) AS specificUsersCount,
           SUM(CASE WHEN n.target_type = 'all' OR n.target_type IS NULL OR n.target_type = '' THEN 1 ELSE 0 END) AS branchWideCount
@@ -225,6 +266,7 @@ const AnnouncementModel = {
       totalNotices: Number(rawSummary.totalNotices || 0),
       activeCount: Number(rawSummary.activeCount || 0),
       inactiveCount: Number(rawSummary.inactiveCount || 0),
+      scheduledCount: Number(rawSummary.scheduledCount || 0),
       classTargetedCount: Number(rawSummary.classTargetedCount || 0),
       specificUsersCount: Number(rawSummary.specificUsersCount || 0),
       branchWideCount: Number(rawSummary.branchWideCount || 0),
@@ -276,6 +318,22 @@ const AnnouncementModel = {
     target_user_ids = [],
   }) {
     const branchVal = branch_id !== undefined && branch_id !== null ? Number(branch_id) : null;
+    const normalizedType = ['all', 'class_section', 'specific_users'].includes(target_type)
+      ? target_type
+      : 'all';
+
+    // Clean inactive targeting fields so stale data from other UI tabs is never persisted
+    const cleanClasses = normalizedType === 'class_section' ? (target_classes || []).map(Number).filter(Boolean) : [];
+    const cleanSections = normalizedType === 'class_section' ? (target_sections || []).map(Number).filter(Boolean) : [];
+    const cleanUsers = normalizedType === 'specific_users' && Array.isArray(target_user_ids) ? target_user_ids : [];
+    const rawCombinedRoles =
+      Array.isArray(target_roles) && target_roles.length > 0
+        ? target_roles
+        : Array.isArray(message_to)
+        ? message_to
+        : [];
+    const cleanRoles = normalizedType === 'specific_users' ? [] : normalizeNoticeRoles(rawCombinedRoles);
+
     const [result] = await pool.query(
       `INSERT INTO notice (
         school_id, branch_id, title, notice_date, publish_on, message, status,
@@ -289,24 +347,25 @@ const AnnouncementModel = {
         publish_on || null,
         message || null,
         normalizeStatus(status),
-        target_type || 'all',
-        JSON.stringify(target_classes || []),
-        JSON.stringify(target_sections || []),
-        JSON.stringify(target_roles || []),
-        JSON.stringify(target_user_ids || []),
+        normalizedType,
+        JSON.stringify(cleanClasses),
+        JSON.stringify(cleanSections),
+        JSON.stringify(cleanRoles),
+        JSON.stringify(cleanUsers),
       ]
     );
     const noticeId = result.insertId;
 
-    if (Array.isArray(message_to) && message_to.length > 0) {
-      for (const recipient of message_to) {
-        if (recipient) {
-          await pool.query(
-            `INSERT INTO notice_message (branch_id, notice_id, message_to) VALUES (?, ?, ?)`,
-            [branchVal, noticeId, recipient]
-          );
-        }
-      }
+    // Write only valid legacy integer role codes (1..6) into notice_message.message_to (INT)
+    // so MySQL NEVER silently coerces string role names into 0.
+    const legacyCodes = Array.from(
+      new Set(cleanRoles.map((r) => mapRoleToLegacyMessageToCode(r)).filter(Boolean))
+    );
+    for (const code of legacyCodes) {
+      await pool.query(
+        `INSERT INTO notice_message (branch_id, notice_id, message_to) VALUES (?, ?, ?)`,
+        [branchVal, noticeId, code]
+      );
     }
     return noticeId;
   },
@@ -316,6 +375,7 @@ const AnnouncementModel = {
     schoolId,
     {
       branch_id,
+      update_branch = false,
       title,
       notice_date,
       publish_on,
@@ -331,8 +391,26 @@ const AnnouncementModel = {
     branchId = null
   ) {
     const branchVal = branch_id !== undefined && branch_id !== null ? Number(branch_id) : null;
+    const normalizedType = ['all', 'class_section', 'specific_users'].includes(target_type)
+      ? target_type
+      : 'all';
+
+    const cleanClasses = normalizedType === 'class_section' ? (target_classes || []).map(Number).filter(Boolean) : [];
+    const cleanSections = normalizedType === 'class_section' ? (target_sections || []).map(Number).filter(Boolean) : [];
+    const cleanUsers = normalizedType === 'specific_users' && Array.isArray(target_user_ids) ? target_user_ids : [];
+    const rawCombinedRoles =
+      Array.isArray(target_roles) && target_roles.length > 0
+        ? target_roles
+        : Array.isArray(message_to)
+        ? message_to
+        : [];
+    const cleanRoles = normalizedType === 'specific_users' ? [] : normalizeNoticeRoles(rawCombinedRoles);
+
+    // Allow explicit branch_id updates (including setting NULL for "All Campuses" on multi-branch schools)
+    const branchSetClause = update_branch ? 'branch_id = ?' : 'branch_id = COALESCE(?, branch_id)';
+
     let sql = `UPDATE notice 
-       SET branch_id = COALESCE(?, branch_id), title = ?, notice_date = ?, publish_on = ?, message = ?, status = ?,
+       SET ${branchSetClause}, title = ?, notice_date = ?, publish_on = ?, message = ?, status = ?,
            target_type = ?, target_classes = ?, target_sections = ?, target_roles = ?, target_user_ids = ?
        WHERE id = ? AND school_id = ?`;
     const params = [
@@ -342,38 +420,38 @@ const AnnouncementModel = {
       publish_on || null,
       message || null,
       normalizeStatus(status),
-      target_type || 'all',
-      JSON.stringify(target_classes || []),
-      JSON.stringify(target_sections || []),
-      JSON.stringify(target_roles || []),
-      JSON.stringify(target_user_ids || []),
+      normalizedType,
+      JSON.stringify(cleanClasses),
+      JSON.stringify(cleanSections),
+      JSON.stringify(cleanRoles),
+      JSON.stringify(cleanUsers),
       id,
       schoolId,
     ];
 
-    const effectiveBranchId = branchId || branchVal;
-    if (effectiveBranchId) {
+    // Scope WHERE clause to the caller's branch restriction (only non-superadmins have branchId forced)
+    if (branchId) {
       sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+      params.push(Number(branchId));
     }
 
     await pool.query(sql, params);
 
-    if (Array.isArray(message_to)) {
-      await pool.query(`DELETE FROM notice_message WHERE notice_id = ?`, [id]);
-      let msgBranchId = effectiveBranchId;
-      if (!msgBranchId) {
-        const [nRows] = await pool.query(`SELECT branch_id FROM notice WHERE id = ?`, [id]);
-        msgBranchId = nRows[0]?.branch_id || null;
-      }
-      for (const recipient of message_to) {
-        if (recipient) {
-          await pool.query(
-            `INSERT INTO notice_message (branch_id, notice_id, message_to) VALUES (?, ?, ?)`,
-            [msgBranchId ? Number(msgBranchId) : null, id, recipient]
-          );
-        }
-      }
+    await pool.query(`DELETE FROM notice_message WHERE notice_id = ?`, [id]);
+    let msgBranchId = update_branch ? branchVal : (branchId || branchVal);
+    if (!update_branch && !msgBranchId) {
+      const [nRows] = await pool.query(`SELECT branch_id FROM notice WHERE id = ?`, [id]);
+      msgBranchId = nRows[0]?.branch_id || null;
+    }
+
+    const legacyCodes = Array.from(
+      new Set(cleanRoles.map((r) => mapRoleToLegacyMessageToCode(r)).filter(Boolean))
+    );
+    for (const code of legacyCodes) {
+      await pool.query(
+        `INSERT INTO notice_message (branch_id, notice_id, message_to) VALUES (?, ?, ?)`,
+        [msgBranchId ? Number(msgBranchId) : null, id, code]
+      );
     }
     return true;
   },

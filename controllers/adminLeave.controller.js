@@ -1,8 +1,7 @@
 const LeaveModel = require('../models/leave.model');
 const AnnouncementModel = require('../models/announcement.model');
-const NotificationRecordModel = require('../models/notificationRecord.model');
 const PushNotificationService = require('../services/pushNotification.service');
-const { getIO } = require('../services/socket.service');
+const { getIO, getUserRoom } = require('../services/socket.service');
 const ApiResponse = require('../utils/api.response');
 
 const formatReadableDate = (ymd) => {
@@ -26,21 +25,18 @@ const formatReadableDate = (ymd) => {
 class AdminLeaveController {
   /**
    * Notify applicant when their leave application or individual leave date is Approved (2) or Rejected (3).
-   * - Always creates a targeted in-app Notice so the user sees it in their Notices feed upon reload.
-   * - If the school's Push Notification Quota allows it (balance > 0), dispatches a real-time
-   *   Push Notification + Socket.IO alert and debits the push wallet.
-   * - If Push Notification Quota is exhausted (balance <= 0), skips real-time push/socket delivery
-   *   so the user sees the notice when they reload the page.
+   * - Creates a targeted in-app Notice so the user sees it in their Notices feed upon reload.
+   * - Always dispatches a free real-time Push Notification + Socket.IO alert.
    */
   static async _notifyApplicantOnLeaveDecision(schoolId, decisionInfo, isSingleDate = false) {
     try {
       if (!decisionInfo || !decisionInfo.staff_id) {
-        return { noticeCreated: false, pushSent: false, quotaExhausted: false };
+        return { noticeCreated: false, pushSent: false };
       }
 
       const statusNum = Number(decisionInfo.status);
       if (statusNum !== 2 && statusNum !== 3) {
-        return { noticeCreated: false, pushSent: false, quotaExhausted: false };
+        return { noticeCreated: false, pushSent: false };
       }
 
       const isApproved = statusNum === 2;
@@ -101,23 +97,14 @@ class AdminLeaveController {
         console.error('[Leave Notice Creation Error]:', noticeErr.message);
       }
 
-      // 2. Check Push Notification Quota
-      const creditCheck = await NotificationRecordModel.checkWalletCredits(schoolId, 'push', 1);
-      if (!creditCheck.allowed || creditCheck.balance <= 0) {
-        return {
-          noticeCreated: Boolean(noticeId),
-          noticeId,
-          pushSent: false,
-          quotaExhausted: true,
-        };
-      }
-
       const targetUrl =
         recipientRole === 'teacher'
           ? '/teacher/leaves/my-leaves'
           : '/admin/leaves';
 
-      // 3. Quota allows -> Send real-time Push Notification (debits push wallet)
+      const eventKey = `leave_${decisionInfo.leaveId || noticeId || 'update'}_${statusNum}_${decisionInfo.date || 'all'}`;
+
+      // 2. Send free real-time Push Notification
       const pushRes = await PushNotificationService.sendToUser({
         school_id: schoolId,
         branch_id: branchId,
@@ -126,10 +113,10 @@ class AdminLeaveController {
         title,
         body: plainBody,
         category: 'leave',
-        billable: true,
         data: {
           type: 'leave',
           category: 'leave',
+          eventKey,
           leaveId: String(decisionInfo.leaveId || ''),
           noticeId: String(noticeId || ''),
           status: String(statusNum),
@@ -138,37 +125,14 @@ class AdminLeaveController {
         },
       });
 
-      // If user has no registered browser/mobile push token, log 1 billable push record for real-time socket alert
-      if (!pushRes?.sentCount || pushRes.sentCount === 0) {
-        await NotificationRecordModel.logPush({
-          school_id: schoolId,
-          branch_id: branchId,
-          recipient_device_token: `socket_${recipientRole}_${staffId}`,
-          recipient_device_type: 'web',
-          title,
-          message: plainBody,
-          payload: {
-            type: 'leave',
-            leaveId: decisionInfo.leaveId,
-            noticeId,
-            status: statusNum,
-          },
-          recipient_role: recipientRole,
-          recipient_id: staffId,
-          category: 'leave',
-          status: 'sent',
-          provider: 'webpush',
-          billable: true,
-        }).catch(() => {});
-      }
-
-      // 4. Emit real-time Socket.IO events so the open client tab updates immediately without reload
+      // 3. Emit real-time Socket.IO events to the tenant-scoped user room
       try {
         const io = getIO();
         if (io) {
           const eventPayload = {
             id: noticeId,
             noticeId,
+            eventKey,
             leaveId: decisionInfo.leaveId,
             title,
             message: plainBody,
@@ -183,13 +147,13 @@ class AdminLeaveController {
           };
 
           if (recipientRole === 'teacher') {
-            io.to(`user_teacher_${staffId}`).emit('new_notice', eventPayload);
-            io.to(`user_teacher_${staffId}`).emit('leave_status_updated', eventPayload);
+            const teacherRoom = getUserRoom(schoolId, 'teacher', staffId);
+            io.to(teacherRoom).emit('new_notice', eventPayload);
+            io.to(teacherRoom).emit('leave_status_updated', eventPayload);
           } else {
-            io.to(`user_admin_${staffId}`).emit('new_notice', eventPayload);
-            io.to(`user_admin_${staffId}`).emit('leave_status_updated', eventPayload);
-            io.to(`user_staff_${staffId}`).emit('new_notice', eventPayload);
-            io.to(`user_staff_${staffId}`).emit('leave_status_updated', eventPayload);
+            const adminRoom = getUserRoom(schoolId, 'admin', staffId);
+            io.to(adminRoom).emit('new_notice', eventPayload);
+            io.to(adminRoom).emit('leave_status_updated', eventPayload);
           }
         }
       } catch (socketErr) {
@@ -199,12 +163,11 @@ class AdminLeaveController {
       return {
         noticeCreated: Boolean(noticeId),
         noticeId,
-        pushSent: true,
-        quotaExhausted: false,
+        pushSent: Number(pushRes?.sentCount || 0) > 0,
       };
     } catch (err) {
       console.error('[Leave Decision Notification Error]:', err.message);
-      return { noticeCreated: false, pushSent: false, quotaExhausted: false };
+      return { noticeCreated: false, pushSent: false };
     }
   }
 

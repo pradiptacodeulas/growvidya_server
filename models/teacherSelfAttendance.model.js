@@ -26,20 +26,24 @@ class TeacherSelfAttendanceModel {
   }
 
   static async ensureBranchGeoColumns() {
-    const cols = await TeacherSelfAttendanceModel.getColumns('branch_master');
+    const [colRows] = await pool.query('SHOW COLUMNS FROM `branch_master`');
+    const colMap = new Map(colRows.map((c) => [c.Field, c]));
     const defs = [
       ['latitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
       ['longitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
       ['geo_address', 'VARCHAR(500) NULL DEFAULT NULL'],
       ['attendance_radius_m', 'INT(11) NOT NULL DEFAULT 150'],
       ['gps_max_accuracy_m', 'INT(11) NOT NULL DEFAULT 100'],
-      ['late_after', "TIME NOT NULL DEFAULT '09:30:00'"],
+      ['late_after', 'TIME NULL DEFAULT NULL'],
+      ['staff_late_after', 'TIME NULL DEFAULT NULL'],
       ['working_days', "VARCHAR(20) NOT NULL DEFAULT '1,2,3,4,5,6' COMMENT 'ISO days Mon=1..Sun=7'"],
       ['geo_attendance_enabled', "TINYINT(1) NOT NULL DEFAULT 0 COMMENT 'Teacher App geofence attendance'"],
     ];
     for (const [name, def] of defs) {
-      if (!cols.includes(name)) {
+      if (!colMap.has(name)) {
         await pool.query(`ALTER TABLE \`branch_master\` ADD COLUMN \`${name}\` ${def}`);
+      } else if ((name === 'late_after' || name === 'staff_late_after') && colMap.get(name)?.Null === 'NO') {
+        await pool.query(`ALTER TABLE \`branch_master\` MODIFY COLUMN \`${name}\` TIME NULL DEFAULT NULL`);
       }
     }
   }

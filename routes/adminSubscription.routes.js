@@ -31,7 +31,7 @@ const superAdminBillingGuard = (req, res, next) => {
 // Protect all subscription routes with JWT authentication
 router.use(authMiddleware);
 
-// Read endpoints needed by authenticated portal sessions (lockout state & notification credit display)
+// Read endpoints needed by authenticated portal sessions (lockout state & SMS credit display)
 router.get('/status', AdminSubscriptionController.getSubscriptionStatus);
 router.get('/notification-wallet', AdminSubscriptionController.getNotificationWallet);
 

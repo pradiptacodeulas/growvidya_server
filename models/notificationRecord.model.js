@@ -14,7 +14,7 @@ class NotificationRecordModel {
   }
 
   /**
-   * Dynamically resolve per-unit SMS & Push rates strictly from `notification_pricing_master`
+   * Dynamically resolve per-unit SMS rate strictly from `notification_pricing_master`
    */
   static async getDynamicRates() {
     const now = Date.now();
@@ -22,15 +22,15 @@ class NotificationRecordModel {
       return _cachedRates;
     }
 
-    const rates = { SMS: 0, PUSH: 0 };
+    const rates = { SMS: 0 };
     try {
       const [rows] = await pool.query(
-        'SELECT channel, unit_price FROM notification_pricing_master WHERE status = 1'
+        "SELECT channel, unit_price FROM notification_pricing_master WHERE status = 1 AND LOWER(channel) = 'sms'"
       );
       for (const r of rows) {
         const ch = String(r.channel || '').toUpperCase();
-        if (ch === 'SMS' || ch === 'PUSH') {
-          rates[ch] = parseFloat(r.unit_price) || 0;
+        if (ch === 'SMS') {
+          rates.SMS = parseFloat(r.unit_price) || 0;
         }
       }
       _cachedRates = rates;
@@ -41,37 +41,35 @@ class NotificationRecordModel {
   }
 
   /**
-   * Check whether a school's notification wallet has sufficient prepaid credits
+   * Check whether a school's SMS wallet has sufficient prepaid credits
    */
-  static async checkWalletCredits(schoolId, channel, requiredUnits = 1) {
+  static async checkWalletCredits(schoolId, channel = 'sms', requiredUnits = 1) {
     const parsedSchoolId = parseInt(schoolId, 10);
-    const ch = String(channel || '').toLowerCase();
+    const ch = String(channel || 'sms').toLowerCase();
     const units = Math.max(1, parseInt(requiredUnits, 10) || 1);
-    if (!parsedSchoolId || !['sms', 'push'].includes(ch)) {
+    if (!parsedSchoolId || ch !== 'sms') {
       return { allowed: true, balance: 0 };
     }
 
     const [rows] = await pool.query(
-      'SELECT sms_balance, push_balance FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
+      'SELECT sms_balance FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
       [parsedSchoolId]
     );
-    const balance = rows.length > 0
-      ? parseInt(ch === 'sms' ? rows[0].sms_balance : rows[0].push_balance, 10) || 0
-      : 0;
+    const balance = rows.length > 0 ? parseInt(rows[0].sms_balance, 10) || 0 : 0;
 
     return {
       allowed: balance >= units,
       balance,
       required: units,
-      channel: ch,
+      channel: 'sms',
     };
   }
 
   /**
-   * Atomically reserve push credits up-front using a single row-locked transaction.
-   * Caps reservation up to available push_balance (allowing partial batch delivery when low on credits).
+   * Atomically reserve SMS credits up-front using a single row-locked transaction.
+   * Caps reservation up to available sms_balance (concurrency-safe for bulk SMS dispatch).
    */
-  static async reservePushCredits({
+  static async reserveSmsCredits({
     schoolId,
     requestedUnits = 1,
     referenceNote = null,
@@ -83,7 +81,7 @@ class NotificationRecordModel {
     }
 
     const rates = await NotificationRecordModel.getDynamicRates();
-    const unitCost = parseFloat(rates.PUSH) || 0;
+    const unitCost = parseFloat(rates.SMS) || 0;
 
     const conn = await pool.getConnection();
     try {
@@ -99,7 +97,7 @@ class NotificationRecordModel {
       }
 
       const wallet = rows[0];
-      const currentBalance = parseInt(wallet.push_balance, 10) || 0;
+      const currentBalance = parseInt(wallet.sms_balance, 10) || 0;
       const reservedUnits = Math.min(currentBalance, reqUnits);
       if (reservedUnits <= 0) {
         await conn.commit();
@@ -115,7 +113,7 @@ class NotificationRecordModel {
       const balanceAfter = currentBalance - reservedUnits;
       await conn.query(
         `UPDATE school_notification_wallets
-         SET push_balance = ?, total_push_used = total_push_used + ?
+         SET sms_balance = ?, total_sms_used = total_sms_used + ?
          WHERE school_id = ?`,
         [balanceAfter, reservedUnits, parsedSchoolId]
       );
@@ -124,14 +122,14 @@ class NotificationRecordModel {
       await conn.query(
         `INSERT INTO school_notification_ledger
            (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, reference_note)
-         VALUES (?, 'push', 'debit', ?, ?, ?, ?, ?)`,
+         VALUES (?, 'sms', 'debit', ?, ?, ?, ?, ?)`,
         [
           parsedSchoolId,
           reservedUnits,
           balanceAfter,
           unitCost,
           totalAmt,
-          referenceNote || `Reserved ${reservedUnits} PUSH unit(s)`,
+          referenceNote || `Reserved ${reservedUnits} SMS unit(s)`,
         ]
       );
 
@@ -145,7 +143,7 @@ class NotificationRecordModel {
       };
     } catch (err) {
       await conn.rollback();
-      console.error('[NotificationRecordModel.reservePushCredits Error]:', err.message);
+      console.error('[NotificationRecordModel.reserveSmsCredits Error]:', err.message);
       return { allowed: false, reservedUnits: 0, balanceBefore: 0, balanceAfter: 0, unitCost };
     } finally {
       conn.release();
@@ -153,10 +151,10 @@ class NotificationRecordModel {
   }
 
   /**
-   * Atomically refund unused/failed reserved push credits back to `school_notification_wallets`
+   * Atomically refund unused/failed reserved SMS credits back to `school_notification_wallets`
    * and record an adjustment entry in `school_notification_ledger`.
    */
-  static async refundUnusedPushCredits({
+  static async refundUnusedSmsCredits({
     schoolId,
     refundUnits = 0,
     unitCost = null,
@@ -171,7 +169,7 @@ class NotificationRecordModel {
     const resolvedUnitCost =
       unitCost !== null && unitCost !== undefined
         ? parseFloat(unitCost) || 0
-        : parseFloat((await NotificationRecordModel.getDynamicRates()).PUSH) || 0;
+        : parseFloat((await NotificationRecordModel.getDynamicRates()).SMS) || 0;
 
     const conn = await pool.getConnection();
     try {
@@ -187,12 +185,12 @@ class NotificationRecordModel {
       }
 
       const wallet = rows[0];
-      const currentBalance = parseInt(wallet.push_balance, 10) || 0;
+      const currentBalance = parseInt(wallet.sms_balance, 10) || 0;
       const balanceAfter = currentBalance + unitsToRefund;
 
       await conn.query(
         `UPDATE school_notification_wallets
-         SET push_balance = ?, total_push_used = GREATEST(0, total_push_used - ?)
+         SET sms_balance = ?, total_sms_used = GREATEST(0, total_sms_used - ?)
          WHERE school_id = ?`,
         [balanceAfter, unitsToRefund, parsedSchoolId]
       );
@@ -201,14 +199,14 @@ class NotificationRecordModel {
       await conn.query(
         `INSERT INTO school_notification_ledger
            (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, reference_note)
-         VALUES (?, 'push', 'adjustment', ?, ?, ?, ?, ?)`,
+         VALUES (?, 'sms', 'adjustment', ?, ?, ?, ?, ?)`,
         [
           parsedSchoolId,
           unitsToRefund,
           balanceAfter,
           resolvedUnitCost,
           totalAmt,
-          referenceNote || `Refunded ${unitsToRefund} failed PUSH unit(s)`,
+          referenceNote || `Refunded ${unitsToRefund} failed SMS unit(s)`,
         ]
       );
 
@@ -216,7 +214,7 @@ class NotificationRecordModel {
       return { refunded: true, refundedUnits: unitsToRefund, balanceAfter };
     } catch (err) {
       await conn.rollback();
-      console.error('[NotificationRecordModel.refundUnusedPushCredits Error]:', err.message);
+      console.error('[NotificationRecordModel.refundUnusedSmsCredits Error]:', err.message);
       return { refunded: false, refundedUnits: 0 };
     } finally {
       conn.release();
@@ -224,19 +222,19 @@ class NotificationRecordModel {
   }
 
   /**
-   * Atomically debit sent notification units from `school_notification_wallets` and record in `school_notification_ledger`
+   * Atomically debit sent SMS units from `school_notification_wallets` and record in `school_notification_ledger`
    */
   static async debitWalletCredits({
     schoolId,
-    channel,
+    channel = 'sms',
     units = 1,
     unitCost = 0,
     referenceNote = null,
   }) {
     const parsedSchoolId = parseInt(schoolId, 10);
-    const ch = String(channel || '').toLowerCase();
+    const ch = String(channel || 'sms').toLowerCase();
     const deductUnits = Math.max(1, parseInt(units, 10) || 1);
-    if (!parsedSchoolId || !['sms', 'push'].includes(ch)) {
+    if (!parsedSchoolId || ch !== 'sms') {
       return { debited: false };
     }
 
@@ -254,7 +252,7 @@ class NotificationRecordModel {
       }
 
       const wallet = rows[0];
-      const currentBalance = parseInt(ch === 'sms' ? wallet.sms_balance : wallet.push_balance, 10) || 0;
+      const currentBalance = parseInt(wallet.sms_balance, 10) || 0;
       const actualDebit = Math.min(currentBalance, deductUnits);
       if (actualDebit <= 0) {
         await conn.commit();
@@ -262,35 +260,25 @@ class NotificationRecordModel {
       }
 
       const balanceAfter = currentBalance - actualDebit;
-      if (ch === 'sms') {
-        await conn.query(
-          `UPDATE school_notification_wallets
-           SET sms_balance = ?, total_sms_used = total_sms_used + ?
-           WHERE school_id = ?`,
-          [balanceAfter, actualDebit, parsedSchoolId]
-        );
-      } else {
-        await conn.query(
-          `UPDATE school_notification_wallets
-           SET push_balance = ?, total_push_used = total_push_used + ?
-           WHERE school_id = ?`,
-          [balanceAfter, actualDebit, parsedSchoolId]
-        );
-      }
+      await conn.query(
+        `UPDATE school_notification_wallets
+         SET sms_balance = ?, total_sms_used = total_sms_used + ?
+         WHERE school_id = ?`,
+        [balanceAfter, actualDebit, parsedSchoolId]
+      );
 
       const totalAmt = Math.round(actualDebit * (parseFloat(unitCost) || 0) * 10000) / 10000;
       await conn.query(
         `INSERT INTO school_notification_ledger
            (school_id, channel, entry_type, units, balance_after, unit_price, total_amount, reference_note)
-         VALUES (?, ?, 'debit', ?, ?, ?, ?, ?)`,
+         VALUES (?, 'sms', 'debit', ?, ?, ?, ?, ?)`,
         [
           parsedSchoolId,
-          ch,
           actualDebit,
           balanceAfter,
           parseFloat(unitCost) || 0,
           totalAmt,
-          referenceNote || `Sent ${actualDebit} ${ch.toUpperCase()} unit(s)`,
+          referenceNote || `Sent ${actualDebit} SMS unit(s)`,
         ]
       );
 
@@ -306,7 +294,7 @@ class NotificationRecordModel {
   }
 
   /**
-   * Log an SMS notification record (using dynamic rate from `notification_pricing_master` + atomic wallet deduction)
+   * Log an SMS notification record (using dynamic rate from `notification_pricing_master` + optional atomic wallet deduction)
    */
   static async logSms({
     school_id = null,
@@ -329,9 +317,15 @@ class NotificationRecordModel {
     sender_role = 'system',
     error_message = null,
     billable = true,
+    skipWalletDebit = false,
+    unitCostOverride = null,
   }) {
-    const rates = await NotificationRecordModel.getDynamicRates();
-    const unit_cost = billable ? rates.SMS : 0;
+    const rates = unitCostOverride === null ? await NotificationRecordModel.getDynamicRates() : null;
+    const unit_cost = billable
+      ? unitCostOverride !== null
+        ? parseFloat(unitCostOverride) || 0
+        : rates.SMS
+      : 0;
     const normalizedUnits = Math.max(1, parseInt(units_count, 10) || 1);
     const isBillable = Boolean(billable) && ['sent', 'delivered'].includes(status);
     const total_cost = isBillable ? unit_cost * normalizedUnits : 0.0000;
@@ -372,7 +366,7 @@ class NotificationRecordModel {
       sent_at,
     ]);
 
-    if (isBillable && school_id) {
+    if (isBillable && school_id && !skipWalletDebit) {
       await NotificationRecordModel.debitWalletCredits({
         schoolId: school_id,
         channel: 'sms',
@@ -386,165 +380,7 @@ class NotificationRecordModel {
   }
 
   /**
-   * Log a Push notification record (using dynamic rate from `notification_pricing_master` + atomic wallet deduction)
-   */
-  static async logPush({
-    school_id = null,
-    branch_id = null,
-    recipient_device_token = null,
-    recipient_device_type = 'all',
-    title,
-    message,
-    payload = null,
-    recipient_name = null,
-    recipient_role = 'other',
-    recipient_id = null,
-    category = 'general',
-    status = 'pending',
-    units_count = 1,
-    provider = 'fcm',
-    provider_message_id = null,
-    provider_response = null,
-    sender_id = null,
-    sender_role = 'system',
-    error_message = null,
-    billable = true,
-    skipWalletDebit = false,
-    unitCostOverride = null,
-  }) {
-    const rates = unitCostOverride === null ? await NotificationRecordModel.getDynamicRates() : null;
-    const unit_cost = billable
-      ? unitCostOverride !== null
-        ? parseFloat(unitCostOverride) || 0
-        : rates.PUSH
-      : 0;
-    const normalizedUnits = Math.max(1, parseInt(units_count, 10) || 1);
-    const isBillable = Boolean(billable) && ['sent', 'delivered'].includes(status);
-    const total_cost = isBillable ? unit_cost * normalizedUnits : 0.0000;
-    const sent_at = ['sent', 'delivered'].includes(status) ? new Date() : null;
-
-    const query = `
-      INSERT INTO notification_records (
-        school_id, branch_id, channel, category, title, message, payload,
-        recipient_role, recipient_id, recipient_name, recipient_device_token, recipient_device_type,
-        units_count, unit_cost, total_cost, currency, status,
-        provider, provider_message_id, provider_response, error_message,
-        sender_id, sender_role, sent_at
-      ) VALUES (?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?)
-    `;
-
-    const [result] = await pool.query(query, [
-      school_id,
-      branch_id,
-      category,
-      title,
-      message,
-      payload ? JSON.stringify(payload) : null,
-      recipient_role,
-      recipient_id,
-      recipient_name,
-      recipient_device_token,
-      recipient_device_type,
-      normalizedUnits,
-      unit_cost,
-      total_cost,
-      status,
-      provider,
-      provider_message_id,
-      provider_response ? JSON.stringify(provider_response) : null,
-      error_message,
-      sender_id,
-      sender_role,
-      sent_at,
-    ]);
-
-    if (isBillable && school_id && !skipWalletDebit) {
-      await NotificationRecordModel.debitWalletCredits({
-        schoolId: school_id,
-        channel: 'push',
-        units: normalizedUnits,
-        unitCost: unit_cost,
-        referenceNote: `Push #${result.insertId} (${category})`,
-      });
-    }
-
-    return { id: result.insertId, channel: 'push', unit_cost, total_cost, status };
-  }
-
-  /**
-   * Bulk-insert push notification records in chunks (used after atomic batch wallet reservation)
-   */
-  static async logPushBatch(records = [], { unitCostOverride = null } = {}) {
-    if (!Array.isArray(records) || records.length === 0) {
-      return { insertedCount: 0 };
-    }
-
-    const basePushRate =
-      unitCostOverride !== null && unitCostOverride !== undefined
-        ? parseFloat(unitCostOverride) || 0
-        : parseFloat((await NotificationRecordModel.getDynamicRates()).PUSH) || 0;
-
-    const CHUNK_SIZE = 250;
-    let insertedCount = 0;
-
-    for (let i = 0; i < records.length; i += CHUNK_SIZE) {
-      const chunk = records.slice(i, i + CHUNK_SIZE);
-      const values = [];
-      const placeholders = [];
-
-      for (const rec of chunk) {
-        const status = rec.status || 'pending';
-        const normalizedUnits = Math.max(1, parseInt(rec.units_count, 10) || 1);
-        const isBillable = Boolean(rec.billable) && ['sent', 'delivered'].includes(status);
-        const unitCost = isBillable ? basePushRate : 0;
-        const totalCost = isBillable ? unitCost * normalizedUnits : 0.0000;
-        const sentAt = ['sent', 'delivered'].includes(status) ? rec.sent_at || new Date() : null;
-
-        placeholders.push("(?, ?, 'push', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, ?, ?)");
-        values.push(
-          rec.school_id || null,
-          rec.branch_id || null,
-          rec.category || 'general',
-          rec.title || null,
-          rec.message || null,
-          rec.payload ? JSON.stringify(rec.payload) : null,
-          rec.recipient_role || 'other',
-          rec.recipient_id || null,
-          rec.recipient_name || null,
-          rec.recipient_device_token || null,
-          rec.recipient_device_type || 'all',
-          normalizedUnits,
-          unitCost,
-          totalCost,
-          status,
-          rec.provider || 'fcm',
-          rec.provider_message_id || null,
-          rec.provider_response ? JSON.stringify(rec.provider_response) : null,
-          rec.error_message || null,
-          rec.sender_id || null,
-          rec.sender_role || 'system',
-          sentAt
-        );
-      }
-
-      const [res] = await pool.query(
-        `INSERT INTO notification_records (
-          school_id, branch_id, channel, category, title, message, payload,
-          recipient_role, recipient_id, recipient_name, recipient_device_token, recipient_device_type,
-          units_count, unit_cost, total_cost, currency, status,
-          provider, provider_message_id, provider_response, error_message,
-          sender_id, sender_role, sent_at
-        ) VALUES ${placeholders.join(', ')}`,
-        values
-      );
-      insertedCount += Number(res?.affectedRows) || chunk.length;
-    }
-
-    return { insertedCount };
-  }
-
-  /**
-   * Update status of an existing record (e.g. from gateway webhook callback)
+   * Update status of an existing SMS record (e.g. from gateway webhook callback)
    */
   static async updateStatus(id, {
     status,
@@ -554,16 +390,16 @@ class NotificationRecordModel {
     delivered_at = null,
   }) {
     const existing = await this.getById(id);
-    const wasBillable = existing && ['sent', 'delivered'].includes(existing.status);
-    const becomesBillable = !wasBillable && ['sent', 'delivered'].includes(status);
+    const isSms = existing && String(existing.channel || '').toLowerCase() === 'sms';
+    const wasBillable = isSms && ['sent', 'delivered'].includes(existing.status);
+    const becomesBillable = isSms && !wasBillable && ['sent', 'delivered'].includes(status);
 
     const updates = ['status = ?'];
     const params = [status];
 
-    if (becomesBillable && existing) {
+    if (becomesBillable) {
       const rates = await NotificationRecordModel.getDynamicRates();
-      const chKey = String(existing.channel || '').toUpperCase();
-      const unitCost = rates[chKey] ?? (parseFloat(existing.unit_cost) || 0);
+      const unitCost = rates.SMS ?? (parseFloat(existing.unit_cost) || 0);
       const units = Math.max(1, parseInt(existing.units_count, 10) || 1);
       updates.push('unit_cost = ?', 'total_cost = ?', 'sent_at = COALESCE(sent_at, NOW())');
       params.push(unitCost, unitCost * units);
@@ -592,13 +428,12 @@ class NotificationRecordModel {
 
     if (becomesBillable && existing?.school_id) {
       const rates = await NotificationRecordModel.getDynamicRates();
-      const chKey = String(existing.channel || '').toUpperCase();
       await NotificationRecordModel.debitWalletCredits({
         schoolId: existing.school_id,
-        channel: existing.channel,
+        channel: 'sms',
         units: Math.max(1, parseInt(existing.units_count, 10) || 1),
-        unitCost: rates[chKey] || 0,
-        referenceNote: `Notification #${id} delivered`,
+        unitCost: rates.SMS || 0,
+        referenceNote: `SMS #${id} delivered`,
       });
     }
 
@@ -606,7 +441,7 @@ class NotificationRecordModel {
   }
 
   /**
-   * Get single notification record by ID
+   * Get single SMS notification record by ID
    */
   static async getById(id) {
     const [rows] = await pool.query('SELECT * FROM notification_records WHERE id = ?', [id]);
@@ -614,12 +449,11 @@ class NotificationRecordModel {
   }
 
   /**
-   * List records with filters and pagination
+   * List SMS records with filters and pagination
    */
   static async list({
     school_id = null,
     branch_id = null,
-    channel = null,
     category = null,
     status = null,
     recipient_role = null,
@@ -629,7 +463,7 @@ class NotificationRecordModel {
     page = 1,
     limit = 20,
   } = {}) {
-    const conditions = [];
+    const conditions = ["LOWER(channel) = 'sms'"];
     const params = [];
 
     if (school_id) {
@@ -639,10 +473,6 @@ class NotificationRecordModel {
     if (branch_id) {
       conditions.push('(branch_id = ? OR branch_id IS NULL)');
       params.push(parseInt(branch_id, 10));
-    }
-    if (channel && ['sms', 'push'].includes(channel.toLowerCase())) {
-      conditions.push('channel = ?');
-      params.push(channel.toLowerCase());
     }
     if (category) {
       conditions.push('category = ?');
@@ -670,7 +500,7 @@ class NotificationRecordModel {
       params.push(term, term, term, term);
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const where = `WHERE ${conditions.join(' AND ')}`;
     const offset = (Math.max(1, parseInt(page, 10)) - 1) * parseInt(limit, 10);
 
     const [countResult] = await pool.query(`SELECT COUNT(*) AS total FROM notification_records ${where}`, params);
@@ -694,10 +524,10 @@ class NotificationRecordModel {
   }
 
   /**
-   * Summary of costs and counts grouped by channel and status
+   * Summary of SMS costs and delivery counts
    */
   static async getCostSummary({ school_id = null, branch_id = null, start_date = null, end_date = null } = {}) {
-    const conditions = [];
+    const conditions = ["LOWER(channel) = 'sms'"];
     const params = [];
 
     if (school_id) {
@@ -717,11 +547,10 @@ class NotificationRecordModel {
       params.push(`${end_date} 23:59:59`);
     }
 
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const where = `WHERE ${conditions.join(' AND ')}`;
 
     const query = `
-      SELECT 
-        channel,
+      SELECT
         COUNT(*) AS total_records,
         SUM(CASE WHEN status IN ('sent', 'delivered') THEN 1 ELSE 0 END) AS total_sent,
         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS total_failed,
@@ -730,48 +559,29 @@ class NotificationRecordModel {
         COALESCE(SUM(total_cost), 0.0000) AS total_cost_inr
       FROM notification_records
       ${where}
-      GROUP BY channel
     `;
 
     const [rows] = await pool.query(query, params);
     const dynamicRates = await NotificationRecordModel.getDynamicRates();
+    const r = rows[0] || {};
 
-    let smsStats = { total_records: 0, total_sent: 0, total_failed: 0, total_pending: 0, billable_units: 0, total_cost_inr: 0.00 };
-    let pushStats = { total_records: 0, total_sent: 0, total_failed: 0, total_pending: 0, billable_units: 0, total_cost_inr: 0.00 };
-
-    for (const r of rows) {
-      if (r.channel === 'sms') {
-        smsStats = {
-          total_records: Number(r.total_records),
-          total_sent: Number(r.total_sent),
-          total_failed: Number(r.total_failed),
-          total_pending: Number(r.total_pending),
-          billable_units: Number(r.billable_units),
-          total_cost_inr: Number(r.total_cost_inr),
-        };
-      } else if (r.channel === 'push') {
-        pushStats = {
-          total_records: Number(r.total_records),
-          total_sent: Number(r.total_sent),
-          total_failed: Number(r.total_failed),
-          total_pending: Number(r.total_pending),
-          billable_units: Number(r.billable_units),
-          total_cost_inr: Number(r.total_cost_inr),
-        };
-      }
-    }
-
-    const overallTotalCost = Number((smsStats.total_cost_inr + pushStats.total_cost_inr).toFixed(4));
+    const smsStats = {
+      total_records: Number(r.total_records || 0),
+      total_sent: Number(r.total_sent || 0),
+      total_failed: Number(r.total_failed || 0),
+      total_pending: Number(r.total_pending || 0),
+      billable_units: Number(r.billable_units || 0),
+      total_cost_inr: Number(Number(r.total_cost_inr || 0).toFixed(4)),
+    };
 
     return {
       rates: dynamicRates,
       sms: smsStats,
-      push: pushStats,
       overall: {
-        total_records: smsStats.total_records + pushStats.total_records,
-        total_sent: smsStats.total_sent + pushStats.total_sent,
-        total_failed: smsStats.total_failed + pushStats.total_failed,
-        total_cost_inr: overallTotalCost,
+        total_records: smsStats.total_records,
+        total_sent: smsStats.total_sent,
+        total_failed: smsStats.total_failed,
+        total_cost_inr: smsStats.total_cost_inr,
         currency: 'INR',
       },
     };

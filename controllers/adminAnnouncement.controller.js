@@ -1,4 +1,13 @@
 const AnnouncementModel = require('../models/announcement.model');
+const PushNotificationService = require('../services/pushNotification.service');
+const { getIO, getUserRoom, getRoleRoom } = require('../services/socket.service');
+const { pool } = require('../config/db.config');
+const {
+  normalizeNoticeRoles,
+  formatPublishOnDateTime,
+  resolveEffectiveNoticeStatus,
+  resolveDynamicAnnouncementBranchId,
+} = require('../utils/noticeAudience.util');
 
 const getSchoolId = (req) => {
   const sId = req.user?.schoolId || req.user?.school_id;
@@ -10,24 +19,471 @@ const getSchoolId = (req) => {
   return Number(sId);
 };
 
+/**
+ * Determine whether the authenticated caller belongs to the Admin/Staff portal.
+ * Non-admin portals (Teacher, Parent, Student) must only ever see active (status = 1)
+ * public announcements when hitting shared GET endpoints.
+ */
+const isAdminPortalCaller = (req) => {
+  const portalType = String(req.user?.portalType || '');
+  const roleStr = String(req.user?.roleName || req.user?.role || '').toLowerCase();
+  if (portalType === 'TeacherPortal' || portalType === 'ParentPortal' || portalType === 'StudentPortal') {
+    return false;
+  }
+  if (['teacher', 'parent', 'student'].includes(roleStr)) {
+    return false;
+  }
+  return Boolean(
+    req.user?.isSuperAdmin ||
+    Number(req.user?.adminType ?? req.user?.admin_type) === 1 ||
+    Number(req.user?.adminType ?? req.user?.admin_type) === 2 ||
+    portalType === 'AdminPortal' ||
+    req.user?.roleId
+  );
+};
+
+const stripHtmlPreview = (raw, maxLen = 120) => {
+  const clean = raw
+    ? String(raw)
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : '';
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.substring(0, maxLen - 3)}...` : clean;
+};
+
+/**
+ * Shared notification dispatcher for newly published notices (both on create and when
+ * a previously inactive draft notice is activated via update).
+ */
+async function dispatchNoticeNotifications({
+  noticeId,
+  schoolId,
+  branchId,
+  title,
+  message,
+  notice_date,
+  publish_on,
+  message_to = [],
+  target_type = 'all',
+  target_classes = [],
+  target_sections = [],
+  target_roles = [],
+  target_user_ids = [],
+}) {
+  try {
+    const noticeTitle = `Notice: ${title.trim()}`;
+    const noticeBody = stripHtmlPreview(message, 120) || 'A new school notice has been published.';
+    const eventKey = `notice_${noticeId}`;
+
+    const pushPayloadData = {
+      type: 'notice',
+      noticeId,
+      eventKey,
+      url: '/admin/announcement/notice',
+    };
+
+    // Collect targeted recipients or role rooms so both Push Notification and real-time Socket.IO
+    // reach ONLY the intended audience (never leaking staff-only or private notices school-wide).
+    let socketTargetedRecipients = null;
+    let socketRoleRooms = null;
+
+    if (target_type === 'class_section') {
+      const classIds = (target_classes || []).map(Number).filter(Boolean);
+      const sectionIds = (target_sections || []).map(Number).filter(Boolean);
+      const rolesInClass = (target_roles || []).map((r) => String(r).toLowerCase());
+      const effectiveRoles = rolesInClass.length > 0 ? rolesInClass : ['student', 'parent', 'teacher'];
+
+      const targetedRecipients = [];
+
+      if (effectiveRoles.includes('student') && classIds.length > 0) {
+        let studentQuery = `SELECT id FROM student_master WHERE school_id = ? AND status = 1 AND class IN (${classIds.map(() => '?').join(',')})`;
+        const studentParams = [schoolId, ...classIds];
+        if (branchId) {
+          studentQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          studentParams.push(Number(branchId));
+        }
+        if (sectionIds.length > 0) {
+          studentQuery += ` AND section IN (${sectionIds.map(() => '?').join(',')})`;
+          studentParams.push(...sectionIds);
+        }
+        const [students] = await pool.query(studentQuery, studentParams);
+        for (const s of students) {
+          targetedRecipients.push({ id: Number(s.id), role: 'student' });
+        }
+      }
+
+      if (effectiveRoles.includes('parent') && classIds.length > 0) {
+        let parentQuery = `
+          SELECT DISTINCT sp.father_id, sp.mother_id, sp.guardian_id
+          FROM student_to_parent sp
+          JOIN student_master s ON sp.student_id = s.id
+          WHERE sp.school_id = ? AND sp.status = 1 AND s.status = 1 AND s.class IN (${classIds.map(() => '?').join(',')})
+        `;
+        const parentParams = [schoolId, ...classIds];
+        if (branchId) {
+          parentQuery += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+          parentParams.push(Number(branchId));
+        }
+        if (sectionIds.length > 0) {
+          parentQuery += ` AND s.section IN (${sectionIds.map(() => '?').join(',')})`;
+          parentParams.push(...sectionIds);
+        }
+        const [parentRows] = await pool.query(parentQuery, parentParams);
+        const parentIdSet = new Set();
+        for (const p of parentRows) {
+          if (p.father_id) parentIdSet.add(Number(p.father_id));
+          if (p.mother_id) parentIdSet.add(Number(p.mother_id));
+          if (p.guardian_id) parentIdSet.add(Number(p.guardian_id));
+        }
+        for (const pid of parentIdSet) {
+          targetedRecipients.push({ id: pid, role: 'parent' });
+        }
+      }
+
+      if (effectiveRoles.includes('teacher') && classIds.length > 0) {
+        const classPlaceholders = classIds.map(() => '?').join(',');
+        // 1. Subject teachers assigned in teacher_class_assign (respecting sectionIds when selected)
+        let assignQuery = `SELECT DISTINCT teacher_id FROM teacher_class_assign
+          WHERE school_id = ? AND (status = 1 OR status IS NULL) AND class_id IN (${classPlaceholders})`;
+        const assignParams = [schoolId, ...classIds];
+        if (branchId) {
+          assignQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          assignParams.push(Number(branchId));
+        }
+        if (sectionIds.length > 0) {
+          assignQuery += ` AND (section_id IN (${sectionIds.map(() => '?').join(',')}) OR section_id IS NULL)`;
+          assignParams.push(...sectionIds);
+        }
+
+        // 2. Class teachers assigned directly on teacher_master.class / section
+        let classTeacherQuery = `SELECT DISTINCT id AS teacher_id FROM teacher_master
+          WHERE school_id = ? AND status = 1 AND class IN (${classPlaceholders})`;
+        const classTeacherParams = [schoolId, ...classIds];
+        if (branchId) {
+          classTeacherQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          classTeacherParams.push(Number(branchId));
+        }
+        if (sectionIds.length > 0) {
+          classTeacherQuery += ` AND (section IN (${sectionIds.map(() => '?').join(',')}) OR section IS NULL)`;
+          classTeacherParams.push(...sectionIds);
+        }
+
+        const [[assignRows], [classTeacherRows]] = await Promise.all([
+          pool.query(assignQuery, assignParams).catch(() => [[]]),
+          pool.query(classTeacherQuery, classTeacherParams).catch(() => [[]]),
+        ]);
+
+        const teacherIdSet = new Set();
+        for (const t of [...(assignRows || []), ...(classTeacherRows || [])]) {
+          if (t.teacher_id) teacherIdSet.add(Number(t.teacher_id));
+        }
+        for (const tid of teacherIdSet) {
+          targetedRecipients.push({ id: tid, role: 'teacher' });
+        }
+      }
+
+      socketTargetedRecipients = targetedRecipients;
+
+      if (targetedRecipients.length > 0) {
+        PushNotificationService.sendToTargetedRecipients({
+          recipients: targetedRecipients,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: noticeTitle,
+          body: noticeBody,
+          data: pushPayloadData,
+          category: 'notice',
+        }).catch((pushErr) => console.warn('[Targeted Notice Push Error]:', pushErr?.message));
+      }
+    } else if (target_type === 'specific_users') {
+      const recipients = (target_user_ids || [])
+        .map((u) => {
+          if (typeof u === 'object' && u !== null) {
+            return { id: Number(u.id), role: String(u.role || 'teacher').toLowerCase() };
+          }
+          return { id: Number(u), role: 'teacher' };
+        })
+        .filter((u) => u.id);
+
+      socketTargetedRecipients = recipients;
+
+      if (recipients.length > 0) {
+        PushNotificationService.sendToTargetedRecipients({
+          recipients,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: noticeTitle,
+          body: noticeBody,
+          data: pushPayloadData,
+          category: 'notice',
+        }).catch((pushErr) => console.warn('[Specific Users Notice Push Error]:', pushErr?.message));
+      }
+    } else {
+      const rawRoles =
+        target_roles && target_roles.length > 0
+          ? target_roles
+          : Array.isArray(message_to)
+          ? message_to
+          : ['all'];
+
+      const normalizedRoles = normalizeNoticeRoles(rawRoles).map((r) => r.toLowerCase());
+
+      if (normalizedRoles.length === 0 || normalizedRoles.includes('all')) {
+        PushNotificationService.sendToRoles({
+          roles: null,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: noticeTitle,
+          body: noticeBody,
+          data: pushPayloadData,
+          category: 'notice',
+        }).catch((pushErr) => console.warn('[Notice Push Error]:', pushErr?.message));
+      } else {
+        const portalRoles = normalizedRoles.filter((r) => ['student', 'parent', 'teacher'].includes(r));
+        const customOrStaffRoles = normalizedRoles.filter((r) => !['student', 'parent', 'teacher'].includes(r));
+
+        socketRoleRooms = [];
+
+        if (portalRoles.length > 0) {
+          for (const pr of portalRoles) {
+            socketRoleRooms.push(getRoleRoom(schoolId, pr));
+          }
+          PushNotificationService.sendToRoles({
+            roles: portalRoles,
+            school_id: schoolId,
+            branch_id: branchId,
+            title: noticeTitle,
+            body: noticeBody,
+            data: pushPayloadData,
+            category: 'notice',
+          }).catch((pushErr) => console.warn('[Notice Portal Roles Push Error]:', pushErr?.message));
+        }
+
+        if (customOrStaffRoles.length > 0) {
+          if (customOrStaffRoles.includes('staff') || customOrStaffRoles.includes('admin')) {
+            socketRoleRooms.push(getRoleRoom(schoolId, 'admin'));
+            PushNotificationService.sendToRoles({
+              roles: ['admin', 'staff'],
+              school_id: schoolId,
+              branch_id: branchId,
+              title: noticeTitle,
+              body: noticeBody,
+              data: pushPayloadData,
+              category: 'notice',
+            }).catch((pushErr) => console.warn('[Notice Staff Push Error]:', pushErr?.message));
+          } else {
+            let userRoleQuery = `
+              SELECT DISTINCT u.id
+              FROM user_master u
+              LEFT JOIN role_master r ON u.role = r.id
+              WHERE u.school_id = ? AND (u.status = 1 OR u.status IS NULL)
+            `;
+            const userRoleParams = [schoolId];
+            if (branchId) {
+              userRoleQuery += ` AND (u.branch_id = ? OR u.branch_id IS NULL OR u.admin_type = 1)`;
+              userRoleParams.push(Number(branchId));
+            }
+
+            const rolePlaceholders = customOrStaffRoles.map(() => '?').join(',');
+            const includeSuperAdmin =
+              customOrStaffRoles.includes('super admin') || customOrStaffRoles.includes('super_admin');
+            userRoleQuery += ` AND (
+              LOWER(TRIM(COALESCE(r.role_name, ''))) IN (${rolePlaceholders})
+              OR CAST(u.role AS CHAR) IN (${rolePlaceholders})
+              ${includeSuperAdmin ? 'OR u.admin_type = 1' : ''}
+            )`;
+            userRoleParams.push(...customOrStaffRoles, ...customOrStaffRoles);
+
+            const [matchedUsers] = await pool.query(userRoleQuery, userRoleParams).catch(() => [[]]);
+            const staffRecipients = matchedUsers.map((u) => ({ id: Number(u.id), role: 'admin' }));
+            if (staffRecipients.length > 0) {
+              socketTargetedRecipients = staffRecipients;
+              PushNotificationService.sendToTargetedRecipients({
+                recipients: staffRecipients,
+                school_id: schoolId,
+                branch_id: branchId,
+                title: noticeTitle,
+                body: noticeBody,
+                data: pushPayloadData,
+                category: 'notice',
+              }).catch((pushErr) => console.warn('[Notice Dynamic Role Push Error]:', pushErr?.message));
+            }
+          }
+        }
+      }
+    }
+
+    // Real-time Socket.IO broadcast strictly scoped to the targeted users or role rooms
+    try {
+      const io = getIO();
+      if (io) {
+        const socketNotice = {
+          id: noticeId,
+          eventKey,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: title.trim(),
+          message,
+          notice_date,
+          publish_on,
+          target_type,
+          target_classes,
+          target_sections,
+          target_roles,
+        };
+        const emittedRooms = new Set();
+        const hasExplicitTargets =
+          Array.isArray(socketTargetedRecipients) || Array.isArray(socketRoleRooms);
+
+        if (hasExplicitTargets) {
+          if (Array.isArray(socketRoleRooms)) {
+            for (const room of socketRoleRooms) {
+              if (!emittedRooms.has(room)) {
+                emittedRooms.add(room);
+                io.to(room).emit('new_notice', socketNotice);
+              }
+            }
+          }
+          if (Array.isArray(socketTargetedRecipients)) {
+            for (const r of socketTargetedRecipients) {
+              const roomRole = ['staff', 'driver', 'user'].includes(String(r.role).toLowerCase()) ? 'admin' : r.role;
+              const room = getUserRoom(schoolId, roomRole, r.id);
+              if (!emittedRooms.has(room)) {
+                emittedRooms.add(room);
+                io.to(room).emit('new_notice', socketNotice);
+              }
+            }
+          }
+        } else {
+          // Truly school-wide / all-roles broadcast
+          io.to(`school_${schoolId}`).emit('new_notice', socketNotice);
+        }
+      }
+    } catch (socketErr) {
+      console.warn('[Notice Socket Broadcast Error]:', socketErr?.message);
+    }
+  } catch (err) {
+    console.warn('[dispatchNoticeNotifications Error]:', err?.message);
+  }
+}
+
+async function dispatchEventNotifications({ eventId, schoolId, branchId, title, from_date, to_date, details }) {
+  try {
+    const cleanDetails = stripHtmlPreview(details, 120);
+    const dateStr = from_date
+      ? to_date && to_date !== from_date
+        ? ` (${from_date} to ${to_date})`
+        : ` (${from_date})`
+      : '';
+    const eventBody = cleanDetails || `New school event scheduled${dateStr}.`;
+    const eventKey = `event_${eventId}`;
+
+    PushNotificationService.sendToRoles({
+      school_id: schoolId,
+      branch_id: branchId,
+      title: `Event: ${title.trim()}`,
+      body: eventBody,
+      data: {
+        type: 'event',
+        eventId,
+        eventKey,
+        url: '/admin/announcement/event',
+      },
+      category: 'event',
+    }).catch((pushErr) => console.warn('[Event Push Error]:', pushErr?.message));
+
+    try {
+      const io = getIO();
+      if (io) {
+        io.to(`school_${schoolId}`).emit('new_event', {
+          id: eventId,
+          eventKey,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: title.trim(),
+          from_date,
+          to_date,
+          details: details || null,
+        });
+      }
+    } catch (socketErr) {
+      console.warn('[Event Socket Broadcast Error]:', socketErr?.message);
+    }
+  } catch (err) {
+    console.warn('[dispatchEventNotifications Error]:', err?.message);
+  }
+}
+
+async function dispatchHolidayNotifications({ holidayId, schoolId, branchId, title, from_date, to_date, details }) {
+  try {
+    const cleanDetails = stripHtmlPreview(details, 120);
+    const dateStr = from_date
+      ? to_date && to_date !== from_date
+        ? ` (${from_date} to ${to_date})`
+        : ` (${from_date})`
+      : '';
+    const holidayBody = cleanDetails || `School holiday announced${dateStr}.`;
+    const eventKey = `holiday_${holidayId}`;
+
+    PushNotificationService.sendToRoles({
+      school_id: schoolId,
+      branch_id: branchId,
+      title: `Holiday: ${title.trim()}`,
+      body: holidayBody,
+      data: {
+        type: 'holiday',
+        holidayId,
+        eventKey,
+        url: '/admin/announcement/holiday',
+      },
+      category: 'holiday',
+    }).catch((pushErr) => console.warn('[Holiday Push Error]:', pushErr?.message));
+
+    try {
+      const io = getIO();
+      if (io) {
+        io.to(`school_${schoolId}`).emit('new_holiday', {
+          id: holidayId,
+          eventKey,
+          school_id: schoolId,
+          branch_id: branchId,
+          title: title.trim(),
+          from_date,
+          to_date,
+          details: details || null,
+        });
+      }
+    } catch (socketErr) {
+      console.warn('[Holiday Socket Broadcast Error]:', socketErr?.message);
+    }
+  } catch (err) {
+    console.warn('[dispatchHolidayNotifications Error]:', err?.message);
+  }
+}
+
 // ================= NOTICE CONTROLLERS =================
 exports.getAllNotices = async (req, res) => {
   try {
     const schoolId = getSchoolId(req);
     const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const isAdmin = isAdminPortalCaller(req);
+    const effectiveQuery = isAdmin ? req.query : { ...req.query, status: '1' };
 
     const hasPaginationOrFilter =
-      req.query.page !== undefined ||
-      req.query.limit !== undefined ||
-      req.query.search !== undefined ||
-      req.query.status !== undefined ||
-      req.query.target_type !== undefined ||
-      req.query.recipient !== undefined ||
-      req.query.start_date !== undefined ||
-      req.query.end_date !== undefined;
+      effectiveQuery.page !== undefined ||
+      effectiveQuery.limit !== undefined ||
+      effectiveQuery.search !== undefined ||
+      effectiveQuery.status !== undefined ||
+      effectiveQuery.target_type !== undefined ||
+      effectiveQuery.recipient !== undefined ||
+      effectiveQuery.start_date !== undefined ||
+      effectiveQuery.end_date !== undefined;
 
     if (hasPaginationOrFilter) {
-      const result = await AnnouncementModel.getNoticesPaginated(schoolId, branchId, req.query);
+      const result = await AnnouncementModel.getNoticesPaginated(schoolId, branchId, effectiveQuery);
       return res.status(200).json({
         success: true,
         data: result.notices,
@@ -37,7 +493,7 @@ exports.getAllNotices = async (req, res) => {
       });
     }
 
-    const notices = await AnnouncementModel.getAllNotices(schoolId, branchId);
+    const notices = await AnnouncementModel.getAllNotices(schoolId, branchId, !isAdmin);
     return res.status(200).json({ success: true, data: notices, notices });
   } catch (err) {
     console.error('Error in getAllNotices:', err);
@@ -51,7 +507,7 @@ exports.getNoticeById = async (req, res) => {
     const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
     const { id } = req.params;
     const notice = await AnnouncementModel.getNoticeById(id, schoolId, branchId);
-    if (!notice) {
+    if (!notice || (!isAdminPortalCaller(req) && Number(notice.status ?? 1) !== 1)) {
       return res.status(404).json({ success: false, message: 'Notice not found' });
     }
     return res.status(200).json({ success: true, data: notice });
@@ -64,7 +520,13 @@ exports.getNoticeById = async (req, res) => {
 exports.createNotice = async (req, res) => {
   try {
     const schoolId = getSchoolId(req);
-    const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+    const hasExplicitBodyBranch =
+      Object.prototype.hasOwnProperty.call(req.body, 'branch_id') ||
+      Object.prototype.hasOwnProperty.call(req.body, 'branchId');
+    const rawRequestedBranch = hasExplicitBodyBranch
+      ? (req.body.branch_id !== undefined ? req.body.branch_id : req.body.branchId)
+      : (req.branchId ?? req.user?.branch_id ?? req.user?.branchId ?? null);
+    const branchId = await resolveDynamicAnnouncementBranchId(schoolId, rawRequestedBranch);
 
     const {
       title,
@@ -84,9 +546,10 @@ exports.createNotice = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Notice title is required' });
     }
 
-    const formattedPublishOn = publish_on ? String(publish_on).replace('T', ' ').substring(0, 19) : null;
+    const formattedPublishOn = formatPublishOnDateTime(publish_on);
     const formattedNoticeDate = notice_date || (formattedPublishOn ? formattedPublishOn.split(' ')[0] : null);
-    const normalizedStatus = status !== undefined && (Number(status) === 2 || Number(status) === 0) ? 2 : 1;
+    // Active + future publish_on -> status 3 (Scheduled); Draft -> 2; Active now/past -> 1
+    const effectiveStatus = resolveEffectiveNoticeStatus(status, formattedPublishOn);
 
     const insertId = await AnnouncementModel.createNotice({
       school_id: schoolId,
@@ -96,7 +559,7 @@ exports.createNotice = async (req, res) => {
       publish_on: formattedPublishOn,
       message,
       message_to: Array.isArray(message_to) ? message_to : (message_to ? [message_to] : []),
-      status: normalizedStatus,
+      status: effectiveStatus,
       target_type,
       target_classes,
       target_sections,
@@ -104,262 +567,36 @@ exports.createNotice = async (req, res) => {
       target_user_ids,
     });
 
-    // Dispatch targeted push notification only when notice is Active (status === 1)
-    if (normalizedStatus === 1) try {
-      const PushNotificationService = require('../services/pushNotification.service');
-      const { pool } = require('../config/db.config');
-
-      const noticeTitle = `Notice: ${title.trim()}`;
-      const cleanMessageText = message
-        ? String(message)
-            .replace(/<[^>]*>/g, ' ')
-            .replace(/&nbsp;/gi, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-        : '';
-      const noticeBody = cleanMessageText
-        ? (cleanMessageText.length > 120 ? cleanMessageText.substring(0, 117) + '...' : cleanMessageText)
-        : 'A new school notice has been published.';
-
-      const pushPayloadData = {
-        type: 'notice',
+    // Dispatch targeted push & real-time socket notification immediately ONLY when Active (status === 1).
+    // Scheduled notices (status === 3) are published automatically by NoticeSchedulerJob at publish_on.
+    if (effectiveStatus === 1) {
+      await dispatchNoticeNotifications({
         noticeId: insertId,
-        url: '/admin/announcement/notice',
-      };
-
-      if (target_type === 'class_section') {
-        const classIds = (target_classes || []).map(Number).filter(Boolean);
-        const sectionIds = (target_sections || []).map(Number).filter(Boolean);
-        const rolesInClass = (target_roles || []).map((r) => String(r).toLowerCase());
-        const effectiveRoles = rolesInClass.length > 0 ? rolesInClass : ['student', 'parent', 'teacher'];
-
-        const targetedRecipients = [];
-
-        // 1. Resolve Students in target class & section
-        if (effectiveRoles.includes('student') && classIds.length > 0) {
-          let studentQuery = `SELECT id FROM student_master WHERE school_id = ? AND status = 1 AND class IN (${classIds.map(() => '?').join(',')})`;
-          const studentParams = [schoolId, ...classIds];
-          if (branchId) {
-            studentQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-            studentParams.push(Number(branchId));
-          }
-          if (sectionIds.length > 0) {
-            studentQuery += ` AND section IN (${sectionIds.map(() => '?').join(',')})`;
-            studentParams.push(...sectionIds);
-          }
-          const [students] = await pool.query(studentQuery, studentParams);
-          for (const s of students) {
-            targetedRecipients.push({ id: s.id, role: 'student' });
-          }
-        }
-
-        // 2. Resolve Parents of those students
-        if (effectiveRoles.includes('parent') && classIds.length > 0) {
-          let parentQuery = `
-            SELECT DISTINCT sp.father_id, sp.mother_id, sp.guardian_id 
-            FROM student_to_parent sp
-            JOIN student_master s ON sp.student_id = s.id
-            WHERE sp.school_id = ? AND sp.status = 1 AND s.status = 1 AND s.class IN (${classIds.map(() => '?').join(',')})
-          `;
-          const parentParams = [schoolId, ...classIds];
-          if (branchId) {
-            parentQuery += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-            parentParams.push(Number(branchId));
-          }
-          if (sectionIds.length > 0) {
-            parentQuery += ` AND s.section IN (${sectionIds.map(() => '?').join(',')})`;
-            parentParams.push(...sectionIds);
-          }
-          const [parentRows] = await pool.query(parentQuery, parentParams);
-          const parentIdSet = new Set();
-          for (const p of parentRows) {
-            if (p.father_id) parentIdSet.add(Number(p.father_id));
-            if (p.mother_id) parentIdSet.add(Number(p.mother_id));
-            if (p.guardian_id) parentIdSet.add(Number(p.guardian_id));
-          }
-          for (const pid of parentIdSet) {
-            targetedRecipients.push({ id: pid, role: 'parent' });
-          }
-        }
-
-        // 3. Resolve Teachers assigned to those classes
-        if (effectiveRoles.includes('teacher') && classIds.length > 0) {
-          let teacherQuery = `SELECT DISTINCT teacher_id FROM teacher_class_assign 
-             WHERE school_id = ? AND (status = 1 OR status IS NULL) AND class_id IN (${classIds.map(() => '?').join(',')})`;
-          const teacherParams = [schoolId, ...classIds];
-          if (branchId) {
-            teacherQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-            teacherParams.push(Number(branchId));
-          }
-          const [teacherRows] = await pool.query(teacherQuery, teacherParams);
-          for (const t of teacherRows) {
-            if (t.teacher_id) {
-              targetedRecipients.push({ id: Number(t.teacher_id), role: 'teacher' });
-            }
-          }
-        }
-
-        if (targetedRecipients.length > 0) {
-          PushNotificationService.sendToTargetedRecipients({
-            recipients: targetedRecipients,
-            school_id: schoolId,
-            branch_id: branchId,
-            title: noticeTitle,
-            body: noticeBody,
-            data: pushPayloadData,
-            category: 'notice',
-          }).catch((pushErr) => console.warn('[Targeted Notice Push Error]:', pushErr?.message));
-        }
-      } else if (target_type === 'specific_users') {
-        const recipients = (target_user_ids || []).map((u) => {
-          if (typeof u === 'object' && u !== null) return { id: Number(u.id), role: u.role || 'teacher' };
-          return { id: Number(u), role: 'teacher' };
-        }).filter((u) => u.id);
-
-        if (recipients.length > 0) {
-          PushNotificationService.sendToTargetedRecipients({
-            recipients,
-            school_id: schoolId,
-            branch_id: branchId,
-            title: noticeTitle,
-            body: noticeBody,
-            data: pushPayloadData,
-            category: 'notice',
-          }).catch((pushErr) => console.warn('[Specific Users Notice Push Error]:', pushErr?.message));
-        }
-      } else {
-        // Branch-Wide / Dynamic Role broadcast (target_type === 'all')
-        const rawRoles = (target_roles && target_roles.length > 0)
-          ? target_roles
-          : (Array.isArray(message_to) ? message_to : ['all']);
-
-        const normalizedRoles = rawRoles.map((r) => {
-          const str = String(r).toLowerCase().trim();
-          if (str === '1' || str === 'student') return 'student';
-          if (str === '2' || str === 'parent') return 'parent';
-          if (str === '3' || str === 'teacher') return 'teacher';
-          if (str === '4' || str === 'admin') return 'admin';
-          if (str === '5' || str === 'super admin' || str === 'super_admin') return 'super admin';
-          if (str === '6' || str === 'staff') return 'staff';
-          return str;
-        }).filter(Boolean);
-
-        if (normalizedRoles.length === 0 || normalizedRoles.includes('all')) {
-          PushNotificationService.sendToRoles({
-            roles: null,
-            school_id: schoolId,
-            branch_id: branchId,
-            title: noticeTitle,
-            body: noticeBody,
-            data: pushPayloadData,
-            category: 'notice',
-          }).catch((pushErr) => console.warn('[Notice Push Error]:', pushErr?.message));
-        } else {
-          const portalRoles = normalizedRoles.filter((r) => ['student', 'parent', 'teacher'].includes(r));
-          const customOrStaffRoles = normalizedRoles.filter((r) => !['student', 'parent', 'teacher'].includes(r));
-
-          if (portalRoles.length > 0) {
-            PushNotificationService.sendToRoles({
-              roles: portalRoles,
-              school_id: schoolId,
-              branch_id: branchId,
-              title: noticeTitle,
-              body: noticeBody,
-              data: pushPayloadData,
-              category: 'notice',
-            }).catch((pushErr) => console.warn('[Notice Portal Roles Push Error]:', pushErr?.message));
-          }
-
-          if (customOrStaffRoles.length > 0) {
-            if (customOrStaffRoles.includes('staff') || customOrStaffRoles.includes('admin')) {
-              PushNotificationService.sendToRoles({
-                roles: ['admin', 'staff'],
-                school_id: schoolId,
-                branch_id: branchId,
-                title: noticeTitle,
-                body: noticeBody,
-                data: pushPayloadData,
-                category: 'notice',
-              }).catch((pushErr) => console.warn('[Notice Staff Push Error]:', pushErr?.message));
-            } else {
-              let userRoleQuery = `
-                SELECT DISTINCT u.id
-                FROM user_master u
-                LEFT JOIN role_master r ON u.role = r.id
-                WHERE u.school_id = ? AND (u.status = 1 OR u.status IS NULL)
-              `;
-              const userRoleParams = [schoolId];
-              if (branchId) {
-                userRoleQuery += ` AND (u.branch_id = ? OR u.branch_id IS NULL OR u.admin_type = 1)`;
-                userRoleParams.push(Number(branchId));
-              }
-
-              const rolePlaceholders = customOrStaffRoles.map(() => '?').join(',');
-              const includeSuperAdmin = customOrStaffRoles.includes('super admin') || customOrStaffRoles.includes('super_admin');
-              userRoleQuery += ` AND (
-                LOWER(TRIM(COALESCE(r.role_name, ''))) IN (${rolePlaceholders})
-                OR CAST(u.role AS CHAR) IN (${rolePlaceholders})
-                ${includeSuperAdmin ? 'OR u.admin_type = 1' : ''}
-              )`;
-              userRoleParams.push(...customOrStaffRoles, ...customOrStaffRoles);
-
-              const [matchedUsers] = await pool.query(userRoleQuery, userRoleParams).catch(() => [[]]);
-              const staffRecipients = [];
-              for (const u of matchedUsers) {
-                staffRecipients.push({ id: Number(u.id), role: 'admin' });
-                staffRecipients.push({ id: Number(u.id), role: 'staff' });
-              }
-              if (staffRecipients.length > 0) {
-                PushNotificationService.sendToTargetedRecipients({
-                  recipients: staffRecipients,
-                  school_id: schoolId,
-                  branch_id: branchId,
-                  title: noticeTitle,
-                  body: noticeBody,
-                  data: pushPayloadData,
-                  category: 'notice',
-                }).catch((pushErr) => console.warn('[Notice Dynamic Role Push Error]:', pushErr?.message));
-              }
-            }
-          }
-        }
-      }
-
-      // Real-time socket broadcast for active users in the school / target groups
-      try {
-        const { getIO } = require('../services/socket.service');
-        const io = getIO();
-        if (io) {
-          const socketNotice = {
-            id: insertId,
-            school_id: schoolId,
-            branch_id: branchId,
-            title: title.trim(),
-            message,
-            notice_date,
-            publish_on,
-            target_type,
-            target_classes,
-            target_sections,
-            target_roles,
-          };
-          if (target_type === 'all') {
-            io.to(`school_${schoolId}`).emit('new_notice', socketNotice);
-          } else if (typeof targetedRecipients !== 'undefined' && Array.isArray(targetedRecipients)) {
-            for (const r of targetedRecipients) {
-              io.to(`user_${r.role}_${r.id}`).emit('new_notice', socketNotice);
-            }
-          }
-        }
-      } catch (socketErr) {
-        console.warn('[Notice Socket Broadcast Error]:', socketErr?.message);
-      }
-    } catch (_) {}
+        schoolId,
+        branchId,
+        title: title.trim(),
+        message,
+        notice_date: formattedNoticeDate,
+        publish_on: formattedPublishOn,
+        message_to: Array.isArray(message_to) ? message_to : (message_to ? [message_to] : []),
+        target_type,
+        target_classes,
+        target_sections,
+        target_roles,
+        target_user_ids,
+      });
+    }
 
     return res.status(201).json({
       success: true,
-      message: 'Notice added successfully',
+      message:
+        effectiveStatus === 3
+          ? 'Notice scheduled successfully. It will publish automatically at the scheduled time.'
+          : 'Notice added successfully',
       id: insertId,
+      status: effectiveStatus,
+      scheduled: effectiveStatus === 3,
+      branch_id: branchId,
     });
   } catch (err) {
     console.error('Error in createNotice:', err);
@@ -371,7 +608,22 @@ exports.updateNotice = async (req, res) => {
   try {
     const schoolId = getSchoolId(req);
     const { id } = req.params;
-    let branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.user?.branchId || req.user?.branch_id || req.branchId || null);
+    const isSuperAdmin =
+      Boolean(req.user?.isSuperAdmin) ||
+      Number(req.user?.adminType ?? req.user?.admin_type) === 1 ||
+      String(req.user?.roleName || req.user?.role || '').toLowerCase() === 'super admin';
+    const callerBranchScope = isSuperAdmin ? null : (req.branchId || req.user?.branchId || req.user?.branch_id || null);
+
+    const hasExplicitBodyBranch =
+      Object.prototype.hasOwnProperty.call(req.body, 'branch_id') ||
+      Object.prototype.hasOwnProperty.call(req.body, 'branchId');
+    const rawRequestedBranch = hasExplicitBodyBranch
+      ? (req.body.branch_id !== undefined ? req.body.branch_id : req.body.branchId)
+      : callerBranchScope;
+    const resolvedBranchId = hasExplicitBodyBranch || !isSuperAdmin
+      ? await resolveDynamicAnnouncementBranchId(schoolId, rawRequestedBranch)
+      : null;
+
     const {
       title,
       notice_date,
@@ -390,28 +642,69 @@ exports.updateNotice = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Notice title is required' });
     }
 
-    const formattedPublishOn = publish_on ? String(publish_on).replace('T', ' ').substring(0, 19) : null;
-    const formattedNoticeDate = notice_date || (formattedPublishOn ? formattedPublishOn.split(' ')[0] : null);
-    const normalizedStatus = status !== undefined && (Number(status) === 2 || Number(status) === 0) ? 2 : 1;
+    const existingNotice = await AnnouncementModel.getNoticeById(id, schoolId, callerBranchScope);
+    if (!existingNotice) {
+      return res.status(404).json({ success: false, message: 'Notice not found' });
+    }
+    const wasNotPublished = Number(existingNotice.status ?? 1) !== 1;
 
-    await AnnouncementModel.updateNotice(id, schoolId, {
-      branch_id: branchId,
-      title: title.trim(),
-      notice_date: formattedNoticeDate,
-      publish_on: formattedPublishOn,
-      message,
-      message_to: Array.isArray(message_to) ? message_to : (message_to ? [message_to] : []),
-      status: normalizedStatus,
-      target_type,
-      target_classes,
-      target_sections,
-      target_roles,
-      target_user_ids,
-    }, branchId);
+    const formattedPublishOn = formatPublishOnDateTime(publish_on);
+    const formattedNoticeDate = notice_date || (formattedPublishOn ? formattedPublishOn.split(' ')[0] : null);
+    const effectiveStatus = resolveEffectiveNoticeStatus(status, formattedPublishOn);
+    const updateBranchExplicitly = isSuperAdmin && hasExplicitBodyBranch;
+    const finalBranchForNotify = updateBranchExplicitly
+      ? resolvedBranchId
+      : (existingNotice.branch_id ?? resolvedBranchId ?? null);
+
+    await AnnouncementModel.updateNotice(
+      id,
+      schoolId,
+      {
+        branch_id: updateBranchExplicitly ? resolvedBranchId : (callerBranchScope ?? existingNotice.branch_id ?? null),
+        update_branch: updateBranchExplicitly,
+        title: title.trim(),
+        notice_date: formattedNoticeDate,
+        publish_on: formattedPublishOn,
+        message,
+        message_to: Array.isArray(message_to) ? message_to : (message_to ? [message_to] : []),
+        status: effectiveStatus,
+        target_type,
+        target_classes,
+        target_sections,
+        target_roles,
+        target_user_ids,
+      },
+      callerBranchScope
+    );
+
+    // If a Draft (2) or Scheduled (3) notice just became Active (1), dispatch notifications now
+    if (wasNotPublished && effectiveStatus === 1) {
+      await dispatchNoticeNotifications({
+        noticeId: Number(id),
+        schoolId,
+        branchId: finalBranchForNotify,
+        title: title.trim(),
+        message,
+        notice_date: formattedNoticeDate,
+        publish_on: formattedPublishOn,
+        message_to: Array.isArray(message_to) ? message_to : (message_to ? [message_to] : []),
+        target_type,
+        target_classes,
+        target_sections,
+        target_roles,
+        target_user_ids,
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'Notice updated successfully',
+      message:
+        effectiveStatus === 3
+          ? 'Notice updated and scheduled successfully'
+          : 'Notice updated successfully',
+      status: effectiveStatus,
+      scheduled: effectiveStatus === 3,
+      branch_id: finalBranchForNotify,
     });
   } catch (err) {
     console.error('Error in updateNotice:', err);
@@ -521,7 +814,8 @@ exports.createEvent = async (req, res) => {
   try {
     const schoolId = getSchoolId(req);
     let { title, from_date, to_date, daterange, details, status } = req.body;
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const rawBranchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const branchId = await resolveDynamicAnnouncementBranchId(schoolId, rawBranchId);
 
     if (!title || !title.trim()) {
       return res.status(400).json({ success: false, message: 'Event title is required' });
@@ -552,47 +846,17 @@ exports.createEvent = async (req, res) => {
     });
 
     // Dispatch branch-scoped push notification & real-time socket broadcast
-    if (Number(status ?? 1) === 1) try {
-      const PushNotificationService = require('../services/pushNotification.service');
-      const cleanDetails = details
-        ? String(details).replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim()
-        : '';
-      const dateStr = normalizedFrom
-        ? normalizedTo && normalizedTo !== normalizedFrom
-          ? ` (${normalizedFrom} to ${normalizedTo})`
-          : ` (${normalizedFrom})`
-        : '';
-      const eventBody = cleanDetails
-        ? (cleanDetails.length > 120 ? cleanDetails.substring(0, 117) + '...' : cleanDetails)
-        : `New school event scheduled${dateStr}.`;
-
-      PushNotificationService.sendToRoles({
-        school_id: schoolId,
-        branch_id: branchId,
-        title: `Event: ${title.trim()}`,
-        body: eventBody,
-        data: {
-          type: 'event',
-          eventId: insertId,
-          url: '/admin/announcement/event',
-        },
-        category: 'event',
-      }).catch((pushErr) => console.warn('[Event Push Error]:', pushErr?.message));
-
-      const { getIO } = require('../services/socket.service');
-      const io = getIO();
-      if (io) {
-        io.to(`school_${schoolId}`).emit('new_event', {
-          id: insertId,
-          school_id: schoolId,
-          branch_id: branchId,
-          title: title.trim(),
-          from_date: normalizedFrom,
-          to_date: normalizedTo,
-          details: details || null,
-        });
-      }
-    } catch (_) {}
+    if (Number(status ?? 1) === 1) {
+      await dispatchEventNotifications({
+        eventId: insertId,
+        schoolId,
+        branchId,
+        title: title.trim(),
+        from_date: normalizedFrom,
+        to_date: normalizedTo,
+        details: details || null,
+      });
+    }
 
     return res.status(201).json({
       success: true,
@@ -610,7 +874,8 @@ exports.updateEvent = async (req, res) => {
     const schoolId = getSchoolId(req);
     const { id } = req.params;
     let { title, from_date, to_date, daterange, details, status } = req.body;
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const rawBranchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const branchId = await resolveDynamicAnnouncementBranchId(schoolId, rawBranchId);
 
     if (!title || !title.trim()) {
       return res.status(400).json({ success: false, message: 'Event title is required' });
@@ -627,6 +892,10 @@ exports.updateEvent = async (req, res) => {
       }
     }
 
+    const existingEvent = await AnnouncementModel.getEventById(id, schoolId, branchId);
+    const wasInactive = existingEvent && Number(existingEvent.status ?? 1) !== 1;
+    const finalStatus = status !== undefined ? status : 1;
+
     const normalizedFrom = normalizeSqlDate(from_date);
     const normalizedTo = normalizeSqlDate(to_date) || normalizedFrom;
 
@@ -636,8 +905,20 @@ exports.updateEvent = async (req, res) => {
       from_date: normalizedFrom,
       to_date: normalizedTo,
       details: details || null,
-      status: status !== undefined ? status : 1,
+      status: finalStatus,
     }, branchId);
+
+    if (wasInactive && Number(finalStatus) === 1) {
+      await dispatchEventNotifications({
+        eventId: Number(id),
+        schoolId,
+        branchId,
+        title: title.trim(),
+        from_date: normalizedFrom,
+        to_date: normalizedTo,
+        details: details || null,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -698,7 +979,8 @@ exports.createHoliday = async (req, res) => {
   try {
     const schoolId = getSchoolId(req);
     let { title, from_date, to_date, daterange, details, status } = req.body;
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const rawBranchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const branchId = await resolveDynamicAnnouncementBranchId(schoolId, rawBranchId);
 
     if (!title || !title.trim()) {
       return res.status(400).json({ success: false, message: 'Holiday title is required' });
@@ -729,47 +1011,17 @@ exports.createHoliday = async (req, res) => {
     });
 
     // Dispatch branch-wide push notification & real-time socket broadcast
-    if (Number(status ?? 1) === 1) try {
-      const PushNotificationService = require('../services/pushNotification.service');
-      const cleanDetails = details
-        ? String(details).replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim()
-        : '';
-      const dateStr = normalizedFrom
-        ? normalizedTo && normalizedTo !== normalizedFrom
-          ? ` (${normalizedFrom} to ${normalizedTo})`
-          : ` (${normalizedFrom})`
-        : '';
-      const holidayBody = cleanDetails
-        ? (cleanDetails.length > 120 ? cleanDetails.substring(0, 117) + '...' : cleanDetails)
-        : `School holiday announced${dateStr}.`;
-
-      PushNotificationService.sendToRoles({
-        school_id: schoolId,
-        branch_id: branchId,
-        title: `Holiday: ${title.trim()}`,
-        body: holidayBody,
-        data: {
-          type: 'holiday',
-          holidayId: insertId,
-          url: '/admin/announcement/holiday',
-        },
-        category: 'holiday',
-      }).catch((pushErr) => console.warn('[Holiday Push Error]:', pushErr?.message));
-
-      const { getIO } = require('../services/socket.service');
-      const io = getIO();
-      if (io) {
-        io.to(`school_${schoolId}`).emit('new_holiday', {
-          id: insertId,
-          school_id: schoolId,
-          branch_id: branchId,
-          title: title.trim(),
-          from_date: normalizedFrom,
-          to_date: normalizedTo,
-          details: details || null,
-        });
-      }
-    } catch (_) {}
+    if (Number(status ?? 1) === 1) {
+      await dispatchHolidayNotifications({
+        holidayId: insertId,
+        schoolId,
+        branchId,
+        title: title.trim(),
+        from_date: normalizedFrom,
+        to_date: normalizedTo,
+        details: details || null,
+      });
+    }
 
     return res.status(201).json({
       success: true,
@@ -787,7 +1039,8 @@ exports.updateHoliday = async (req, res) => {
     const schoolId = getSchoolId(req);
     const { id } = req.params;
     let { title, from_date, to_date, daterange, details, status } = req.body;
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const rawBranchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || null);
+    const branchId = await resolveDynamicAnnouncementBranchId(schoolId, rawBranchId);
 
     if (!title || !title.trim()) {
       return res.status(400).json({ success: false, message: 'Holiday title is required' });
@@ -804,6 +1057,10 @@ exports.updateHoliday = async (req, res) => {
       }
     }
 
+    const existingHoliday = await AnnouncementModel.getHolidayById(id, schoolId, branchId);
+    const wasInactive = existingHoliday && Number(existingHoliday.status ?? 1) !== 1;
+    const finalStatus = status !== undefined ? status : 1;
+
     const normalizedFrom = normalizeSqlDate(from_date);
     const normalizedTo = normalizeSqlDate(to_date) || normalizedFrom;
 
@@ -813,8 +1070,20 @@ exports.updateHoliday = async (req, res) => {
       from_date: normalizedFrom,
       to_date: normalizedTo,
       details: details || null,
-      status: status !== undefined ? status : 1,
+      status: finalStatus,
     }, branchId);
+
+    if (wasInactive && Number(finalStatus) === 1) {
+      await dispatchHolidayNotifications({
+        holidayId: Number(id),
+        schoolId,
+        branchId,
+        title: title.trim(),
+        from_date: normalizedFrom,
+        to_date: normalizedTo,
+        details: details || null,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -1025,3 +1294,5 @@ exports.searchUsers = async (req, res) => {
     return res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
+
+exports.dispatchNoticeNotifications = dispatchNoticeNotifications;

@@ -92,7 +92,6 @@ function enrichPackageRow(pkg) {
     : 0;
   pkg.tier_rank = isTrialCycle ? 0 : (Number(pkg.tier_rank) || 1);
   pkg.included_storage_gb = Math.max(0, parseInt(pkg.included_storage_gb, 10) || 0);
-  pkg.included_push_credits = Math.max(0, parseInt(pkg.included_push_credits, 10) || 0);
   pkg.included_sms_credits = Math.max(0, parseInt(pkg.included_sms_credits, 10) || 0);
   pkg.is_popular = Number(pkg.is_popular) === 1 ? 1 : 0;
   pkg.max_students = Number(pkg.max_students) || 0;
@@ -394,6 +393,7 @@ class SaasAdminModel {
           COALESCE(SUM(CASE WHEN entry_type = 'credit' THEN total_amount ELSE 0 END), 0) AS total_revenue,
           COALESCE(SUM(CASE WHEN entry_type = 'credit' AND YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) THEN total_amount ELSE 0 END), 0) AS this_month_revenue
         FROM school_notification_ledger
+        WHERE LOWER(channel) = 'sms'
       `),
 
       pool.query(`
@@ -474,7 +474,8 @@ class SaasAdminModel {
           DATE_FORMAT(created_at, '%Y-%m') AS ym,
           COALESCE(SUM(CASE WHEN entry_type = 'credit' THEN total_amount ELSE 0 END), 0) AS revenue
         FROM school_notification_ledger
-        WHERE created_at >= DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 5 MONTH)
+        WHERE LOWER(channel) = 'sms'
+          AND created_at >= DATE_SUB(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 5 MONTH)
         GROUP BY DATE_FORMAT(created_at, '%Y-%m')
       `),
 
@@ -893,16 +894,13 @@ class SaasAdminModel {
       null;
 
     const [walletRows] = await pool.query(
-      'SELECT * FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
+      'SELECT sms_balance, total_sms_purchased, total_sms_used FROM school_notification_wallets WHERE school_id = ? LIMIT 1',
       [id]
     );
     school.notification_wallet = walletRows[0] || {
       sms_balance: 0,
-      push_balance: 0,
       total_sms_purchased: 0,
       total_sms_used: 0,
-      total_push_purchased: 0,
-      total_push_used: 0,
     };
 
     const [auditLogs] = await pool.query(
@@ -1654,7 +1652,6 @@ class SaasAdminModel {
     free_trial_days = 0,
     max_students = 0,
     included_storage_gb = 0,
-    included_push_credits = 0,
     included_sms_credits = 0,
     is_popular = 0,
     status = 1,
@@ -1696,8 +1693,8 @@ class SaasAdminModel {
 
     const [result] = await pool.query(
       `INSERT INTO subscription_plans
-         (plan_name, plan_code, plan_group, tier_rank, description, price, original_price, billing_cycle, free_trial_days, max_students, max_teachers, included_storage_gb, included_push_credits, included_sms_credits, is_popular, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NOW())`,
+         (plan_name, plan_code, plan_group, tier_rank, description, price, original_price, billing_cycle, free_trial_days, max_students, max_teachers, included_storage_gb, included_sms_credits, is_popular, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NOW())`,
       [
         plan_name.trim(),
         cleanCode,
@@ -1710,7 +1707,6 @@ class SaasAdminModel {
         Math.max(0, parseInt(free_trial_days, 10) || 0),
         Math.max(0, parseInt(max_students, 10) || 0),
         Math.max(0, parseInt(included_storage_gb, 10) || 0),
-        Math.max(0, parseInt(included_push_credits, 10) || 0),
         Math.max(0, parseInt(included_sms_credits, 10) || 0),
         Number(is_popular) ? 1 : 0,
         parseInt(status, 10) === 2 ? 2 : 1,
@@ -1738,7 +1734,6 @@ class SaasAdminModel {
       free_trial_days,
       max_students,
       included_storage_gb,
-      included_push_credits,
       included_sms_credits,
       is_popular,
       status,
@@ -1813,7 +1808,6 @@ class SaasAdminModel {
     if (free_trial_days !== undefined) { updates.push('free_trial_days = ?'); params.push(Math.max(0, parseInt(free_trial_days, 10) || 0)); }
     if (max_students !== undefined) { updates.push('max_students = ?'); params.push(Math.max(0, parseInt(max_students, 10) || 0)); }
     if (included_storage_gb !== undefined) { updates.push('included_storage_gb = ?'); params.push(Math.max(0, parseInt(included_storage_gb, 10) || 0)); }
-    if (included_push_credits !== undefined) { updates.push('included_push_credits = ?'); params.push(Math.max(0, parseInt(included_push_credits, 10) || 0)); }
     if (included_sms_credits !== undefined) { updates.push('included_sms_credits = ?'); params.push(Math.max(0, parseInt(included_sms_credits, 10) || 0)); }
     if (is_popular !== undefined) { updates.push('is_popular = ?'); params.push(Number(is_popular) ? 1 : 0); }
     if (status !== undefined) {
@@ -1851,11 +1845,11 @@ class SaasAdminModel {
   }
 
   // ========================================================
-  // 6. NOTIFICATION CREDIT PRICING SETTINGS
+  // 6. SMS CREDIT PRICING SETTINGS
   // ========================================================
   static async getNotificationPricing() {
     const [rows] = await pool.query(
-      'SELECT * FROM notification_pricing_master WHERE status IN (1, 2) ORDER BY id ASC'
+      "SELECT * FROM notification_pricing_master WHERE status IN (1, 2) AND LOWER(channel) = 'sms' ORDER BY id ASC"
     );
     return rows || [];
   }
@@ -1865,7 +1859,7 @@ class SaasAdminModel {
 
     for (const entry of items) {
       const ch = String(entry.channel || '').toLowerCase();
-      if (!['sms', 'push'].includes(ch)) continue;
+      if (ch !== 'sms') continue;
 
       const unitPrice = Math.max(0, parseFloat(entry.unit_price) || 0);
       const minQty = Math.max(1, parseInt(entry.min_qty, 10) || 1);
@@ -1895,11 +1889,15 @@ class SaasAdminModel {
     const parsedId = parseInt(idOrChannel, 10);
     const channel = String(idOrChannel || '').trim().toLowerCase();
 
+    if (!(parsedId > 0) && channel !== 'sms') {
+      return null;
+    }
+
     const [existingRows] = await pool.query(
       parsedId > 0
-        ? 'SELECT * FROM notification_pricing_master WHERE id = ? AND status != 4 LIMIT 1'
-        : 'SELECT * FROM notification_pricing_master WHERE channel = ? AND status != 4 LIMIT 1',
-      [parsedId > 0 ? parsedId : channel]
+        ? "SELECT * FROM notification_pricing_master WHERE id = ? AND LOWER(channel) = 'sms' AND status != 4 LIMIT 1"
+        : "SELECT * FROM notification_pricing_master WHERE LOWER(channel) = 'sms' AND status != 4 LIMIT 1",
+      parsedId > 0 ? [parsedId] : []
     );
 
     if (!existingRows.length) return null;
@@ -1932,7 +1930,8 @@ class SaasAdminModel {
     const limit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || 10));
     const offset = (page - 1) * limit;
 
-    const whereClauses = ['sm.status IN (1, 2)'];
+    const smsWalletFilter = '(w.sms_balance > 0 OR w.total_sms_purchased > 0 OR w.total_sms_used > 0)';
+    const whereClauses = ['sm.status IN (1, 2)', smsWalletFilter];
     const params = [];
 
     if (search) {
@@ -1949,21 +1948,18 @@ class SaasAdminModel {
       `SELECT
          COUNT(w.id) AS total_schools,
          COALESCE(SUM(w.sms_balance), 0) AS total_sms_balance,
-         COALESCE(SUM(w.push_balance), 0) AS total_push_balance,
          COALESCE(SUM(w.total_sms_purchased), 0) AS total_sms_purchased,
-         COALESCE(SUM(w.total_push_purchased), 0) AS total_push_purchased,
-         COALESCE(SUM(w.total_sms_used), 0) AS total_sms_used,
-         COALESCE(SUM(w.total_push_used), 0) AS total_push_used
+         COALESCE(SUM(w.total_sms_used), 0) AS total_sms_used
        FROM school_notification_wallets w
        JOIN school_master sm ON sm.id = w.school_id
-       WHERE sm.status IN (1, 2)`
+       WHERE sm.status IN (1, 2) AND ${smsWalletFilter}`
     );
 
     const [[revRow]] = await pool.query(
       `SELECT COALESCE(SUM(l.total_amount), 0) AS total_revenue
        FROM school_notification_ledger l
        JOIN school_master sm ON sm.id = l.school_id
-       WHERE sm.status IN (1, 2) AND l.entry_type = 'credit'`
+       WHERE sm.status IN (1, 2) AND l.entry_type = 'credit' AND LOWER(l.channel) = 'sms'`
     );
 
     const [[countRow]] = await pool.query(
@@ -1987,16 +1983,13 @@ class SaasAdminModel {
          sm.phone_number AS school_phone,
          sm.status AS school_status,
          w.sms_balance,
-         w.push_balance,
          w.total_sms_purchased,
-         w.total_push_purchased,
          w.total_sms_used,
-         w.total_push_used,
          w.updated_at,
          COALESCE((
            SELECT SUM(l.total_amount)
            FROM school_notification_ledger l
-           WHERE l.school_id = w.school_id AND l.entry_type = 'credit'
+           WHERE l.school_id = w.school_id AND l.entry_type = 'credit' AND LOWER(l.channel) = 'sms'
          ), 0) AS total_amount_spent
        FROM school_notification_wallets w
        JOIN school_master sm ON sm.id = w.school_id
@@ -2042,47 +2035,45 @@ class SaasAdminModel {
        ORDER BY o.id DESC`
     );
 
-    const pendingOrders = (pendingOrderRows || []).map((po) => {
-      let smsUnits = 0;
-      let pushUnits = 0;
-      try {
-        const snap = po.payload_snapshot_json ? JSON.parse(po.payload_snapshot_json) : {};
-        const notifs = snap?.breakdown?.notifications || [];
-        for (const n of notifs) {
-          const ch = String(n.channel || n.type || '').toLowerCase();
-          if (ch === 'sms') smsUnits += parseInt(n.quantity, 10) || 0;
-          else if (ch === 'push') pushUnits += parseInt(n.quantity, 10) || 0;
-        }
-      } catch (_) {}
-      return {
-        id: po.id,
-        order_no: po.order_no,
-        school_id: po.school_id,
-        school_name: po.school_name,
-        school_code: po.school_code,
-        school_email: po.school_email,
-        school_phone: po.school_phone,
-        sms_units: smsUnits,
-        sms_qty: smsUnits,
-        push_units: pushUnits,
-        push_qty: pushUnits,
-        notifications_amount: parseFloat(po.notifications_amount) || 0,
-        discount_amount: parseFloat(po.discount_amount) || 0,
-        coupon_code: po.coupon_code || null,
-        grand_total: parseFloat(po.grand_total) || 0,
-        payment_method: po.payment_method,
-        utr_number: po.utr_number,
-        offline_transaction_ref: po.utr_number,
-        bank_account_id: po.bank_account_id || null,
-        company_bank_name: po.company_bank_name || null,
-        company_bank_title: po.company_bank_title || null,
-        company_bank_beneficiary: po.company_bank_beneficiary || null,
-        company_account_number: po.company_account_number || null,
-        company_ifsc_code: po.company_ifsc_code || null,
-        status: po.status,
-        created_at: po.created_at,
-      };
-    });
+    const pendingOrders = (pendingOrderRows || [])
+      .map((po) => {
+        let smsUnits = 0;
+        try {
+          const snap = po.payload_snapshot_json ? JSON.parse(po.payload_snapshot_json) : {};
+          const notifs = snap?.breakdown?.notifications || [];
+          for (const n of notifs) {
+            const ch = String(n.channel || n.type || '').toLowerCase();
+            if (ch === 'sms') smsUnits += parseInt(n.quantity, 10) || 0;
+          }
+        } catch (_) {}
+        return {
+          id: po.id,
+          order_no: po.order_no,
+          school_id: po.school_id,
+          school_name: po.school_name,
+          school_code: po.school_code,
+          school_email: po.school_email,
+          school_phone: po.school_phone,
+          sms_units: smsUnits,
+          sms_qty: smsUnits,
+          notifications_amount: parseFloat(po.notifications_amount) || 0,
+          discount_amount: parseFloat(po.discount_amount) || 0,
+          coupon_code: po.coupon_code || null,
+          grand_total: parseFloat(po.grand_total) || 0,
+          payment_method: po.payment_method,
+          utr_number: po.utr_number,
+          offline_transaction_ref: po.utr_number,
+          bank_account_id: po.bank_account_id || null,
+          company_bank_name: po.company_bank_name || null,
+          company_bank_title: po.company_bank_title || null,
+          company_bank_beneficiary: po.company_bank_beneficiary || null,
+          company_account_number: po.company_account_number || null,
+          company_ifsc_code: po.company_ifsc_code || null,
+          status: po.status,
+          created_at: po.created_at,
+        };
+      })
+      .filter((po) => po.sms_units > 0);
 
     return {
       buyers: rows || [],
@@ -2090,11 +2081,8 @@ class SaasAdminModel {
       counts: {
         total_schools: Number(summary?.total_schools) || 0,
         total_sms_balance: Number(summary?.total_sms_balance) || 0,
-        total_push_balance: Number(summary?.total_push_balance) || 0,
         total_sms_purchased: Number(summary?.total_sms_purchased) || 0,
-        total_push_purchased: Number(summary?.total_push_purchased) || 0,
         total_sms_used: Number(summary?.total_sms_used) || 0,
-        total_push_used: Number(summary?.total_push_used) || 0,
         total_revenue: Number(revRow?.total_revenue) || 0,
         pending_orders_count: pendingOrders.length,
       },
@@ -2171,7 +2159,7 @@ class SaasAdminModel {
     const [rows] = await pool.query(
       `SELECT id, school_id, channel, entry_type, units, balance_after, unit_price, total_amount, payment_order_id, reference_note, created_at
        FROM school_notification_ledger
-       WHERE school_id = ?
+       WHERE school_id = ? AND LOWER(channel) = 'sms'
        ORDER BY created_at DESC, id DESC
        LIMIT 50`,
       [schoolId]

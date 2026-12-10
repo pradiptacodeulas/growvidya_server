@@ -316,7 +316,7 @@ class BranchController {
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
-      await PasscodeService.storePasscode('user_master', superAdmin.id, otpCode, expiresInMinutes);
+      await PasscodeService.storePasscode('user_master', superAdmin.id, otpCode, expiresInMinutes, 'branch_delete');
 
       const fullName = `${superAdmin.first_name || ''} ${superAdmin.last_name || ''}`.trim() || 'Super Admin';
       const maskedEmail = PasscodeService.maskIdentifier(superAdmin.email);
@@ -383,7 +383,7 @@ class BranchController {
         );
       }
 
-      const verifyResult = await PasscodeService.verifyPasscode('user_master', superAdmin.id, otp);
+      const verifyResult = await PasscodeService.verifyPasscode('user_master', superAdmin.id, otp, 'branch_delete');
       if (!verifyResult.valid) {
         return ApiResponse.error(res, verifyResult.message || 'Invalid or expired OTP.', null, 400);
       }

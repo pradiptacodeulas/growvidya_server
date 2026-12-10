@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
 const LeaveModel = require('../models/leave.model');
+const PushNotificationService = require('../services/pushNotification.service');
 
 class TeacherLeaveController {
   static getTeacherId(req) {
@@ -333,6 +334,33 @@ class TeacherLeaveController {
         dates,
         branch_id: branchId,
       });
+
+      // Notify School Admins / Branch Admins asynchronously about the new leave request
+      const teacherFullName =
+        [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || 'A teacher';
+      const dateSummary =
+        firstDate && lastDate && firstDate !== lastDate
+          ? `${firstDate} to ${lastDate}`
+          : firstDate || '';
+      const leaveTypeLabel = quota?.leave_name ? `${quota.leave_name} ` : '';
+      const pushBody = `${teacherFullName} applied for ${leaveTypeLabel}leave${dateSummary ? ` (${dateSummary})` : ''}.`;
+
+      PushNotificationService.sendToRoles({
+        roles: ['admin', 'staff'],
+        school_id: schoolId,
+        branch_id: branchId,
+        title: 'New Leave Application',
+        body: pushBody,
+        category: 'leave',
+        data: {
+          type: 'leave',
+          category: 'leave',
+          eventKey: `leave_apply_${leaveId}`,
+          leaveId: String(leaveId),
+          status: '1',
+          url: '/admin/leaves',
+        },
+      }).catch((pushErr) => console.warn('[Teacher Leave Apply Push Error]:', pushErr?.message));
 
       return ApiResponse.success(res, 'Leave applied successfully.', { leaveId }, 201);
     } catch (error) {
