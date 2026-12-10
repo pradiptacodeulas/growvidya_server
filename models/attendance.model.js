@@ -49,6 +49,64 @@ class AttendanceModel {
   }
 
   /**
+   * Resolve an academic year input (ID or label) to a strict numeric academic_year_master.id.
+   * When fallbackToCurrent is true and no academicYear is provided, resolves the active/current academic year.
+   */
+  static async resolveAcademicYearId(schoolId, academicYear, branchId = null, { fallbackToCurrent = false } = {}) {
+    const cleanBranch = AttendanceModel.cleanBranchId(branchId);
+    const hasExplicitYear =
+      academicYear !== null &&
+      academicYear !== undefined &&
+      String(academicYear).trim() !== '' &&
+      String(academicYear).trim().toLowerCase() !== 'all';
+
+    if (hasExplicitYear) {
+      const cleanYear = String(academicYear).trim();
+      if (/^\d+$/.test(cleanYear)) {
+        const parsedId = Number(cleanYear);
+        return parsedId > 0 ? parsedId : null;
+      }
+
+      let lookupSql = `
+        SELECT id
+        FROM academic_year_master
+        WHERE school_id = ?
+          AND TRIM(academic_year) = ?
+          AND (status != 4 OR status IS NULL)
+      `;
+      const lookupParams = [schoolId, cleanYear];
+      if (cleanBranch) {
+        lookupSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`;
+        lookupParams.push(cleanBranch, cleanBranch);
+      } else {
+        lookupSql += ` ORDER BY id DESC LIMIT 1`;
+      }
+      const [rows] = await pool.query(lookupSql, lookupParams);
+      return rows && rows.length > 0 ? Number(rows[0].id) : null;
+    }
+
+    if (!fallbackToCurrent) {
+      return null;
+    }
+
+    let currentSql = `
+      SELECT id
+      FROM academic_year_master
+      WHERE school_id = ?
+        AND (status != 4 OR status IS NULL)
+    `;
+    const currentParams = [schoolId];
+    if (cleanBranch) {
+      currentSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY is_current DESC, (branch_id = ?) DESC, id DESC LIMIT 1`;
+      currentParams.push(cleanBranch, cleanBranch);
+    } else {
+      currentSql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
+    }
+    const [currentRows] = await pool.query(currentSql, currentParams);
+    return currentRows && currentRows.length > 0 ? Number(currentRows[0].id) : null;
+  }
+
+  /**
    * Fetch meta options for Attendance (Classes, Sections, Academic Years)
    */
   static async getMetaOptions(schoolId, teacherId = null, branchId = null) {
@@ -117,6 +175,29 @@ class AttendanceModel {
    */
   static async getStudentAttendanceList(schoolId, { class_id, section_id, academic_year, date, branch_id = null, page = 1, limit = 10, search = '' }) {
     const formattedDate = String(date || '').split('T')[0].trim();
+    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
+    const hasExplicitYear =
+      academic_year !== null &&
+      academic_year !== undefined &&
+      String(academic_year).trim() !== '' &&
+      String(academic_year).trim().toLowerCase() !== 'all';
+
+    const resolvedYearId = hasExplicitYear
+      ? await AttendanceModel.resolveAcademicYearId(schoolId, academic_year, cleanBranch)
+      : null;
+
+    if (hasExplicitYear && !resolvedYearId) {
+      const parsedLimit = Number(limit);
+      const parsedPage = Number(page) || 1;
+      return {
+        students: [],
+        total: 0,
+        page: parsedPage,
+        limit: parsedLimit > 0 ? parsedLimit : 0,
+        totalPages: 1,
+      };
+    }
+
     const joinConditions = [
       `sa.student_id = s.id`,
       `(sa.date = ? OR DATE(sa.date) = ?)`,
@@ -124,14 +205,19 @@ class AttendanceModel {
       `sa.attendance IS NOT NULL`,
     ];
     const joinParams = [formattedDate, formattedDate];
+    if (resolvedYearId) {
+      joinConditions.push(`(sa.academic_year = ? OR sa.academic_year IS NULL)`);
+      joinParams.push(resolvedYearId);
+    }
 
     const whereConditions = [
       `s.school_id = ?`,
-      `s.status IN (1, 2)`,
+      // Include active (1), inactive (2), promoted/archived (3), and graduated (5) rows
+      // so historical attendance logs for a past academic year remain viewable.
+      `s.status IN (1, 2, 3, 5)`,
     ];
     const whereParams = [schoolId];
 
-    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
     if (cleanBranch) {
       whereConditions.push(`s.branch_id = ?`);
       whereParams.push(cleanBranch);
@@ -139,20 +225,15 @@ class AttendanceModel {
 
     if (class_id) {
       whereConditions.push(`s.class = ?`);
-      whereParams.push(class_id);
+      whereParams.push(Number(class_id));
     }
     if (section_id) {
-      whereConditions.push(`(s.section = ? OR s.section IS NULL)`);
-      whereParams.push(section_id);
+      whereConditions.push(`s.section = ?`);
+      whereParams.push(Number(section_id));
     }
-    if (academic_year) {
-      whereConditions.push(`(
-        sa.academic_year = ?
-        OR s.academic_year = ?
-        OR s.academic_year = (SELECT academic_year FROM academic_year_master WHERE id = ? LIMIT 1)
-        OR s.academic_year = (SELECT id FROM academic_year_master WHERE academic_year = ? AND school_id = ? LIMIT 1)
-      )`);
-      whereParams.push(academic_year, academic_year, academic_year, academic_year, schoolId);
+    if (resolvedYearId) {
+      whereConditions.push(`s.academic_year = ?`);
+      whereParams.push(resolvedYearId);
     }
     if (search) {
       whereConditions.push(
@@ -188,6 +269,7 @@ class AttendanceModel {
         s.gender,
         g.gender AS gender_name,
         s.picture,
+        s.academic_year,
         s.class AS class_id,
         cm.class_name,
         s.section AS section_id,
@@ -238,45 +320,76 @@ class AttendanceModel {
    */
   static async getStudentsForAttendance(schoolId, { class_id, section_id, academic_year, date, branch_id = null, page = 1, limit = 10, search = '' }) {
     const formattedDate = String(date || '').split('T')[0].trim();
+    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
+    const hasExplicitYear =
+      academic_year !== null &&
+      academic_year !== undefined &&
+      String(academic_year).trim() !== '' &&
+      String(academic_year).trim().toLowerCase() !== 'all';
+
+    const resolvedYearId = await AttendanceModel.resolveAcademicYearId(schoolId, academic_year, cleanBranch, {
+      fallbackToCurrent: !hasExplicitYear,
+    });
+
+    if (hasExplicitYear && !resolvedYearId) {
+      const parsedLimit = Number(limit);
+      const parsedPage = Number(page) || 1;
+      return {
+        students: [],
+        total: 0,
+        page: parsedPage,
+        limit: parsedLimit > 0 ? parsedLimit : 0,
+        totalPages: 1,
+      };
+    }
+
     const joinConditions = [
       `sa.student_id = s.id`,
       `(sa.date = ? OR DATE(sa.date) = ?)`,
       `sa.status = 1`,
     ];
     const joinParams = [formattedDate, formattedDate];
-    if (academic_year) {
+    if (resolvedYearId) {
       joinConditions.push(`(sa.academic_year = ? OR sa.academic_year IS NULL)`);
-      joinParams.push(academic_year);
+      joinParams.push(resolvedYearId);
     }
 
     const whereConditions = [
       `s.school_id = ?`,
-      academic_year ? `s.status IN (1, 2)` : `s.status = 1`,
+      // Strictly active (1) students only for the Attendance Add Form;
+      // excludes Inactive (2), Promoted/Archived (3), Deleted (4), and Graduated (5).
+      `s.status = 1`,
+      // Defense-in-depth: exclude any student row that already has a cross-year promotion/graduation out of its academic year
+      `NOT EXISTS (
+        SELECT 1
+        FROM student_promotion_history sph
+        WHERE sph.school_id = s.school_id
+          AND sph.student_id = s.id
+          AND sph.from_academic_year = s.academic_year
+          AND sph.to_academic_year IS NOT NULL
+          AND sph.to_academic_year != s.academic_year
+          AND sph.promotion_status IN (1, 2, 3, 4)
+      )`,
     ];
     const whereParams = [schoolId];
 
-    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
     if (cleanBranch) {
       whereConditions.push(`s.branch_id = ?`);
       whereParams.push(cleanBranch);
     }
 
-    if (academic_year) {
-      whereConditions.push(`(
-        s.academic_year = ?
-        OR s.academic_year = (SELECT academic_year FROM academic_year_master WHERE id = ? LIMIT 1)
-        OR s.academic_year = (SELECT id FROM academic_year_master WHERE academic_year = ? AND school_id = ? LIMIT 1)
-      )`);
-      whereParams.push(academic_year, academic_year, academic_year, schoolId);
+    if (resolvedYearId) {
+      whereConditions.push(`s.academic_year = ?`);
+      whereParams.push(resolvedYearId);
     }
 
     if (class_id) {
       whereConditions.push(`s.class = ?`);
-      whereParams.push(class_id);
+      whereParams.push(Number(class_id));
     }
     if (section_id) {
-      whereConditions.push(`(s.section = ? OR s.section IS NULL)`);
-      whereParams.push(section_id);
+      whereConditions.push(`s.section = ?`);
+      whereParams.push(Number(section_id));
     }
     if (search) {
       whereConditions.push(
@@ -311,6 +424,7 @@ class AttendanceModel {
         s.gender,
         g.gender AS gender_name,
         s.picture,
+        s.academic_year,
         s.class AS class_id,
         cm.class_name,
         s.section AS section_id,
@@ -395,21 +509,34 @@ class AttendanceModel {
    */
   static async saveStudentAttendance(schoolId, { attendanceDate, academic_year, attendanceRecords = [], branch_id = null }) {
     const validDate = AttendanceModel.validateAttendanceDate(attendanceDate, 'student');
+    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
+    const resolvedYearId = academic_year
+      ? await AttendanceModel.resolveAcademicYearId(schoolId, academic_year, cleanBranch)
+      : null;
 
     for (const record of attendanceRecords) {
-      const studentId = record.student_id;
+      const studentId = Number(record.student_id);
+      if (!studentId) continue;
       // Students strictly support Present (1) or Absent (0) only
       const attendance = Number(record.attendance) === 0 ? 0 : 1;
       const notes = record.notes || '';
 
-      // Resolve branch_id from student if not provided
-      let recBranchId = AttendanceModel.cleanBranchId(branch_id);
-      if (!recBranchId) {
-        try {
-          const [stRow] = await pool.query(`SELECT branch_id FROM student_master WHERE id = ? LIMIT 1`, [studentId]);
-          if (stRow && stRow[0]?.branch_id) recBranchId = stRow[0].branch_id;
-        } catch (e) {}
+      // Verify student belongs to this school, is active, and matches the selected academic year
+      const [stRows] = await pool.query(
+        `SELECT id, branch_id, academic_year, status FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        [studentId, schoolId]
+      );
+      const studentRow = stRows && stRows[0];
+      if (!studentRow || Number(studentRow.status) !== 1) {
+        continue;
       }
+      const studentYearId = studentRow.academic_year ? Number(studentRow.academic_year) : null;
+      if (resolvedYearId && studentYearId && studentYearId !== resolvedYearId) {
+        continue;
+      }
+
+      const recBranchId = cleanBranch || (studentRow.branch_id ? Number(studentRow.branch_id) : null);
+      const effectiveAcademicYear = studentYearId || resolvedYearId || null;
 
       // Check existing record
       const [existing] = await pool.query(
@@ -429,13 +556,13 @@ class AttendanceModel {
                source = ${shouldSetAdminSource ? "'admin'" : 'source'},
                branch_id = COALESCE(?, branch_id)
            WHERE id = ?`,
-          [attendance, notes, academic_year || null, recBranchId, prev.id]
+          [attendance, notes, effectiveAcademicYear, recBranchId, prev.id]
         );
       } else {
         await pool.query(
           `INSERT INTO student_attendance (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source)
            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'admin')`,
-          [schoolId, recBranchId, studentId, attendance, academic_year || null, notes, validDate]
+          [schoolId, recBranchId, studentId, attendance, effectiveAcademicYear, notes, validDate]
         );
       }
     }
