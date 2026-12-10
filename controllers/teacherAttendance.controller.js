@@ -152,7 +152,7 @@ class TeacherAttendanceController {
   }
 
   /**
-   * Scan Student QR Code & Record Attendance
+   * Scan Student QR Code & Record Attendance (1st scan = Check-In, 2nd scan = Check-Out)
    */
   static async scanStudentAttendance(req, res, next) {
     try {
@@ -160,7 +160,7 @@ class TeacherAttendanceController {
       const teacherId = TeacherAttendanceController.getTeacherId(req);
       const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || null;
       const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
-      const { admission_number, notes } = req.body;
+      const { admission_number, notes, mode } = req.body;
 
       if (!admission_number || !String(admission_number).trim()) {
         return ApiResponse.error(res, 'Student admission number is required from the QR code.', null, 400);
@@ -171,11 +171,28 @@ class TeacherAttendanceController {
         teacherId,
         branchId,
         notes,
+        mode,
       });
 
-      const message = result.attendance.is_already_marked
-        ? `${result.student.full_name} (${result.student.admission_number}) was already marked Present today.`
-        : `Attendance marked Present for ${result.student.full_name} (${result.student.admission_number}).`;
+      const studentLabel = `${result.student.full_name} (${result.student.admission_number})`;
+      let message;
+      switch (result.attendance.action) {
+        case 'checked_out':
+          message = `Checked out ${studentLabel} at ${result.attendance.time}.`;
+          break;
+        case 'already_checked_out':
+          message = `${studentLabel} has already checked out today.`;
+          break;
+        case 'already_marked':
+          message = `${studentLabel} was already marked Present today.`;
+          break;
+        case 'not_checked_in':
+          message = `${studentLabel} has not checked in yet today.`;
+          break;
+        default:
+          message = `Attendance marked Present for ${studentLabel} at ${result.attendance.time}.`;
+          break;
+      }
 
       return ApiResponse.success(res, message, result);
     } catch (error) {

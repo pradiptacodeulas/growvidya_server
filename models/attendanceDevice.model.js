@@ -1,5 +1,11 @@
 const { pool } = require('../config/db.config');
-const { nowInTz, normalizeTime, DEFAULT_TZ } = require('../utils/schoolTime.util');
+const {
+  nowInTz,
+  normalizeTime,
+  toSchoolDateTimeStr,
+  diffSeconds,
+  DEFAULT_TZ,
+} = require('../utils/schoolTime.util');
 const { classifyEntityCode } = require('../utils/entityCode.util');
 
 const ATTENDANCE_LABELS = {
@@ -25,6 +31,37 @@ const MONTH_MAP = {
 };
 
 const CLOCK_SKEW_TOLERANCE_SEC = 5 * 60; // 5 minutes tolerance for slight device clock drift
+
+function getCheckoutCooldownSec() {
+  const raw = process.env.ATTENDANCE_CHECKOUT_COOLDOWN_MIN;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 15 * 60;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 60) : 15 * 60;
+}
+
+/**
+ * Normalize optional device punch type ('IN' | 'OUT' | 'AUTO').
+ */
+function normalizePunchType(rawValue) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    return { ok: true, punchType: 'AUTO' };
+  }
+  const clean = String(rawValue).trim().toLowerCase();
+  if (['in', 'check_in', 'checkin', 'check-in', 'entry'].includes(clean)) {
+    return { ok: true, punchType: 'IN' };
+  }
+  if (['out', 'check_out', 'checkout', 'check-out', 'exit'].includes(clean)) {
+    return { ok: true, punchType: 'OUT' };
+  }
+  if (clean === 'auto') {
+    return { ok: true, punchType: 'AUTO' };
+  }
+  return {
+    ok: false,
+    reasonCode: 'INVALID_PUNCH_TYPE',
+    reason: `Invalid punchType "${rawValue}". Expected "IN", "OUT", or omit for auto-detection.`,
+  };
+}
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -353,20 +390,26 @@ class AttendanceDeviceModel {
   }
 
   /**
-   * Persist a single punch with strict first-punch-wins semantics.
+   * Persist a single device punch with First-IN / Latest-OUT semantics.
+   * Supports explicit punchType ('IN' | 'OUT') as well as 'AUTO' (first punch = check-in,
+   * subsequent punches after checkout cooldown = check-out, keeping the latest check-out).
    */
-  static async persistFirstPunch({
+  static async persistPunch({
     entityType,
     schoolId,
     branchId,
     entityId,
     academicYear,
     attendance,
+    attendanceLabel,
     dateStr,
     dateTimeStr,
+    punchType = 'AUTO',
     notes,
     deviceInfo,
     markedBy,
+    cachedRecord,
+    cooldownSec = getCheckoutCooldownSec(),
   }) {
     const tableMeta = {
       student: { table: 'student_attendance', fkCol: 'student_id' },
@@ -374,90 +417,295 @@ class AttendanceDeviceModel {
       staff: { table: 'user_master_attendance', fkCol: 'user_master_id' },
     }[entityType];
 
-    // Check existing record for this person on this calendar day
-    const [existingRows] = await pool.query(
-      `SELECT id, attendance, status, check_in_time, source
-       FROM \`${tableMeta.table}\`
-       WHERE school_id = ? AND \`${tableMeta.fkCol}\` = ? AND att_date = ?
-       LIMIT 1`,
-      [schoolId, entityId, dateStr]
-    );
+    // Load current day record once if not cached in this batch
+    let existing = cachedRecord;
+    if (existing === undefined) {
+      const [existingRows] = await pool.query(
+        `SELECT id, attendance, status, check_in_time, check_out_time, source
+         FROM \`${tableMeta.table}\`
+         WHERE school_id = ? AND \`${tableMeta.fkCol}\` = ? AND att_date = ?
+         LIMIT 1`,
+        [schoolId, entityId, dateStr]
+      );
+      existing = existingRows && existingRows.length > 0 ? existingRows[0] : null;
+    }
 
-    if (existingRows && existingRows.length > 0) {
-      const existing = existingRows[0];
-      const isSystemAutoAbsent =
-        Number(existing.status) === 1 &&
-        Number(existing.attendance) === 0 &&
-        String(existing.source || '').toLowerCase() === 'system';
+    const hasActiveRow = Boolean(existing && Number(existing.status) === 1);
+    const isSystemAutoAbsent =
+      hasActiveRow &&
+      Number(existing.attendance) === 0 &&
+      String(existing.source || '').toLowerCase() === 'system';
+    const hasEffectiveRecord = hasActiveRow && !isSystemAutoAbsent;
 
-      if (Number(existing.status) === 1 && !isSystemAutoAbsent) {
+    const performCheckInInsertOrUpgrade = async () => {
+      if (existing) {
+        if (entityType === 'student') {
+          await pool.query(
+            `UPDATE student_attendance
+             SET attendance = ?, academic_year = ?, notes = ?, date = ?, status = 1,
+                 source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
+                 branch_id = COALESCE(?, branch_id),
+                 check_out_time = NULL, check_out_source = NULL,
+                 check_out_device_info = NULL, check_out_marked_by = NULL
+             WHERE id = ?`,
+            [attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
+          );
+        } else {
+          await pool.query(
+            `UPDATE \`${tableMeta.table}\`
+             SET attendance = ?, notes = ?, date = ?, status = 1,
+                 source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
+                 branch_id = COALESCE(?, branch_id),
+                 check_out_time = NULL, check_out_source = NULL,
+                 check_out_device_info = NULL, check_out_marked_by = NULL
+             WHERE id = ?`,
+            [attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
+          );
+        }
         return {
-          saved: false,
-          skipped: true,
-          reasonCode: 'ALREADY_MARKED',
-          reason: `Attendance already marked for ${dateStr} (first punch preserved).`,
-          existingAttendance: Number(existing.attendance),
-          existingAttendanceLabel: ATTENDANCE_LABELS[Number(existing.attendance)] || 'Marked',
+          saved: true,
+          skipped: false,
+          action: 'check_in',
+          reasonCode: 'MARKED',
+          reason: `Attendance marked as ${attendanceLabel}.`,
+          attendance,
+          attendanceLabel,
+          recordState: {
+            id: existing.id,
+            attendance,
+            status: 1,
+            source: 'machine',
+            check_in_time: dateTimeStr,
+            check_out_time: null,
+          },
         };
       }
 
-      // Inactive / soft-deleted row or system auto-absent row -> upgrade with machine punch
-      if (entityType === 'student') {
-        await pool.query(
-          `UPDATE student_attendance
-           SET attendance = ?, academic_year = ?, notes = ?, date = ?, status = 1,
-               source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
-               branch_id = COALESCE(?, branch_id)
-           WHERE id = ?`,
-          [attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
-        );
-      } else {
-        await pool.query(
-          `UPDATE \`${tableMeta.table}\`
-           SET attendance = ?, notes = ?, date = ?, status = 1,
-               source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
-               branch_id = COALESCE(?, branch_id)
-           WHERE id = ?`,
-          [attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
-        );
+      try {
+        let insertId = null;
+        if (entityType === 'student') {
+          const [res] = await pool.query(
+            `INSERT INTO student_attendance
+              (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time, device_info, marked_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'machine', ?, ?, ?)`,
+            [schoolId, branchId, entityId, attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy]
+          );
+          insertId = res?.insertId || null;
+        } else {
+          const [res] = await pool.query(
+            `INSERT INTO \`${tableMeta.table}\`
+              (school_id, branch_id, \`${tableMeta.fkCol}\`, attendance, notes, date, status, source, check_in_time, device_info, marked_by)
+             VALUES (?, ?, ?, ?, ?, ?, 1, 'machine', ?, ?, ?)`,
+            [schoolId, branchId, entityId, attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy]
+          );
+          insertId = res?.insertId || null;
+        }
+        return {
+          saved: true,
+          skipped: false,
+          action: 'check_in',
+          reasonCode: 'MARKED',
+          reason: `Attendance marked as ${attendanceLabel}.`,
+          attendance,
+          attendanceLabel,
+          recordState: {
+            id: insertId,
+            attendance,
+            status: 1,
+            source: 'machine',
+            check_in_time: dateTimeStr,
+            check_out_time: null,
+          },
+        };
+      } catch (err) {
+        if (err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062) {
+          return {
+            saved: false,
+            skipped: true,
+            reasonCode: 'ALREADY_MARKED',
+            reason: `Attendance already marked for ${dateStr}.`,
+            recordState: undefined,
+          };
+        }
+        throw err;
       }
+    };
 
-      return { saved: true, skipped: false };
-    }
+    const performCheckOutUpdate = async (hadPreviousCheckOut) => {
+      await pool.query(
+        `UPDATE \`${tableMeta.table}\`
+         SET check_out_time = ?,
+             check_out_source = 'machine',
+             check_out_device_info = ?,
+             check_out_marked_by = ?
+         WHERE id = ?`,
+        [dateTimeStr, deviceInfo, markedBy, existing.id]
+      );
+      const existingAtt = Number(existing.attendance);
+      return {
+        saved: true,
+        skipped: false,
+        action: 'check_out',
+        reasonCode: hadPreviousCheckOut ? 'CHECKOUT_UPDATED' : 'CHECKED_OUT',
+        reason: hadPreviousCheckOut
+          ? `Check-out time updated to ${formatTime12h(dateTimeStr.slice(11, 19))}.`
+          : `Check-out recorded at ${formatTime12h(dateTimeStr.slice(11, 19))}.`,
+        attendance: existingAtt,
+        attendanceLabel: ATTENDANCE_LABELS[existingAtt] || 'Present',
+        recordState: {
+          ...existing,
+          check_out_time: dateTimeStr,
+        },
+      };
+    };
 
-    try {
-      if (entityType === 'student') {
-        await pool.query(
-          `INSERT INTO student_attendance
-            (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time, device_info, marked_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'machine', ?, ?, ?)`,
-          [schoolId, branchId, entityId, attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy]
-        );
-      } else {
-        await pool.query(
-          `INSERT INTO \`${tableMeta.table}\`
-            (school_id, branch_id, \`${tableMeta.fkCol}\`, attendance, notes, date, status, source, check_in_time, device_info, marked_by)
-           VALUES (?, ?, ?, ?, ?, ?, 1, 'machine', ?, ?, ?)`,
-          [schoolId, branchId, entityId, attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy]
-        );
-      }
-      return { saved: true, skipped: false };
-    } catch (err) {
-      if (err?.code === 'ER_DUP_ENTRY' || err?.errno === 1062) {
+    // --- Branch 1: Explicit IN ---
+    if (punchType === 'IN') {
+      if (hasEffectiveRecord) {
+        const existingAtt = Number(existing.attendance);
         return {
           saved: false,
           skipped: true,
-          reasonCode: 'ALREADY_MARKED',
-          reason: `Attendance already marked for ${dateStr} (first punch preserved).`,
+          reasonCode: 'ALREADY_CHECKED_IN',
+          reason: `Check-in already recorded for ${dateStr}.`,
+          existingAttendance: existingAtt,
+          existingAttendanceLabel: ATTENDANCE_LABELS[existingAtt] || 'Marked',
+          recordState: existing,
         };
       }
-      throw err;
+      return performCheckInInsertOrUpgrade();
     }
+
+    // --- Branch 2: Explicit OUT ---
+    if (punchType === 'OUT') {
+      if (!hasEffectiveRecord) {
+        return {
+          saved: false,
+          skipped: true,
+          reasonCode: 'NO_CHECK_IN',
+          reason: `No active check-in found for ${dateStr}; check-out skipped.`,
+          recordState: existing,
+        };
+      }
+      const existingAtt = Number(existing.attendance);
+      if (existingAtt === 0) {
+        return {
+          saved: false,
+          skipped: true,
+          reasonCode: 'MARKED_ABSENT',
+          reason: `Attendance is marked Absent for ${dateStr}; check-out skipped.`,
+          existingAttendance: existingAtt,
+          existingAttendanceLabel: ATTENDANCE_LABELS[0],
+          recordState: existing,
+        };
+      }
+
+      const checkInStr = toSchoolDateTimeStr(existing.check_in_time);
+      const checkOutStr = toSchoolDateTimeStr(existing.check_out_time);
+
+      if (checkInStr && diffSeconds(checkInStr, dateTimeStr) <= 0) {
+        return {
+          saved: false,
+          skipped: true,
+          reasonCode: 'INVALID_CHECKOUT_TIME',
+          reason: `Check-out punch (${dateTimeStr}) must be after check-in time (${checkInStr}).`,
+          recordState: existing,
+        };
+      }
+      if (checkOutStr && diffSeconds(checkOutStr, dateTimeStr) <= 0) {
+        return {
+          saved: false,
+          skipped: true,
+          reasonCode: 'EARLIER_OR_DUPLICATE_CHECKOUT',
+          reason: `Later or identical check-out already recorded for ${dateStr}.`,
+          recordState: existing,
+        };
+      }
+
+      return performCheckOutUpdate(Boolean(checkOutStr));
+    }
+
+    // --- Branch 3: AUTO (First-IN / Latest-OUT with cooldown) ---
+    if (!hasEffectiveRecord) {
+      return performCheckInInsertOrUpgrade();
+    }
+
+    const existingAtt = Number(existing.attendance);
+    if (existingAtt === 0) {
+      return {
+        saved: false,
+        skipped: true,
+        reasonCode: 'ALREADY_MARKED',
+        reason: `Attendance already marked Absent for ${dateStr}.`,
+        existingAttendance: existingAtt,
+        existingAttendanceLabel: ATTENDANCE_LABELS[0],
+        recordState: existing,
+      };
+    }
+
+    const checkInStr = toSchoolDateTimeStr(existing.check_in_time);
+    const checkOutStr = toSchoolDateTimeStr(existing.check_out_time);
+
+    // Admin manually marked Present/Late/Halfday without a timestamp -> backfill check_in_time
+    if (!checkInStr) {
+      await pool.query(
+        `UPDATE \`${tableMeta.table}\`
+         SET check_in_time = ?,
+             device_info = COALESCE(device_info, ?)
+         WHERE id = ?`,
+        [dateTimeStr, deviceInfo, existing.id]
+      );
+      return {
+        saved: true,
+        skipped: false,
+        action: 'check_in',
+        reasonCode: 'MARKED',
+        reason: `Check-in time recorded at ${formatTime12h(dateTimeStr.slice(11, 19))}.`,
+        attendance: existingAtt,
+        attendanceLabel: ATTENDANCE_LABELS[existingAtt] || 'Present',
+        recordState: {
+          ...existing,
+          check_in_time: dateTimeStr,
+        },
+      };
+    }
+
+    const elapsedFromIn = diffSeconds(checkInStr, dateTimeStr);
+    if (elapsedFromIn === null || elapsedFromIn < cooldownSec) {
+      const cooldownMins = Math.round(cooldownSec / 60);
+      return {
+        saved: false,
+        skipped: true,
+        reasonCode: 'WITHIN_COOLDOWN',
+        reason:
+          elapsedFromIn !== null && elapsedFromIn <= 0
+            ? `Earlier or duplicate punch for ${dateStr} ignored (first check-in preserved).`
+            : `Duplicate/rapid punch within ${cooldownMins} min of check-in ignored.`,
+        existingAttendance: existingAtt,
+        existingAttendanceLabel: ATTENDANCE_LABELS[existingAtt] || 'Marked',
+        recordState: existing,
+      };
+    }
+
+    if (checkOutStr && diffSeconds(checkOutStr, dateTimeStr) <= 0) {
+      return {
+        saved: false,
+        skipped: true,
+        reasonCode: 'EARLIER_OR_DUPLICATE_CHECKOUT',
+        reason: `Later or identical check-out already recorded for ${dateStr}.`,
+        existingAttendance: existingAtt,
+        existingAttendanceLabel: ATTENDANCE_LABELS[existingAtt] || 'Marked',
+        recordState: existing,
+      };
+    }
+
+    return performCheckOutUpdate(Boolean(checkOutStr));
   }
 
   /**
    * Process a mixed batch of Student (S), Teacher (T), and Staff (any prefix other than S/T) punches.
    * Partial batch success: invalid/unknown items are reported individually while valid items are saved.
+   * Supports First-IN / Latest-OUT check-out (with configurable cooldown) and optional explicit punchType.
    */
   static async processBatchUpload({
     schoolId,
@@ -471,6 +719,7 @@ class AttendanceDeviceModel {
     const cleanDeviceId = deviceId ? String(deviceId).trim() : '';
     const cleanDeviceName = deviceName ? String(deviceName).trim() : '';
     const deviceInfo = [cleanDeviceId, cleanDeviceName].filter(Boolean).join(' | ').slice(0, 255) || 'Attendance Device';
+    const cooldownSec = getCheckoutCooldownSec();
 
     const resultsByIndex = new Array(records.length);
     const parsedValidItems = [];
@@ -478,12 +727,13 @@ class AttendanceDeviceModel {
     const teacherCodesSet = new Set();
     const staffCodesSet = new Set();
 
-    // 1. Classify code & validate punchTime for every record independently
+    // 1. Classify code, validate punchTime & optional punchType for every record independently
     const nowDate = new Date();
     for (let i = 0; i < records.length; i += 1) {
       const rawRec = records[i] && typeof records[i] === 'object' ? records[i] : {};
       const rawCode = rawRec.code ?? rawRec.userCode ?? rawRec.entityCode ?? '';
       const rawPunchTime = rawRec.punchTime ?? rawRec.timestamp ?? rawRec.punch_time ?? rawRec.dateTime ?? null;
+      const rawPunchType = rawRec.punchType ?? rawRec.punch_type ?? rawRec.type ?? rawRec.direction ?? null;
       const customNotes = rawRec.notes ? String(rawRec.notes).trim() : '';
 
       const classified = classifyEntityCode(rawCode);
@@ -512,6 +762,21 @@ class AttendanceDeviceModel {
         continue;
       }
 
+      const parsedType = normalizePunchType(rawPunchType);
+      if (!parsedType.ok) {
+        resultsByIndex[i] = {
+          index: i,
+          code,
+          entityType,
+          date: parsedTime.dateStr,
+          punchTime: parsedTime.dateTimeStr,
+          status: 'failed',
+          reasonCode: parsedType.reasonCode,
+          reason: parsedType.reason,
+        };
+        continue;
+      }
+
       if (entityType === 'student') studentCodesSet.add(code);
       else if (entityType === 'teacher') teacherCodesSet.add(code);
       else if (entityType === 'staff') staffCodesSet.add(code);
@@ -520,6 +785,7 @@ class AttendanceDeviceModel {
         index: i,
         code,
         entityType,
+        punchType: parsedType.punchType,
         dateStr: parsedTime.dateStr,
         timeStr: parsedTime.timeStr,
         dateTimeStr: parsedTime.dateTimeStr,
@@ -600,7 +866,7 @@ class AttendanceDeviceModel {
       resolvedCandidates.push({ ...item, entity });
     }
 
-    // 3. Sort chronologically (dateTimeStr ASC, then original index ASC) so the earliest punch of the day ALWAYS wins
+    // 3. Sort chronologically (dateTimeStr ASC, then original index ASC) so First-IN & Latest-OUT are deterministic
     resolvedCandidates.sort((a, b) => {
       if (a.dateTimeStr !== b.dateTimeStr) {
         return a.dateTimeStr < b.dateTimeStr ? -1 : 1;
@@ -608,27 +874,11 @@ class AttendanceDeviceModel {
       return a.index - b.index;
     });
 
-    // 4. Deduplicate intra-batch and persist first punch per (entityType, entityId, dateStr)
-    const seenInBatch = new Set();
+    // 4. Process punches chronologically per (entityType, entityId, dateStr)
+    const batchStateMap = new Map();
 
     for (const item of resolvedCandidates) {
-      const dedupKey = `${item.entityType}:${item.entity.id}:${item.dateStr}`;
-      if (seenInBatch.has(dedupKey)) {
-        resultsByIndex[item.index] = {
-          index: item.index,
-          code: item.code,
-          entityType: item.entityType,
-          name: item.entity.name,
-          date: item.dateStr,
-          punchTime: item.dateTimeStr,
-          status: 'skipped',
-          reasonCode: 'DUPLICATE_IN_BATCH',
-          reason: `Duplicate punch for ${item.dateStr} ignored (earlier punch kept).`,
-        };
-        continue;
-      }
-      seenInBatch.add(dedupKey);
-
+      const stateKey = `${item.entityType}:${item.entity.id}:${item.dateStr}`;
       const effectiveBranchId = scopedBranchId || item.entity.branchId || null;
       let attendance = 1;
       let attendanceLabel = ATTENDANCE_LABELS[1];
@@ -657,19 +907,27 @@ class AttendanceDeviceModel {
           ? item.entity.academicYear || defaultAcademicYearId || 0
           : null;
 
-      const persistResult = await AttendanceDeviceModel.persistFirstPunch({
+      const persistResult = await AttendanceDeviceModel.persistPunch({
         entityType: item.entityType,
         schoolId,
         branchId: effectiveBranchId,
         entityId: item.entity.id,
         academicYear,
         attendance,
+        attendanceLabel,
         dateStr: item.dateStr,
         dateTimeStr: item.dateTimeStr,
+        punchType: item.punchType,
         notes,
         deviceInfo,
         markedBy,
+        cachedRecord: batchStateMap.has(stateKey) ? batchStateMap.get(stateKey) : undefined,
+        cooldownSec,
       });
+
+      if (persistResult.recordState !== undefined) {
+        batchStateMap.set(stateKey, persistResult.recordState);
+      }
 
       if (persistResult.skipped) {
         resultsByIndex[item.index] = {
@@ -697,11 +955,12 @@ class AttendanceDeviceModel {
           name: item.entity.name,
           date: item.dateStr,
           punchTime: item.dateTimeStr,
-          attendance,
-          attendanceLabel,
+          action: persistResult.action,
+          attendance: persistResult.attendance ?? attendance,
+          attendanceLabel: persistResult.attendanceLabel ?? attendanceLabel,
           status: 'saved',
-          reasonCode: 'MARKED',
-          reason: `Attendance marked as ${attendanceLabel}.`,
+          reasonCode: persistResult.reasonCode,
+          reason: persistResult.reason,
         };
       }
     }
@@ -720,12 +979,20 @@ class AttendanceDeviceModel {
 
     // 6. Compute summary in original input order
     let saved = 0;
+    let checkIns = 0;
+    let checkOuts = 0;
     let skipped = 0;
     let failed = 0;
     for (const r of resultsByIndex) {
-      if (r.status === 'saved') saved += 1;
-      else if (r.status === 'skipped') skipped += 1;
-      else failed += 1;
+      if (r.status === 'saved') {
+        saved += 1;
+        if (r.action === 'check_out') checkOuts += 1;
+        else checkIns += 1;
+      } else if (r.status === 'skipped') {
+        skipped += 1;
+      } else {
+        failed += 1;
+      }
     }
 
     return {
@@ -733,6 +1000,8 @@ class AttendanceDeviceModel {
       summary: {
         total: records.length,
         saved,
+        checkIns,
+        checkOuts,
         skipped,
         failed,
       },
@@ -745,5 +1014,7 @@ module.exports = {
   AttendanceDeviceModel,
   parsePunchTimestamp,
   resolveAttendanceStatus,
+  normalizePunchType,
+  getCheckoutCooldownSec,
   ATTENDANCE_LABELS,
 };

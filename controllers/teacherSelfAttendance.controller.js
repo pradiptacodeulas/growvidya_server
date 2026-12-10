@@ -1,12 +1,12 @@
 const TeacherSelfAttendanceModel = require('../models/teacherSelfAttendance.model');
 const ApiResponse = require('../utils/api.response');
 const { haversineMeters, isValidLatLng } = require('../utils/geo.util');
-const { nowInTz, toSchoolIso } = require('../utils/schoolTime.util');
+const { nowInTz, toSchoolIso, diffMinutes } = require('../utils/schoolTime.util');
 
 const ATTENDANCE_LABELS = { 0: 'Absent', 1: 'Present', 2: 'Late', 3: 'Half Day' };
 
 /* ---------------------------------------------------------------------------
- * Simple in-memory rate limiter for check-in (per teacher)
+ * Simple in-memory rate limiter for check-in / check-out (per teacher)
  * ------------------------------------------------------------------------- */
 const RATE_WINDOW_MS = 5 * 60 * 1000;
 const RATE_MAX = 10;
@@ -36,7 +36,70 @@ const formatTime12 = (hhmmss) => {
   return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${suffix}`;
 };
 
-const timePartOf = (dateTime) => (dateTime ? String(dateTime).replace('T', ' ').slice(11, 19) : null);
+const timePartOf = (dateTime) => {
+  if (!dateTime) return null;
+  if (dateTime instanceof Date) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(dateTime.getHours())}:${pad(dateTime.getMinutes())}:${pad(dateTime.getSeconds())}`;
+  }
+  return String(dateTime).replace('T', ' ').slice(11, 19);
+};
+
+/**
+ * Shared GPS, anti-mock, accuracy, and campus radius validation for both check-in and check-out.
+ */
+function validateGeoCheckPayload(body, geofence) {
+  const { latitude, longitude, accuracy, is_mocked } = body || {};
+
+  if (!isValidLatLng(latitude, longitude)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      message: 'Unable to read your location. Please enable GPS and try again.',
+      errors: { code: 'INVALID_LOCATION' },
+    };
+  }
+
+  if (is_mocked === true || is_mocked === 'true' || Number(is_mocked) === 1) {
+    return {
+      ok: false,
+      statusCode: 403,
+      message: 'Fake GPS detected. Please disable mock location apps and try again.',
+      errors: { code: 'MOCK_LOCATION' },
+    };
+  }
+
+  const acc = Number(accuracy);
+  if (!Number.isFinite(acc) || acc <= 0 || acc > geofence.max_accuracy_m) {
+    const shown = Number.isFinite(acc) ? Math.round(acc) : null;
+    return {
+      ok: false,
+      statusCode: 422,
+      message: `GPS signal is weak${shown ? ` (±${shown} m)` : ''}. Move to an open area and try again.`,
+      errors: { code: 'LOW_ACCURACY', accuracy_m: shown, max_accuracy_m: geofence.max_accuracy_m },
+    };
+  }
+
+  const distance = haversineMeters(Number(latitude), Number(longitude), geofence.latitude, geofence.longitude);
+  const distanceRounded = Math.round(distance * 100) / 100;
+  if (distance > geofence.radius_m) {
+    return {
+      ok: false,
+      statusCode: 403,
+      message: `You are ${Math.round(distance)} m away from campus. Allowed range: ${geofence.radius_m} m.`,
+      errors: { code: 'OUTSIDE_RADIUS', distance_m: Math.round(distance), radius_m: geofence.radius_m },
+    };
+  }
+
+  return {
+    ok: true,
+    latitude: Number(Number(latitude).toFixed(7)),
+    longitude: Number(Number(longitude).toFixed(7)),
+    accuracy: Math.round(acc * 100) / 100,
+    distance,
+    distanceRounded,
+  };
+}
 
 class TeacherSelfAttendanceController {
   static getContext(req) {
@@ -60,7 +123,7 @@ class TeacherSelfAttendanceController {
 
   /**
    * Builds the full status for the teacher for "today" (school timezone).
-   * Shared by GET /status and POST /check-in (validation order is identical).
+   * Shared by GET /status, POST /check-in, and POST /check-out.
    */
   static async buildStatus(teacherId, schoolId) {
     const now = nowInTz();
@@ -88,14 +151,53 @@ class TeacherSelfAttendanceController {
 
     const record = await TeacherSelfAttendanceModel.getTodayRecord(teacherId, schoolId, now.dateStr);
     const marked = Boolean(record && Number(record.status) === 1);
+    const attendanceNum = marked ? Number(record.attendance) : null;
+    const checkedOut = Boolean(marked && record.check_out_time);
+    const checkInIso = marked ? toSchoolIso(record.check_in_time) : null;
+    const checkOutIso = checkedOut ? toSchoolIso(record.check_out_time) : null;
+    const workingMinutes =
+      marked && record.check_in_time && record.check_out_time
+        ? diffMinutes(record.check_in_time, record.check_out_time)
+        : null;
+
     const today = {
       marked,
-      attendance: marked ? Number(record.attendance) : null,
-      label: marked ? ATTENDANCE_LABELS[Number(record.attendance)] || 'Marked' : null,
-      check_in_time: marked ? toSchoolIso(record.check_in_time) : null,
+      attendance: attendanceNum,
+      label: marked ? ATTENDANCE_LABELS[attendanceNum] || 'Marked' : null,
+      check_in_time: checkInIso,
       source: marked ? record.source || 'admin' : null,
-      distance_m: marked && record.distance_m !== null ? Number(record.distance_m) : null,
+      distance_m: marked && record.distance_m !== null && record.distance_m !== undefined ? Number(record.distance_m) : null,
+      checked_out: checkedOut,
+      check_out_time: checkOutIso,
+      check_out_source: checkedOut ? record.check_out_source || null : null,
+      check_out_distance_m:
+        checkedOut && record.check_out_distance_m !== null && record.check_out_distance_m !== undefined
+          ? Number(record.check_out_distance_m)
+          : null,
+      working_minutes: workingMinutes,
     };
+
+    // Derive check-out eligibility (no cooldown; requires active Present/Late/Half Day + campus geofence)
+    let canCheckOut = false;
+    let checkOutReason = null;
+    let checkOutMessage = null;
+
+    if (!geofenceReady) {
+      checkOutReason = 'GEOFENCE_NOT_SET';
+      checkOutMessage = 'Attendance location is not configured for your branch. Please contact the school admin.';
+    } else if (!marked) {
+      checkOutReason = 'NOT_CHECKED_IN';
+      checkOutMessage = 'Please check in first before checking out.';
+    } else if (attendanceNum === 0) {
+      checkOutReason = 'MARKED_ABSENT';
+      checkOutMessage = 'Check-out is not available because your attendance is marked Absent.';
+    } else if (checkedOut) {
+      const outTxt = checkOutIso ? ` at ${formatTime12(timePartOf(record.check_out_time))}` : '';
+      checkOutReason = 'ALREADY_CHECKED_OUT';
+      checkOutMessage = `You have already checked out${outTxt}.`;
+    } else {
+      canCheckOut = true;
+    }
 
     const leave = await TeacherSelfAttendanceModel.getTodayApprovedLeave(teacherId, schoolId, now.dateStr);
     const halfDayLeave = Boolean(leave && Number(leave.duration) === 2);
@@ -112,6 +214,9 @@ class TeacherSelfAttendanceController {
       message: null,
       extra: {},
       will_be_late: Boolean(!halfDayLeave && lateAfter && now.timeStr > lateAfter),
+      can_check_out: canCheckOut,
+      check_out_reason: checkOutReason,
+      check_out_message: checkOutMessage,
     };
 
     const block = (reason, message, extra = {}) => {
@@ -170,18 +275,21 @@ class TeacherSelfAttendanceController {
       };
     }
 
-    // 5. Already marked (by app or admin)
+    // 5. Already marked (by app, machine, or admin)
     if (marked) {
       const timeTxt = today.check_in_time ? ` at ${formatTime12(timePartOf(record.check_in_time))}` : '';
-      const msg =
-        today.source === 'admin'
-          ? `Your attendance has already been marked by the admin: ${today.label}.`
-          : `Attendance already marked${timeTxt}: ${today.label}.`;
+      const outTxt = today.check_out_time ? ` and checked out at ${formatTime12(timePartOf(record.check_out_time))}` : '';
+      const msg = checkedOut
+        ? `Checked in${timeTxt}${outTxt}.`
+        : today.source === 'admin'
+        ? `Your attendance has been marked by the admin: ${today.label}.`
+        : `Attendance already marked${timeTxt}: ${today.label}.`;
       return {
         status: block('ALREADY_MARKED', msg, {
           attendance: today.attendance,
           label: today.label,
           check_in_time: today.check_in_time,
+          check_out_time: today.check_out_time,
           source: today.source,
         }),
         cfg,
@@ -219,7 +327,7 @@ class TeacherSelfAttendanceController {
         return ApiResponse.error(res, 'Too many attempts. Please wait a few minutes and try again.', { code: 'RATE_LIMITED' }, 429);
       }
 
-      const { latitude, longitude, accuracy, is_mocked, device_info } = req.body || {};
+      const { latitude, longitude, device_info } = req.body || {};
       if (!isValidLatLng(latitude, longitude)) {
         return ApiResponse.error(res, 'Unable to read your location. Please enable GPS and try again.', { code: 'INVALID_LOCATION' }, 400);
       }
@@ -231,38 +339,13 @@ class TeacherSelfAttendanceController {
         return ApiResponse.error(res, status.message, { code: status.reason, ...status.extra }, httpByReason[status.reason] || 403);
       }
 
-      // 6. Mock / fake GPS
-      if (is_mocked === true || is_mocked === 'true' || Number(is_mocked) === 1) {
-        return ApiResponse.error(res, 'Fake GPS detected. Please disable mock location apps and try again.', { code: 'MOCK_LOCATION' }, 403);
-      }
-
-      // 7. GPS accuracy
-      const geofence = status.geofence;
-      const acc = Number(accuracy);
-      if (!Number.isFinite(acc) || acc <= 0 || acc > geofence.max_accuracy_m) {
-        const shown = Number.isFinite(acc) ? Math.round(acc) : null;
-        return ApiResponse.error(
-          res,
-          `GPS signal is weak${shown ? ` (±${shown} m)` : ''}. Move to an open area and try again.`,
-          { code: 'LOW_ACCURACY', accuracy_m: shown, max_accuracy_m: geofence.max_accuracy_m },
-          422
-        );
-      }
-
-      // 8. Distance from campus pin
-      const distance = haversineMeters(Number(latitude), Number(longitude), geofence.latitude, geofence.longitude);
-      const distanceRounded = Math.round(distance * 100) / 100;
-      if (distance > geofence.radius_m) {
-        return ApiResponse.error(
-          res,
-          `You are ${Math.round(distance)} m away from campus. Allowed range: ${geofence.radius_m} m.`,
-          { code: 'OUTSIDE_RADIUS', distance_m: Math.round(distance), radius_m: geofence.radius_m },
-          403
-        );
+      const geoCheck = validateGeoCheckPayload(req.body, status.geofence);
+      if (!geoCheck.ok) {
+        return ApiResponse.error(res, geoCheck.message, geoCheck.errors, geoCheck.statusCode);
       }
 
       // 9. Decide status: Half Day (approved half-day leave) > Late (only if cutoff set) > Present
-      const lateAfter = geofence.late_after ? `${geofence.late_after}:00`.slice(0, 8) : null;
+      const lateAfter = status.geofence.late_after ? `${status.geofence.late_after}:00`.slice(0, 8) : null;
       let attendance = 1;
       if (status.half_day_leave) attendance = 3;
       else if (lateAfter && now.timeStr > lateAfter) attendance = 2;
@@ -274,10 +357,10 @@ class TeacherSelfAttendanceController {
         attendance,
         dateStr: now.dateStr,
         checkInTime: now.dateTimeStr,
-        latitude: Number(Number(latitude).toFixed(7)),
-        longitude: Number(Number(longitude).toFixed(7)),
-        accuracy: Math.round(acc * 100) / 100,
-        distance: distanceRounded,
+        latitude: geoCheck.latitude,
+        longitude: geoCheck.longitude,
+        accuracy: geoCheck.accuracy,
+        distance: geoCheck.distanceRounded,
         deviceInfo: device_info,
         notes: status.half_day_leave ? 'Self check-in (Teacher App) - Half day leave' : 'Self check-in (Teacher App)',
       };
@@ -303,11 +386,85 @@ class TeacherSelfAttendanceController {
           attendance,
           label,
           check_in_time: now.iso,
-          distance_m: Math.round(distance),
+          distance_m: Math.round(geoCheck.distance),
           message: `Attendance marked ${label} at ${formatTime12(now.timeStr)}.`,
         },
         201
       );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /teacher/attendance/self/check-out
+   * Body: { latitude, longitude, accuracy, is_mocked, device_info }
+   */
+  static async checkOut(req, res, next) {
+    try {
+      const { teacherId, schoolId } = TeacherSelfAttendanceController.getContext(req);
+
+      if (isRateLimited(`checkout:${schoolId}:${teacherId}`)) {
+        return ApiResponse.error(res, 'Too many attempts. Please wait a few minutes and try again.', { code: 'RATE_LIMITED' }, 429);
+      }
+
+      const { latitude, longitude, device_info } = req.body || {};
+      if (!isValidLatLng(latitude, longitude)) {
+        return ApiResponse.error(res, 'Unable to read your location. Please enable GPS and try again.', { code: 'INVALID_LOCATION' }, 400);
+      }
+
+      const { status, now, record } = await TeacherSelfAttendanceController.buildStatus(teacherId, schoolId);
+
+      if (!status.can_check_out) {
+        const httpByReason = {
+          GEOFENCE_NOT_SET: 400,
+          NOT_CHECKED_IN: 409,
+          MARKED_ABSENT: 403,
+          ALREADY_CHECKED_OUT: 409,
+        };
+        const code = status.check_out_reason || 'CHECKOUT_NOT_ALLOWED';
+        return ApiResponse.error(
+          res,
+          status.check_out_message || 'Check-out is not available right now.',
+          {
+            code,
+            check_in_time: status.today.check_in_time,
+            check_out_time: status.today.check_out_time,
+          },
+          httpByReason[code] || 400
+        );
+      }
+
+      const geoCheck = validateGeoCheckPayload(req.body, status.geofence);
+      if (!geoCheck.ok) {
+        return ApiResponse.error(res, geoCheck.message, geoCheck.errors, geoCheck.statusCode);
+      }
+
+      const updated = await TeacherSelfAttendanceModel.recordAppCheckOut(record.id, {
+        checkOutTime: now.dateTimeStr,
+        latitude: geoCheck.latitude,
+        longitude: geoCheck.longitude,
+        accuracy: geoCheck.accuracy,
+        distance: geoCheck.distanceRounded,
+        deviceInfo: device_info,
+      });
+
+      if (!updated) {
+        return ApiResponse.error(res, 'You have already checked out for today.', { code: 'ALREADY_CHECKED_OUT' }, 409);
+      }
+
+      const workingMinutes = record.check_in_time ? diffMinutes(record.check_in_time, now.dateTimeStr) : null;
+      const msg = `Checked out at ${formatTime12(now.timeStr)}.`;
+
+      return ApiResponse.success(res, msg, {
+        attendance: status.today.attendance,
+        label: status.today.label,
+        check_in_time: status.today.check_in_time,
+        check_out_time: now.iso,
+        working_minutes: workingMinutes,
+        distance_m: Math.round(geoCheck.distance),
+        message: msg,
+      });
     } catch (error) {
       next(error);
     }

@@ -19,8 +19,9 @@ router.post('/student/save', TeacherAttendanceController.saveStudentAttendance);
 router.post('/qr-scan', TeacherAttendanceController.scanStudentAttendance);
 router.post('/student/qr-scan', TeacherAttendanceController.scanStudentAttendance);
 
-// Teacher Self Attendance (geofence check-in from Teacher App)
+// Teacher Self Attendance (geofence check-in & check-out from Teacher App)
 router.get('/self/status', TeacherSelfAttendanceController.getStatus);
 router.post('/self/check-in', TeacherSelfAttendanceController.checkIn);
+router.post('/self/check-out', TeacherSelfAttendanceController.checkOut);
 
 module.exports = router;

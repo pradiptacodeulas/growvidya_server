@@ -1,4 +1,12 @@
 const { pool } = require('../config/db.config');
+const {
+  nowInTz,
+  toSchoolIso,
+  toSchoolDateTimeStr,
+  diffMinutes,
+  diffSeconds,
+  normalizeTime,
+} = require('../utils/schoolTime.util');
 
 class AttendanceModel {
   /**
@@ -194,7 +202,14 @@ class AttendanceModel {
         sa.notes,
         sa.date AS attendance_date,
         sa.source,
-        sa.check_in_time
+        sa.check_in_time,
+        sa.check_out_time,
+        sa.check_out_source,
+        CASE
+          WHEN sa.check_in_time IS NOT NULL AND sa.check_out_time IS NOT NULL AND sa.check_out_time >= sa.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, sa.check_in_time, sa.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY s.roll_number ASC, s.first_name ASC
     `;
@@ -303,7 +318,14 @@ class AttendanceModel {
         sa.attendance,
         sa.notes,
         sa.source,
-        sa.check_in_time
+        sa.check_in_time,
+        sa.check_out_time,
+        sa.check_out_source,
+        CASE
+          WHEN sa.check_in_time IS NOT NULL AND sa.check_out_time IS NOT NULL AND sa.check_out_time >= sa.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, sa.check_in_time, sa.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY s.roll_number ASC, s.first_name ASC
     `;
@@ -494,9 +516,19 @@ class AttendanceModel {
         ta.date AS attendance_date,
         ta.source,
         ta.check_in_time,
+        ta.check_out_time,
+        ta.check_out_source,
         ta.distance_m,
         ta.latitude,
-        ta.longitude
+        ta.longitude,
+        ta.check_out_distance_m,
+        ta.check_out_latitude,
+        ta.check_out_longitude,
+        CASE
+          WHEN ta.check_in_time IS NOT NULL AND ta.check_out_time IS NOT NULL AND ta.check_out_time >= ta.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, ta.check_in_time, ta.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY t.id ASC
     `;
@@ -584,9 +616,19 @@ class AttendanceModel {
         ta.notes,
         ta.source,
         ta.check_in_time,
+        ta.check_out_time,
+        ta.check_out_source,
         ta.distance_m,
         ta.latitude,
-        ta.longitude
+        ta.longitude,
+        ta.check_out_distance_m,
+        ta.check_out_latitude,
+        ta.check_out_longitude,
+        CASE
+          WHEN ta.check_in_time IS NOT NULL AND ta.check_out_time IS NOT NULL AND ta.check_out_time >= ta.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, ta.check_in_time, ta.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY t.id ASC
     `;
@@ -734,7 +776,14 @@ class AttendanceModel {
         uma.notes,
         uma.date AS attendance_date,
         uma.source,
-        uma.check_in_time
+        uma.check_in_time,
+        uma.check_out_time,
+        uma.check_out_source,
+        CASE
+          WHEN uma.check_in_time IS NOT NULL AND uma.check_out_time IS NOT NULL AND uma.check_out_time >= uma.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, uma.check_in_time, uma.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY u.id ASC
     `;
@@ -821,7 +870,14 @@ class AttendanceModel {
         uma.attendance,
         uma.notes,
         uma.source,
-        uma.check_in_time
+        uma.check_in_time,
+        uma.check_out_time,
+        uma.check_out_source,
+        CASE
+          WHEN uma.check_in_time IS NOT NULL AND uma.check_out_time IS NOT NULL AND uma.check_out_time >= uma.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, uma.check_in_time, uma.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       ${baseFrom}
       ORDER BY u.id ASC
     `;
@@ -895,20 +951,36 @@ class AttendanceModel {
   }
 
   /* =========================================================================
-   * 4. QR CODE ATTENDANCE
+   * 4. QR CODE ATTENDANCE (1st Scan = Check-In, 2nd Scan = Check-Out)
    * ========================================================================= */
 
+  static formatTime12h(hhmmss) {
+    if (!hhmmss) return '';
+    const [h, m] = String(hhmmss).split(':').map(Number);
+    const suffix = h >= 12 ? 'PM' : 'AM';
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${suffix}`;
+  }
+
   /**
-   * Mark Attendance via Student ID Card QR Code (Lookup by Admission Number)
+   * Mark Attendance (Check-In & 2nd-Scan Check-Out) via Student ID Card QR Code.
+   * mode: 'auto' (default: 1st scan check-in, 2nd scan check-out) | 'check_in' | 'check_out'
    * Multi-tenant: strictly scoped to schoolId.
    */
-  static async markStudentAttendanceByQr(schoolId, { admission_number, teacherId = null, branchId = null, notes = '' }) {
+  static async markStudentAttendanceByQr(
+    schoolId,
+    { admission_number, teacherId = null, branchId = null, notes = '', mode = 'auto' }
+  ) {
     const cleanAdmissionNo = String(admission_number || '').trim();
     if (!cleanAdmissionNo) {
       const err = new Error('Student admission number is required.');
       err.statusCode = 400;
       throw err;
     }
+
+    const normalizedMode = ['check_in', 'check_out', 'auto'].includes(String(mode || 'auto').toLowerCase().trim())
+      ? String(mode || 'auto').toLowerCase().trim()
+      : 'auto';
 
     // 1. Find active student by admission_number scoped to this school
     const [students] = await pool.query(
@@ -947,14 +1019,9 @@ class AttendanceModel {
 
     const student = students[0];
     const targetBranchId = student.branch_id || AttendanceModel.cleanBranchId(branchId);
-    const todayStr = AttendanceModel.getTodayDateStr();
-
-    const now = new Date();
-    const timeStr = now.toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    });
+    const now = nowInTz();
+    const todayStr = now.dateStr;
+    const timeStr = AttendanceModel.formatTime12h(now.timeStr);
 
     const scanNote = notes && String(notes).trim()
       ? String(notes).trim()
@@ -962,44 +1029,102 @@ class AttendanceModel {
 
     // 2. Check existing attendance record for today
     const [existing] = await pool.query(
-      `SELECT id, attendance, notes, date 
+      `SELECT id, attendance, notes, date, source, check_in_time, check_out_time, status
        FROM student_attendance 
        WHERE student_id = ? 
          AND (date = ? OR DATE(date) = ?) 
          AND school_id = ? 
+       ORDER BY (status = 1) DESC, id DESC
        LIMIT 1`,
       [student.id, todayStr, todayStr, schoolId]
     );
 
     let isAlreadyMarked = false;
-    let action = 'created';
+    let isCheckedOut = false;
+    let action = 'checked_in';
+    let scanType = 'check_in';
+    let checkInIso = null;
+    let checkOutIso = null;
+    let workingMinutes = null;
 
-    if (existing && existing.length > 0) {
-      const rec = existing[0];
-      if (Number(rec.attendance) === 1) {
+    const rec = existing && existing.length > 0 ? existing[0] : null;
+    const isActivePresent = Boolean(rec && Number(rec.status) === 1 && [1, 2, 3].includes(Number(rec.attendance)));
+
+    if (isActivePresent) {
+      checkInIso = toSchoolIso(rec.check_in_time);
+
+      if (rec.check_out_time) {
+        // 3rd+ scan -> already checked out today
         isAlreadyMarked = true;
+        isCheckedOut = true;
+        action = 'already_checked_out';
+        scanType = 'none';
+        checkOutIso = toSchoolIso(rec.check_out_time);
+        workingMinutes = rec.check_in_time ? diffMinutes(rec.check_in_time, rec.check_out_time) : null;
+      } else if (normalizedMode === 'check_in') {
+        // Scanner locked to Check-In only -> do not check out
+        isAlreadyMarked = true;
+        isCheckedOut = false;
         action = 'already_marked';
+        scanType = 'none';
       } else {
-        // Was Absent, Late, or Half-day -> Update to Present
-        await pool.query(
-          `UPDATE student_attendance 
-           SET attendance = 1, 
-               notes = ?, 
-               source = 'qr',
-               check_in_time = COALESCE(check_in_time, NOW()),
-               branch_id = COALESCE(?, branch_id), 
-               academic_year = COALESCE(?, academic_year)
-           WHERE id = ?`,
-          [scanNote, targetBranchId, student.academic_year, rec.id]
+        // 2nd scan ('auto' or 'check_out') -> atomically record Check-Out
+        const [updateRes] = await pool.query(
+          `UPDATE student_attendance
+           SET check_out_time = ?,
+               check_out_source = 'qr',
+               check_out_marked_by = ?
+           WHERE id = ? AND status = 1 AND check_out_time IS NULL`,
+          [now.dateTimeStr, teacherId || null, rec.id]
         );
-        action = 'updated';
+
+        if (Number(updateRes?.affectedRows || 0) === 0) {
+          isAlreadyMarked = true;
+          isCheckedOut = true;
+          action = 'already_checked_out';
+          scanType = 'none';
+        } else {
+          isAlreadyMarked = false;
+          isCheckedOut = true;
+          action = 'checked_out';
+          scanType = 'check_out';
+          checkOutIso = now.iso;
+          workingMinutes = rec.check_in_time ? diffMinutes(rec.check_in_time, now.dateTimeStr) : null;
+        }
       }
+    } else if (normalizedMode === 'check_out') {
+      // Scanner locked to Check-Out only -> student has not checked in yet
+      isAlreadyMarked = false;
+      isCheckedOut = false;
+      action = 'not_checked_in';
+      scanType = 'none';
+    } else if (rec) {
+      // Existing row was Absent (0) or inactive -> Upgrade to Present Check-In
+      await pool.query(
+        `UPDATE student_attendance 
+         SET attendance = 1, 
+             notes = ?, 
+             status = 1,
+             source = 'qr',
+             check_in_time = ?,
+             marked_by = ?,
+             check_out_time = NULL,
+             check_out_source = NULL,
+             check_out_marked_by = NULL,
+             branch_id = COALESCE(?, branch_id), 
+             academic_year = COALESCE(?, academic_year)
+         WHERE id = ?`,
+        [scanNote, now.dateTimeStr, teacherId || null, targetBranchId, student.academic_year, rec.id]
+      );
+      action = 'checked_in';
+      scanType = 'check_in';
+      checkInIso = now.iso;
     } else {
-      // 3. Insert new attendance record
+      // 3. Insert new attendance check-in record
       await pool.query(
         `INSERT INTO student_attendance 
-          (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time)
-         VALUES (?, ?, ?, 1, ?, ?, ?, 1, 'qr', NOW())`,
+          (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time, marked_by)
+         VALUES (?, ?, ?, 1, ?, ?, ?, 1, 'qr', ?, ?)`,
         [
           schoolId,
           targetBranchId,
@@ -1007,9 +1132,13 @@ class AttendanceModel {
           student.academic_year || null,
           scanNote,
           todayStr,
+          now.dateTimeStr,
+          teacherId || null,
         ]
       );
-      action = 'created';
+      action = 'checked_in';
+      scanType = 'check_in';
+      checkInIso = now.iso;
     }
 
     return {
@@ -1033,11 +1162,158 @@ class AttendanceModel {
       attendance: {
         date: todayStr,
         time: timeStr,
-        status: 1,
-        status_text: 'Present',
+        status: action === 'not_checked_in' ? 0 : 1,
+        status_text: action === 'not_checked_in' ? 'Not Checked In' : 'Present',
         action,
+        scan_type: scanType,
+        mode: normalizedMode,
         is_already_marked: isAlreadyMarked,
+        is_checked_out: isCheckedOut,
+        check_in_time: checkInIso,
+        check_out_time: checkOutIso,
+        working_minutes: workingMinutes,
       },
+    };
+  }
+
+  /* =========================================================================
+   * 5. ADMIN MANUAL CHECK-OUT (Teacher / Staff / Student)
+   * ========================================================================= */
+
+  static async recordManualCheckOut(
+    schoolId,
+    { entityType, entityId, date, checkOutTime = null, markedBy = null, branchId = null }
+  ) {
+    const tableMeta = {
+      student: { table: 'student_attendance', fkCol: 'student_id', label: 'student' },
+      teacher: { table: 'teacher_attendance', fkCol: 'teacher_id', label: 'teacher' },
+      staff: { table: 'user_master_attendance', fkCol: 'user_master_id', label: 'staff' },
+    }[entityType];
+
+    if (!tableMeta) {
+      const err = new Error('Invalid entity type for check-out.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const parsedEntityId = Number(entityId);
+    if (!Number.isInteger(parsedEntityId) || parsedEntityId <= 0) {
+      const err = new Error(`Valid ${tableMeta.label} ID is required.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const now = nowInTz();
+    const dateStr = String(date || now.dateStr).split('T')[0].trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const err = new Error('Valid attendance date (YYYY-MM-DD) is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (dateStr > now.dateStr) {
+      const err = new Error('Future date check-out is not allowed.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    const ninetyDaysAgoStr = nowInTz(undefined, ninetyDaysAgo).dateStr;
+    if (dateStr < ninetyDaysAgoStr) {
+      const err = new Error('Attendance records older than 90 days cannot be modified.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // Resolve target check-out DATETIME in school timezone
+    let checkOutDateTimeStr = null;
+    if (checkOutTime === null || checkOutTime === undefined || String(checkOutTime).trim() === '') {
+      if (dateStr !== now.dateStr) {
+        const err = new Error('check_out_time (HH:mm) is required when recording check-out for a past date.');
+        err.statusCode = 400;
+        throw err;
+      }
+      checkOutDateTimeStr = now.dateTimeStr;
+    } else {
+      const raw = String(checkOutTime).trim();
+      const timeOnly = normalizeTime(raw);
+      if (timeOnly) {
+        checkOutDateTimeStr = `${dateStr} ${timeOnly}`;
+      } else {
+        const full = toSchoolDateTimeStr(raw);
+        if (!full || !full.startsWith(dateStr)) {
+          const err = new Error('check_out_time must be a valid time (HH:mm) matching the attendance date.');
+          err.statusCode = 400;
+          throw err;
+        }
+        checkOutDateTimeStr = full;
+      }
+    }
+
+    // Prevent future check-out time on today's date (2-minute tolerance for client/server clock drift)
+    if (dateStr === now.dateStr && diffSeconds(now.dateTimeStr, checkOutDateTimeStr) > 120) {
+      const err = new Error('Check-out time cannot be in the future.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanBranch = AttendanceModel.cleanBranchId(branchId);
+    const whereSql = cleanBranch
+      ? `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1 AND (branch_id = ? OR branch_id IS NULL)`
+      : `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1`;
+    const whereParams = cleanBranch
+      ? [schoolId, parsedEntityId, dateStr, dateStr, cleanBranch]
+      : [schoolId, parsedEntityId, dateStr, dateStr];
+
+    const [rows] = await pool.query(
+      `SELECT id, attendance, check_in_time, check_out_time
+       FROM \`${tableMeta.table}\`
+       WHERE ${whereSql}
+       ORDER BY id DESC
+       LIMIT 1`,
+      whereParams
+    );
+
+    if (!rows || rows.length === 0) {
+      const err = new Error(`No attendance record found for this ${tableMeta.label} on ${dateStr}.`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const existing = rows[0];
+    if (Number(existing.attendance) === 0) {
+      const err = new Error(`Cannot record check-out because this ${tableMeta.label} is marked Absent.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const checkInStr = toSchoolDateTimeStr(existing.check_in_time);
+    if (checkInStr && diffSeconds(checkInStr, checkOutDateTimeStr) < 0) {
+      const err = new Error('Check-out time cannot be earlier than check-in time.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    await pool.query(
+      `UPDATE \`${tableMeta.table}\`
+       SET check_out_time = ?,
+           check_out_source = 'admin',
+           check_out_marked_by = ?
+       WHERE id = ?`,
+      [checkOutDateTimeStr, markedBy || null, existing.id]
+    );
+
+    const workingMinutes = checkInStr ? diffMinutes(checkInStr, checkOutDateTimeStr) : null;
+
+    return {
+      id: existing.id,
+      entity_type: entityType,
+      entity_id: parsedEntityId,
+      date: dateStr,
+      check_in_time: toSchoolIso(existing.check_in_time),
+      check_out_time: toSchoolIso(checkOutDateTimeStr),
+      check_out_source: 'admin',
+      working_minutes: workingMinutes,
     };
   }
 }

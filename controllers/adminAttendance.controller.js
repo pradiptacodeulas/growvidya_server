@@ -161,7 +161,7 @@ class AdminAttendanceController {
       const schoolId = req.user.schoolId;
       const teacherId = req.user.userId || req.user.id;
       const branchId = req.branchId || req.body?.branch_id || null;
-      const { admission_number, notes } = req.body;
+      const { admission_number, notes, mode } = req.body;
 
       if (!admission_number || !String(admission_number).trim()) {
         return ApiResponse.error(res, 'Student admission number is required from the QR code.', null, 400);
@@ -172,11 +172,28 @@ class AdminAttendanceController {
         teacherId,
         branchId,
         notes,
+        mode,
       });
 
-      const message = result.attendance.is_already_marked
-        ? `${result.student.full_name} (${result.student.admission_number}) was already marked Present today.`
-        : `Attendance marked Present for ${result.student.full_name} (${result.student.admission_number}).`;
+      const studentLabel = `${result.student.full_name} (${result.student.admission_number})`;
+      let message;
+      switch (result.attendance.action) {
+        case 'checked_out':
+          message = `Checked out ${studentLabel} at ${result.attendance.time}.`;
+          break;
+        case 'already_checked_out':
+          message = `${studentLabel} has already checked out today.`;
+          break;
+        case 'already_marked':
+          message = `${studentLabel} was already marked Present today.`;
+          break;
+        case 'not_checked_in':
+          message = `${studentLabel} has not checked in yet today.`;
+          break;
+        default:
+          message = `Attendance marked Present for ${studentLabel} at ${result.attendance.time}.`;
+          break;
+      }
 
       return ApiResponse.success(res, message, result);
     } catch (error) {
@@ -437,6 +454,55 @@ class AdminAttendanceController {
     } catch (error) {
       next(error);
     }
+  }
+
+  /* =========================================================================
+   * 4. ADMIN MANUAL CHECK-OUT ACTIONS
+   * ========================================================================= */
+
+  static async recordManualCheckOut(entityType, req, res, next) {
+    try {
+      const schoolId = req.user.schoolId;
+      const markedBy = Number(req.user?.userId || req.user?.id) || null;
+      const rawBranch = req.branchId || req.body?.branch_id || null;
+      const branchId = rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch)) ? Number(rawBranch) : null;
+
+      const body = req.body || {};
+      const entityId =
+        entityType === 'teacher'
+          ? body.teacher_id ?? body.entity_id ?? body.id
+          : entityType === 'staff'
+          ? body.user_id ?? body.staff_id ?? body.entity_id ?? body.id
+          : body.student_id ?? body.entity_id ?? body.id;
+
+      const date = body.date || body.attendanceDate || null;
+      const checkOutTime = body.check_out_time ?? body.checkOutTime ?? null;
+
+      const result = await AttendanceModel.recordManualCheckOut(schoolId, {
+        entityType,
+        entityId,
+        date,
+        checkOutTime,
+        markedBy,
+        branchId,
+      });
+
+      return ApiResponse.success(res, 'Check-out time recorded successfully.', result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async recordStudentCheckOut(req, res, next) {
+    return AdminAttendanceController.recordManualCheckOut('student', req, res, next);
+  }
+
+  static async recordTeacherCheckOut(req, res, next) {
+    return AdminAttendanceController.recordManualCheckOut('teacher', req, res, next);
+  }
+
+  static async recordStaffCheckOut(req, res, next) {
+    return AdminAttendanceController.recordManualCheckOut('staff', req, res, next);
   }
 }
 

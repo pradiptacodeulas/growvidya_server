@@ -29,6 +29,7 @@ router.get('/meta', AdminAttendanceController.getMetaOptions);
 router.get('/student/list', AdminAttendanceController.getStudentAttendanceList);
 router.get('/student/roster', AdminAttendanceController.getStudentsForAttendance);
 router.post('/student/save', AdminAttendanceController.saveStudentAttendance);
+router.post('/student/check-out', AdminAttendanceController.recordStudentCheckOut);
 router.post('/student/qr-scan', AdminAttendanceController.scanStudentAttendance);
 router.post('/qr-scan', AdminAttendanceController.scanStudentAttendance);
 
@@ -36,10 +37,12 @@ router.post('/qr-scan', AdminAttendanceController.scanStudentAttendance);
 router.get('/teacher/list', AdminAttendanceController.getTeacherAttendanceList);
 router.get('/teacher/roster', AdminAttendanceController.getTeachersForAttendance);
 router.post('/teacher/save', AdminAttendanceController.saveTeacherAttendance);
+router.post('/teacher/check-out', AdminAttendanceController.recordTeacherCheckOut);
 
 // Staff Attendance
 router.get('/staff/list', AdminAttendanceController.getStaffAttendanceList);
 router.get('/staff/roster', AdminAttendanceController.getStaffForAttendance);
 router.post('/staff/save', AdminAttendanceController.saveStaffAttendance);
+router.post('/staff/check-out', AdminAttendanceController.recordStaffCheckOut);
 
 module.exports = router;

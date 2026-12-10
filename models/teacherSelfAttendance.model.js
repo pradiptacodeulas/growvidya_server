@@ -138,7 +138,9 @@ class TeacherSelfAttendanceModel {
    */
   static async getTodayRecord(teacherId, schoolId, dateStr) {
     const [rows] = await pool.query(
-      `SELECT id, attendance, source, check_in_time, distance_m, notes, status
+      `SELECT id, attendance, source, check_in_time, distance_m, notes, status,
+              check_out_time, check_out_source, check_out_distance_m,
+              check_out_latitude, check_out_longitude
        FROM teacher_attendance
        WHERE teacher_id = ? AND school_id = ? AND att_date = ?
        ORDER BY (status = 1) DESC, id DESC LIMIT 1`,
@@ -155,7 +157,11 @@ class TeacherSelfAttendanceModel {
       `UPDATE teacher_attendance
        SET attendance = ?, notes = ?, status = 1, source = 'app', check_in_time = ?,
            latitude = ?, longitude = ?, accuracy_m = ?, distance_m = ?, device_info = ?,
-           branch_id = COALESCE(?, branch_id), marked_by = NULL
+           branch_id = COALESCE(?, branch_id), marked_by = NULL,
+           check_out_time = NULL, check_out_source = NULL,
+           check_out_latitude = NULL, check_out_longitude = NULL,
+           check_out_accuracy_m = NULL, check_out_distance_m = NULL,
+           check_out_device_info = NULL, check_out_marked_by = NULL
        WHERE id = ? AND status != 1`,
       [
         data.attendance,
@@ -171,6 +177,34 @@ class TeacherSelfAttendanceModel {
       ]
     );
     return id;
+  }
+
+  /**
+   * Atomically record Teacher App self check-out on an active, open attendance row.
+   * Returns true if updated, false if already checked out or inactive.
+   */
+  static async recordAppCheckOut(id, data) {
+    const [result] = await pool.query(
+      `UPDATE teacher_attendance
+       SET check_out_time = ?,
+           check_out_source = 'app',
+           check_out_latitude = ?,
+           check_out_longitude = ?,
+           check_out_accuracy_m = ?,
+           check_out_distance_m = ?,
+           check_out_device_info = ?
+       WHERE id = ? AND status = 1 AND check_out_time IS NULL`,
+      [
+        data.checkOutTime,
+        data.latitude,
+        data.longitude,
+        data.accuracy,
+        data.distance,
+        data.deviceInfo ? String(data.deviceInfo).slice(0, 255) : null,
+        id,
+      ]
+    );
+    return Number(result?.affectedRows || 0) > 0;
   }
 
   static async getTodayHoliday(schoolId, branchId, dateStr) {
