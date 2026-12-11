@@ -195,6 +195,7 @@ class PermissionModel {
       // Reports
       'report/classReport',
       'report/studentReport',
+      'report/promotionReport',
       'report/attendanceReport',
       'report/calendarReport',
 
@@ -413,6 +414,7 @@ class PermissionModel {
         'records/transfercertificate',
         'report/classReport',
         'report/studentReport',
+        'report/promotionReport',
         'report/attendanceReport',
         'report/calendarReport',
         'settings/miscManagement',

@@ -42,7 +42,7 @@ class ReportModel {
     const [shifts] = await pool.query(shiftQuery, shiftParams);
 
     // 3. Classes with Shift ID
-    let classQuery = `SELECT id, shift_id, class_name, sort_order FROM class_master WHERE school_id = ? AND status = 1`;
+    let classQuery = `SELECT id, school_id, branch_id, shift_id, class_name, sort_order FROM class_master WHERE school_id = ? AND status = 1`;
     const classParams = [schoolId];
     if (branchId) {
       classQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
@@ -52,7 +52,7 @@ class ReportModel {
     const [classes] = await pool.query(classQuery, classParams);
 
     // 4. Sections with Class ID
-    let secQuery = `SELECT id, class_id, section_name, capacity FROM section_master WHERE school_id = ? AND status = 1`;
+    let secQuery = `SELECT id, school_id, branch_id, class_id, section_name, capacity FROM section_master WHERE school_id = ? AND status = 1`;
     const secParams = [schoolId];
     if (branchId) {
       secQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
@@ -101,14 +101,22 @@ class ReportModel {
       })),
       classes: classes.map((c) => ({
         id: c.id,
+        school_id: c.school_id,
+        branch_id: c.branch_id,
         shift_id: c.shift_id,
         class_name: c.class_name,
       })),
       sections: sections.map((sec) => ({
         id: sec.id,
+        school_id: sec.school_id,
+        branch_id: sec.branch_id,
         class_id: sec.class_id,
         section_name: sec.section_name,
       })),
+      promotionStatuses: [
+        { value: '3', label: 'Promoted' },
+        { value: '5', label: 'Graduated' },
+      ],
     };
   }
 
@@ -943,6 +951,353 @@ class ReportModel {
     }
 
     return events;
+  }
+
+  /**
+   * Fetches Promoted (status = 3) and Graduated (status = 5) student records
+   * strictly scoped to the logged-in user's school_id and branch_id,
+   * filtered by academic year, class, section, and promotion status.
+   */
+  static async getPromotionReport(
+    schoolId,
+    {
+      academicYearId = '',
+      classId = '',
+      sectionId = '',
+      promotionStatus = '',
+      search = '',
+      branchId = null,
+      limit = 10,
+      offset = 0,
+    } = {}
+  ) {
+    const numSchoolId = Number(schoolId);
+    const numBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+
+    const whereConditions = ['s.school_id = ?'];
+    const queryParams = [numSchoolId];
+
+    // Strict Branch ID isolation when a branch context is present
+    if (numBranchId) {
+      whereConditions.push('s.branch_id = ?');
+      queryParams.push(numBranchId);
+    }
+
+    // Promotion Status filter: Promoted (3), Graduated (5), or Both (3, 5)
+    const normalizedPromoStatus = String(promotionStatus ?? '').trim().toLowerCase();
+    let resolvedStatusLabel = 'All (Promoted & Graduated)';
+    if (normalizedPromoStatus === '3' || normalizedPromoStatus === 'promoted') {
+      whereConditions.push('s.status = 3');
+      resolvedStatusLabel = 'Promoted';
+    } else if (normalizedPromoStatus === '5' || normalizedPromoStatus === 'graduated') {
+      whereConditions.push('s.status = 5');
+      resolvedStatusLabel = 'Graduated';
+    } else {
+      whereConditions.push('s.status IN (3, 5)');
+    }
+
+    // Academic Year filter
+    const cleanAcademicYear = String(academicYearId ?? '').trim();
+    if (cleanAcademicYear && cleanAcademicYear.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanAcademicYear)) {
+        whereConditions.push('s.academic_year = ?');
+        queryParams.push(Number(cleanAcademicYear));
+      } else {
+        whereConditions.push('LOWER(TRIM(ay.academic_year)) = LOWER(TRIM(?))');
+        queryParams.push(cleanAcademicYear);
+      }
+    }
+
+    // Class filter
+    const cleanClassId = String(classId ?? '').trim();
+    if (cleanClassId && cleanClassId.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanClassId)) {
+        whereConditions.push('s.class = ?');
+        queryParams.push(Number(cleanClassId));
+      } else {
+        whereConditions.push('LOWER(TRIM(cm.class_name)) = LOWER(TRIM(?))');
+        queryParams.push(cleanClassId);
+      }
+    }
+
+    // Section filter
+    const cleanSectionId = String(sectionId ?? '').trim();
+    if (cleanSectionId && cleanSectionId.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanSectionId)) {
+        whereConditions.push('s.section = ?');
+        queryParams.push(Number(cleanSectionId));
+      } else {
+        whereConditions.push('LOWER(TRIM(sec.section_name)) = LOWER(TRIM(?))');
+        queryParams.push(cleanSectionId);
+      }
+    }
+
+    // Search filter
+    const cleanSearch = String(search ?? '').trim();
+    if (cleanSearch) {
+      const searchParam = `%${cleanSearch}%`;
+      whereConditions.push(
+        `(s.first_name LIKE ? OR s.last_name LIKE ? OR CONCAT(TRIM(IFNULL(s.first_name, '')), ' ', TRIM(IFNULL(s.last_name, ''))) LIKE ? OR s.admission_number LIKE ? OR s.roll_number LIKE ? OR s.primary_contact_number LIKE ? OR s.email_address LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)`
+      );
+      queryParams.push(
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam
+      );
+    }
+
+    const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+
+    const sql = `
+      SELECT
+        s.id AS student_id,
+        s.school_id,
+        s.branch_id,
+        brm.branch_name,
+        s.admission_number,
+        s.admission_date,
+        s.date_of_birth,
+        s.first_name,
+        s.last_name,
+        CONCAT(TRIM(IFNULL(s.first_name, '')), ' ', TRIM(IFNULL(s.last_name, ''))) AS full_name,
+        s.picture,
+        COALESCE(s.primary_contact_number, '') AS phone,
+        COALESCE(s.email_address, '') AS email,
+        g.gender AS gender,
+        s.status,
+        COALESCE(s.roll_number, '') AS roll_number,
+        s.academic_year AS academic_year_id,
+        s.class AS class_id,
+        s.section AS section_id,
+        cm.class_name,
+        sec.section_name,
+        ay.academic_year,
+        ay.start_date AS academic_year_start_date,
+        ay.end_date AS academic_year_end_date,
+        s.updated_at,
+        CONCAT(TRIM(IFNULL(p.first_name, '')), ' ', TRIM(IFNULL(p.last_name, ''))) AS parent_name,
+        COALESCE(p.phone, '') AS parent_phone
+      FROM student_master s
+      LEFT JOIN branch_master brm ON s.branch_id = brm.id AND brm.school_id = s.school_id
+      LEFT JOIN class_master cm ON s.class = cm.id AND cm.school_id = s.school_id
+      LEFT JOIN section_master sec ON s.section = sec.id AND sec.school_id = s.school_id
+      LEFT JOIN academic_year_master ay ON s.academic_year = ay.id AND ay.school_id = s.school_id
+      LEFT JOIN gender_master g ON g.id = s.gender
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
+      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      ${whereClause}
+      GROUP BY s.id
+      ORDER BY
+        CASE WHEN s.roll_number IS NULL OR TRIM(s.roll_number) = '' THEN 1 ELSE 0 END ASC,
+        CAST(s.roll_number AS UNSIGNED) ASC,
+        s.roll_number ASC,
+        s.first_name ASC,
+        s.id ASC
+      LIMIT ? OFFSET ?
+    `;
+
+    const countSql = `
+      SELECT
+        COUNT(DISTINCT s.id) AS total,
+        COUNT(DISTINCT CASE WHEN s.status = 3 THEN s.id END) AS promoted_count,
+        COUNT(DISTINCT CASE WHEN s.status = 5 THEN s.id END) AS graduated_count
+      FROM student_master s
+      LEFT JOIN class_master cm ON s.class = cm.id AND cm.school_id = s.school_id
+      LEFT JOIN section_master sec ON s.section = sec.id AND sec.school_id = s.school_id
+      LEFT JOIN academic_year_master ay ON s.academic_year = ay.id AND ay.school_id = s.school_id
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
+      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      ${whereClause}
+    `;
+
+    const [students] = await pool.query(sql, [...queryParams, Number(limit), Number(offset)]);
+    const [countResult] = await pool.query(countSql, queryParams);
+
+    const total = Number(countResult[0]?.total || 0);
+    const promotedCount = Number(countResult[0]?.promoted_count || 0);
+    const graduatedCount = Number(countResult[0]?.graduated_count || 0);
+
+    // Format academic year display and enrich with outgoing promotion history metadata
+    const AcademicModel = require('./academic.model');
+    const formatYearLabel = (row) => {
+      if (!row) return '—';
+      try {
+        const formatted = AcademicModel.formatYearRange({
+          id: row.academic_year_id || row.id,
+          academic_year: row.academic_year,
+          start_date: row.academic_year_start_date || row.start_date,
+          end_date: row.academic_year_end_date || row.end_date,
+        });
+        if (formatted) return formatted;
+      } catch (_) {}
+      return row.academic_year || '—';
+    };
+
+    (students || []).forEach((st) => {
+      st.academic_year_name = formatYearLabel(st);
+      st.promotion_status_label = Number(st.status) === 5 ? 'Graduated' : 'Promoted';
+      st.promoted_to_student_id = null;
+      st.promoted_to_class_name = null;
+      st.promoted_to_section_name = null;
+      st.promoted_to_roll_number = null;
+      st.promoted_to_academic_year = null;
+      st.promotion_action = null;
+      st.promoted_at = null;
+    });
+
+    const studentIds = (students || []).map((st) => Number(st.student_id)).filter(Boolean);
+    if (studentIds.length > 0) {
+      try {
+        const placeholders = studentIds.map(() => '?').join(',');
+        const promoParams = [numSchoolId, ...studentIds];
+        let promoSql = `
+          SELECT
+            sph.id,
+            sph.student_id,
+            sph.new_student_id,
+            sph.promotion_status,
+            sph.to_roll_number,
+            sph.promoted_at,
+            tcm.class_name AS to_class_name,
+            tsec.section_name AS to_section_name,
+            tay.id AS to_academic_year_id,
+            tay.academic_year AS to_academic_year,
+            tay.start_date AS to_academic_year_start_date,
+            tay.end_date AS to_academic_year_end_date
+          FROM student_promotion_history sph
+          LEFT JOIN class_master tcm ON sph.to_class_id = tcm.id AND tcm.school_id = sph.school_id
+          LEFT JOIN section_master tsec ON sph.to_section_id = tsec.id AND tsec.school_id = sph.school_id
+          LEFT JOIN academic_year_master tay ON sph.to_academic_year = tay.id AND tay.school_id = sph.school_id
+          WHERE sph.school_id = ? AND sph.student_id IN (${placeholders})
+        `;
+        if (numBranchId) {
+          promoSql += ` AND (sph.branch_id = ? OR sph.branch_id IS NULL)`;
+          promoParams.push(numBranchId);
+        }
+        promoSql += ` ORDER BY sph.id DESC`;
+
+        const [promoRows] = await pool.query(promoSql, promoParams);
+        const promoMap = new Map();
+        for (const pr of promoRows || []) {
+          const sid = Number(pr.student_id);
+          const existing = promoMap.get(sid);
+          const hasDistinctNew = Boolean(pr.new_student_id && Number(pr.new_student_id) !== sid);
+          if (!existing || (!existing._hasDistinctNew && hasDistinctNew)) {
+            const targetYearLabel =
+              pr.to_academic_year_id || pr.to_academic_year
+                ? formatYearLabel({
+                    id: pr.to_academic_year_id,
+                    academic_year: pr.to_academic_year,
+                    start_date: pr.to_academic_year_start_date,
+                    end_date: pr.to_academic_year_end_date,
+                  })
+                : null;
+            promoMap.set(sid, {
+              _hasDistinctNew: hasDistinctNew,
+              promoted_to_student_id: hasDistinctNew ? Number(pr.new_student_id) : null,
+              promoted_to_class_name: pr.to_class_name || null,
+              promoted_to_section_name: pr.to_section_name || null,
+              promoted_to_roll_number: pr.to_roll_number || null,
+              promoted_to_academic_year: targetYearLabel && targetYearLabel !== '—' ? targetYearLabel : null,
+              promotion_action: pr.promotion_status ? Number(pr.promotion_status) : null,
+              promoted_at: pr.promoted_at || null,
+            });
+          }
+        }
+
+        (students || []).forEach((st) => {
+          const meta = promoMap.get(Number(st.student_id));
+          if (meta) {
+            st.promoted_to_student_id = meta.promoted_to_student_id;
+            st.promoted_to_class_name = meta.promoted_to_class_name;
+            st.promoted_to_section_name = meta.promoted_to_section_name;
+            st.promoted_to_roll_number = meta.promoted_to_roll_number;
+            st.promoted_to_academic_year = meta.promoted_to_academic_year;
+            st.promotion_action = meta.promotion_action;
+            st.promoted_at = meta.promoted_at;
+          }
+        });
+      } catch (_) {}
+    }
+
+    // Build summary metadata for selected filters
+    const summary = {
+      academicYear: 'All Academic Years',
+      className: 'All Classes',
+      sectionName: 'All Sections',
+      promotionStatus: resolvedStatusLabel,
+      branchName: null,
+      totalStudents: total,
+      promotedCount,
+      graduatedCount,
+    };
+
+    if (numBranchId) {
+      const [bRow] = await pool.query(
+        `SELECT branch_name FROM branch_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        [numBranchId, numSchoolId]
+      );
+      if (bRow.length > 0) {
+        summary.branchName = bRow[0].branch_name;
+      }
+    }
+
+    if (cleanAcademicYear && cleanAcademicYear.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanAcademicYear)) {
+        const [yRow] = await pool.query(
+          `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [Number(cleanAcademicYear), numSchoolId]
+        );
+        if (yRow.length > 0) {
+          summary.academicYear = formatYearLabel(yRow[0]);
+        }
+      } else {
+        summary.academicYear = cleanAcademicYear;
+      }
+    }
+
+    if (cleanClassId && cleanClassId.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanClassId)) {
+        const [cRow] = await pool.query(
+          `SELECT class_name FROM class_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [Number(cleanClassId), numSchoolId]
+        );
+        if (cRow.length > 0) {
+          summary.className = cRow[0].class_name;
+        }
+      } else {
+        summary.className = cleanClassId;
+      }
+    }
+
+    if (cleanSectionId && cleanSectionId.toLowerCase() !== 'all') {
+      if (/^\d+$/.test(cleanSectionId)) {
+        const [secRow] = await pool.query(
+          `SELECT section_name FROM section_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [Number(cleanSectionId), numSchoolId]
+        );
+        if (secRow.length > 0) {
+          summary.sectionName = secRow[0].section_name;
+        }
+      } else {
+        summary.sectionName = cleanSectionId;
+      }
+    }
+
+    return {
+      students,
+      total,
+      summary,
+    };
   }
 }
 

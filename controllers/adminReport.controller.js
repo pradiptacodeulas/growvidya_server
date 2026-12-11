@@ -8,15 +8,22 @@ class AdminReportController {
    */
   static async getClassReportOptions(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
       const rawBranch =
-        req.query.branch_id ||
-        req.query.branchId ||
-        req.branchId ||
-        req.user?.branchId ||
-        req.user?.branch_id ||
-        null;
-      const branchId = rawBranch && rawBranch !== 'all' ? Number(rawBranch) : null;
+        req.branchId !== undefined
+          ? req.branchId
+          : (req.query.branch_id ||
+            req.query.branchId ||
+            req.user?.branchId ||
+            req.user?.branch_id ||
+            null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
       const options = await ReportModel.getFilterOptions(schoolId, branchId);
       return ApiResponse.success(res, 'Report filter options fetched successfully.', options);
     } catch (error) {
@@ -189,6 +196,79 @@ class AdminReportController {
       });
 
       return ApiResponse.success(res, 'Calendar events fetched successfully.', events);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET/POST /api/v1/admin/reports/promotion-report
+   * Returns Promoted (status = 3) and Graduated (status = 5) students
+   * strictly filtered by logged-in user's schoolId and branchId, plus
+   * academicYearId, classId, sectionId, and promotionStatus.
+   */
+  static async getPromotionReport(req, res, next) {
+    try {
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const paramsSrc = { ...req.query, ...req.body };
+
+      const academicYearId =
+        paramsSrc.academicYearId ||
+        paramsSrc.academic_year_id ||
+        paramsSrc.academic_year ||
+        paramsSrc.academicYear ||
+        '';
+      const classId = paramsSrc.classId || paramsSrc.class_id || paramsSrc.class || '';
+      const sectionId = paramsSrc.sectionId || paramsSrc.section_id || paramsSrc.section || '';
+      const promotionStatus =
+        paramsSrc.promotionStatus !== undefined
+          ? paramsSrc.promotionStatus
+          : paramsSrc.promotion_status !== undefined
+          ? paramsSrc.promotion_status
+          : paramsSrc.status !== undefined
+          ? paramsSrc.status
+          : '';
+      const search = paramsSrc.search || '';
+
+      // Strictly respect authMiddleware-resolved branch context (non-superadmins are pinned to their branch)
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (paramsSrc.branch_id || paramsSrc.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const page = Math.max(1, Number(paramsSrc.page) || 1);
+      const limit = Math.min(500, Math.max(1, Number(paramsSrc.limit) || 10));
+      const offset = (page - 1) * limit;
+
+      const { students, total, summary } = await ReportModel.getPromotionReport(schoolId, {
+        academicYearId,
+        classId,
+        sectionId,
+        promotionStatus,
+        search,
+        branchId,
+        limit,
+        offset,
+      });
+
+      return ApiResponse.success(res, 'Promotion report fetched successfully.', {
+        students,
+        summary,
+        pagination: {
+          total,
+          page,
+          limit,
+          totalPages: Math.ceil(total / limit) || 1,
+        },
+      });
     } catch (error) {
       next(error);
     }

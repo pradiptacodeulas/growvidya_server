@@ -19,6 +19,8 @@ router.use((req, res, next) => {
     targetModule = 'report/classReport';
   } else if (path.includes('student-report')) {
     targetModule = 'report/studentReport';
+  } else if (path.includes('promotion-report')) {
+    targetModule = ['report/promotionReport', 'report/studentReport'];
   } else if (path.includes('attendance-report')) {
     targetModule = 'report/attendanceReport';
   } else if (path.includes('calendar')) {
@@ -31,6 +33,7 @@ router.use((req, res, next) => {
 // Options for dropdown filter
 router.get('/class-report/options', AdminReportController.getClassReportOptions);
 router.get('/student-report/options', AdminReportController.getClassReportOptions);
+router.get('/promotion-report/options', AdminReportController.getClassReportOptions);
 router.get('/options', AdminReportController.getClassReportOptions);
 
 // Class Report queries (GET and POST)
@@ -40,6 +43,10 @@ router.post('/class-report', AdminReportController.getClassReport);
 // Student Report queries (GET and POST)
 router.get('/student-report', AdminReportController.getStudentReport);
 router.post('/student-report', AdminReportController.getStudentReport);
+
+// Promotion & Graduation Report queries (GET and POST)
+router.get('/promotion-report', AdminReportController.getPromotionReport);
+router.post('/promotion-report', AdminReportController.getPromotionReport);
 
 // Attendance Report queries (GET and POST)
 router.get('/attendance-report', AdminReportController.getAttendanceReport);
