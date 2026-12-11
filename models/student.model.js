@@ -490,6 +490,24 @@ class StudentModel {
         og.occupation AS other_guardian_occupation,
         og.relation AS other_guardian_relation,
         og.picture AS other_guardian_picture,
+        oga.country AS other_guardian_country,
+        oga.state AS other_guardian_state,
+        oga.city AS other_guardian_city,
+        oga.postal_code AS other_guardian_postal_code,
+        oga.address1 AS other_guardian_address_1,
+        oga.address2 AS other_guardian_address_2,
+        COALESCE(
+          NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(oga.address1), ''),
+            NULLIF(TRIM(oga.address2), ''),
+            NULLIF(TRIM(ogcit.name), ''),
+            NULLIF(TRIM(ogst.state), ''),
+            CASE WHEN TRIM(IFNULL(ogco.name, '')) != '' OR TRIM(IFNULL(oga.postal_code, '')) != ''
+                 THEN CONCAT_WS('-', NULLIF(TRIM(ogco.name), ''), NULLIF(TRIM(oga.postal_code), ''))
+                 ELSE NULL END
+          ), ''),
+          ''
+        ) AS other_guardian_address,
         p.id AS parent_id,
         CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, '')) AS parent_name,
         p.email AS parent_email,
@@ -530,6 +548,10 @@ class StudentModel {
       LEFT JOIN states mst ON ma.state = mst.id_state
       LEFT JOIN countries mco ON ma.country = mco.id
       LEFT JOIN parent_master og ON (stp.guardian_id = og.id AND (stp.guardian_id != stp.father_id OR stp.father_id IS NULL) AND (stp.guardian_id != stp.mother_id OR stp.mother_id IS NULL))
+      LEFT JOIN parent_master_address oga ON (og.id = oga.parent_id AND (oga.parent_type = 3 OR oga.parent_type IS NULL))
+      LEFT JOIN cities ogcit ON oga.city = ogcit.id
+      LEFT JOIN states ogst ON oga.state = ogst.id_state
+      LEFT JOIN countries ogco ON oga.country = ogco.id
       LEFT JOIN parent_master p ON (stp.guardian_id = p.id OR stp.father_id = p.id OR stp.mother_id = p.id)
       LEFT JOIN student_transport st ON (s.id = st.student_id AND st.status != 0)
       LEFT JOIN trans_route_master trm ON st.route = trm.id
@@ -584,6 +606,13 @@ class StudentModel {
       occupation: student.other_guardian_occupation || '',
       relation: student.other_guardian_relation || '',
       picture: student.other_guardian_picture || '',
+      country: student.other_guardian_country ? String(student.other_guardian_country) : '',
+      state: student.other_guardian_state ? String(student.other_guardian_state) : '',
+      city: student.other_guardian_city ? String(student.other_guardian_city) : '',
+      postal_code: student.other_guardian_postal_code || '',
+      address_1: student.other_guardian_address_1 || '',
+      address_2: student.other_guardian_address_2 || '',
+      address: student.other_guardian_address || '',
     };
 
     // Fetch student address records
@@ -2602,21 +2631,75 @@ class StudentModel {
         guardianId = motherId;
       } else if (gRel === '3') {
         const ogInfo = data.other_guardian_info || {};
-        const gPlainPass = ogInfo.phone && String(ogInfo.phone).trim() ? String(ogInfo.phone).trim() : null;
+        const gFirst = ogInfo.first_name || ogInfo.guardian_first_name || '';
+        const gLast = ogInfo.last_name || ogInfo.guardian_last_name || '';
+        const gPhone = ogInfo.phone || ogInfo.guardian_phone || null;
+        const gEmail = ogInfo.email || ogInfo.guardian_email || null;
+        const gOcc = ogInfo.occupation || ogInfo.guardian_occupation || null;
+        const gRelation = ogInfo.relation || ogInfo.guardian_relation || 'Guardian';
+        const gPicRaw = ogInfo.picture || ogInfo.guardian_picture || data.other_guardian_picture || null;
+        const guardianPic = gPicRaw
+          ? await saveBase64File(gPicRaw, 'parent/profile', 'Parent-Profile', {
+              schoolId,
+              branchId: studentBranchId,
+            })
+          : null;
+        const gCountry = ogInfo.country || ogInfo.guardian_country || null;
+        const gState = ogInfo.state || ogInfo.guardian_state || null;
+        const gCity = ogInfo.city || ogInfo.guardian_city || null;
+        const gPostal = ogInfo.postal_code || ogInfo.guardian_postal_code || '';
+        const gAddr1 = ogInfo.address_1 || ogInfo.guardian_address_1 || '';
+        const gAddr2 = ogInfo.address_2 || ogInfo.guardian_address_2 || '';
+
+        const gPlainPass = gPhone && String(gPhone).trim() ? String(gPhone).trim() : null;
         const hashedGuardianPass = gPlainPass ? await hashPassword(gPlainPass) : null;
+
+        const upsertGuardianAddress = async (targetGuardianId) => {
+          if (!targetGuardianId) return;
+          const [gaRows] = await pool.execute(
+            `SELECT id FROM parent_master_address WHERE parent_id = ? AND (parent_type = 3 OR parent_type IS NULL)`,
+            [targetGuardianId]
+          );
+          if (gaRows.length > 0) {
+            await pool.execute(
+              `UPDATE parent_master_address SET country = ?, state = ?, city = ?, postal_code = ?, address1 = ?, address2 = ? WHERE id = ?`,
+              [gCountry, gState, gCity, gPostal, gAddr1, gAddr2, gaRows[0].id]
+            );
+          } else {
+            await pool.execute(
+              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
+               VALUES (?, ?, ?, 3, ?, ?, ?, ?, ?, ?, NOW())`,
+              [schoolId, studentBranchId, targetGuardianId, gCountry, gState, gCity, gPostal, gAddr1, gAddr2]
+            );
+          }
+        };
 
         if (existingStp && existingStp.guardian_id && existingStp.guardian_id !== existingStp.father_id && existingStp.guardian_id !== existingStp.mother_id) {
           guardianId = existingStp.guardian_id;
-          await pool.execute(
-            `UPDATE parent_master SET first_name = ?, last_name = ?, phone = ?, email = ?, occupation = ?, relation = ?, password = COALESCE(NULLIF(TRIM(password), ''), ?) WHERE id = ? AND school_id = ?`,
-            [ogInfo.first_name || '', ogInfo.last_name || '', ogInfo.phone || null, ogInfo.email || null, ogInfo.occupation || null, ogInfo.relation || 'Guardian', hashedGuardianPass, guardianId, schoolId]
-          );
-        } else if (ogInfo.first_name || ogInfo.phone || ogInfo.email) {
+          let oldGuardianPic = null;
+          if (guardianPic) {
+            const [gpRows] = await pool.query('SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [guardianId, schoolId]);
+            oldGuardianPic = gpRows?.[0]?.picture || null;
+          }
+          let updateSql = `UPDATE parent_master SET first_name = ?, last_name = ?, phone = ?, email = ?, occupation = ?, relation = ?, password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
+          const params = [gFirst, gLast, gPhone, gEmail, gOcc, gRelation, hashedGuardianPass];
+          if (guardianPic) {
+            updateSql += `, picture = ?`;
+            params.push(guardianPic);
+          }
+          updateSql += ` WHERE id = ? AND school_id = ?`;
+          params.push(guardianId, schoolId);
+          await pool.execute(updateSql, params);
+          if (guardianPic && oldGuardianPic && oldGuardianPic !== guardianPic) {
+            await hardDeleteFile(oldGuardianPic, { schoolId });
+          }
+          await upsertGuardianAddress(guardianId);
+        } else if (gFirst || gPhone || gEmail) {
           let existingGuardianId = null;
-          if (ogInfo.phone || ogInfo.email) {
+          if (gPhone || gEmail) {
             const [match] = await pool.execute(
               `SELECT id FROM parent_master WHERE school_id = ? AND ((phone = ? AND ? != '') OR (email = ? AND ? != '')) AND status != 4 LIMIT 1`,
-              [schoolId, ogInfo.phone || '', ogInfo.phone || '', ogInfo.email || '', ogInfo.email || '']
+              [schoolId, gPhone || '', gPhone || '', gEmail || '', gEmail || '']
             );
             if (match && match.length > 0) {
               existingGuardianId = match[0].id;
@@ -2625,17 +2708,24 @@ class StudentModel {
 
           if (existingGuardianId) {
             guardianId = existingGuardianId;
-            await pool.execute(
-              `UPDATE parent_master SET first_name = COALESCE(NULLIF(?, ''), first_name), last_name = COALESCE(NULLIF(?, ''), last_name), phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email), occupation = COALESCE(NULLIF(?, ''), occupation), relation = COALESCE(NULLIF(?, ''), relation), password = COALESCE(NULLIF(TRIM(password), ''), ?) WHERE id = ? AND school_id = ?`,
-              [ogInfo.first_name || '', ogInfo.last_name || '', ogInfo.phone || null, ogInfo.email || null, ogInfo.occupation || null, ogInfo.relation || null, hashedGuardianPass, guardianId, schoolId]
-            );
+            let updateSql = `UPDATE parent_master SET first_name = COALESCE(NULLIF(?, ''), first_name), last_name = COALESCE(NULLIF(?, ''), last_name), phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email), occupation = COALESCE(NULLIF(?, ''), occupation), relation = COALESCE(NULLIF(?, ''), relation), password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
+            const params = [gFirst, gLast, gPhone, gEmail, gOcc, gRelation, hashedGuardianPass];
+            if (guardianPic) {
+              updateSql += `, picture = ?`;
+              params.push(guardianPic);
+            }
+            updateSql += ` WHERE id = ? AND school_id = ?`;
+            params.push(guardianId, schoolId);
+            await pool.execute(updateSql, params);
+            await upsertGuardianAddress(guardianId);
           } else {
             const [gRes] = await pool.execute(
-              `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, password, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, ?, 1, NOW())`,
-              [schoolId, studentBranchId, ogInfo.first_name || '', ogInfo.last_name || '', ogInfo.phone || null, ogInfo.email || null, ogInfo.occupation || null, ogInfo.relation || 'Guardian', hashedGuardianPass]
+              `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, ?, ?, 1, NOW())`,
+              [schoolId, studentBranchId, gFirst, gLast, gPhone, gEmail, gOcc, gRelation, guardianPic, hashedGuardianPass]
             );
             guardianId = gRes.insertId;
+            await upsertGuardianAddress(guardianId);
           }
         }
       }
