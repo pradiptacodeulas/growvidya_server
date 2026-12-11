@@ -21,8 +21,10 @@ router.get('/conversation', MessageController.getConversation);
 // Send message (REST fallback)
 router.post('/send', MessageController.sendMessage);
 
-// Mark messages from a contact as read
+// Mark messages from a contact as read / all read / conversation unread
 router.post('/read', MessageController.markAsRead);
+router.post('/read-all', MessageController.markAllAsRead);
+router.post('/unread', MessageController.markAsUnread);
 
 // Delete message (soft delete)
 router.delete('/:id', MessageController.deleteMessage);

@@ -856,6 +856,112 @@ class MessageModel {
   }
 
   /**
+   * Get unread message count and distinct unread conversation count using idx_msg_unread
+   */
+  static async getUnreadSummary({ school_id, userId, role }) {
+    if (!school_id) throw new Error('school_id is required');
+    const sql = `
+      SELECT COUNT(*) AS unreadCount, COUNT(DISTINCT CONCAT(sender_role, '_', sender)) AS unreadConversations
+      FROM message
+      WHERE school_id = ? AND reciver = ? AND receiver_role = ? AND seen = 0 AND status = 1
+    `;
+
+    const [rows] = await pool.query(sql, [
+      Number(school_id),
+      Number(userId),
+      String(role).toLowerCase(),
+    ]);
+
+    return {
+      unreadCount: Number(rows[0]?.unreadCount || 0),
+      unreadConversations: Number(rows[0]?.unreadConversations || 0),
+    };
+  }
+
+  /**
+   * Mark all unread active incoming messages as read for the current user
+   */
+  static async markAllMessagesAsRead({ school_id, currentUserId, currentUserRole }) {
+    if (!school_id) throw new Error('school_id is required');
+    const parsedSchoolId = Number(school_id);
+    const parsedUserId = Number(currentUserId);
+    const normalizedRole = String(currentUserRole).toLowerCase();
+
+    const [senderRows] = await pool.query(
+      `SELECT DISTINCT sender, sender_role
+       FROM message
+       WHERE school_id = ? AND reciver = ? AND receiver_role = ? AND seen = 0 AND status = 1`,
+      [parsedSchoolId, parsedUserId, normalizedRole]
+    );
+
+    const [result] = await pool.execute(
+      `UPDATE message
+       SET seen = 1
+       WHERE school_id = ? AND reciver = ? AND receiver_role = ? AND seen = 0 AND status = 1`,
+      [parsedSchoolId, parsedUserId, normalizedRole]
+    );
+
+    const senders = (senderRows || []).map((row) => ({
+      senderId: Number(row.sender),
+      senderRole: String(row.sender_role).toLowerCase(),
+    }));
+
+    return {
+      affectedRows: Number(result.affectedRows || 0),
+      senders,
+    };
+  }
+
+  /**
+   * Mark a conversation as unread by setting seen = 0 on the latest active incoming message
+   */
+  static async markConversationAsUnread({
+    school_id,
+    currentUserId,
+    currentUserRole,
+    senderId,
+    senderRole,
+  }) {
+    if (!school_id) throw new Error('school_id is required');
+    const parsedSchoolId = Number(school_id);
+    const parsedUserId = Number(currentUserId);
+    const normalizedUserRole = String(currentUserRole).toLowerCase();
+    const parsedSenderId = Number(senderId);
+    const normalizedSenderRole = String(senderRole).toLowerCase();
+
+    const [latestRows] = await pool.query(
+      `SELECT id
+       FROM message
+       WHERE school_id = ?
+         AND reciver = ?
+         AND receiver_role = ?
+         AND sender = ?
+         AND sender_role = ?
+         AND status = 1
+       ORDER BY id DESC
+       LIMIT 1`,
+      [parsedSchoolId, parsedUserId, normalizedUserRole, parsedSenderId, normalizedSenderRole]
+    );
+
+    if (!latestRows || latestRows.length === 0) {
+      return { affectedRows: 0, messageId: null };
+    }
+
+    const messageId = Number(latestRows[0].id);
+    const [result] = await pool.execute(
+      `UPDATE message
+       SET seen = 0
+       WHERE id = ? AND school_id = ?`,
+      [messageId, parsedSchoolId]
+    );
+
+    return {
+      affectedRows: Number(result.affectedRows || 0),
+      messageId,
+    };
+  }
+
+  /**
    * Delete a message (soft delete)
    */
   static async deleteMessage({ school_id, messageId, userId, role }) {

@@ -1,6 +1,28 @@
 const webpush = require('web-push');
 const { firebaseMessaging } = require('../config/firebase.config');
 const DeviceTokenModel = require('../models/deviceToken.model');
+const AppNotificationModel = require('../models/appNotification.model');
+
+/**
+ * Lazy loader for Socket.IO helpers to prevent circular dependency
+ * (socket.service.js imports PushNotificationService at top level).
+ */
+function getSocketHelpers() {
+  try {
+    return require('./socket.service');
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Bell notifications must stay strictly separate from chat messages and diagnostic self-tests.
+ */
+function shouldPersistInApp(category, skipInbox) {
+  if (skipInbox === true) return false;
+  const normalizedCategory = String(category || '').trim().toLowerCase();
+  return !['chat', 'system_test'].includes(normalizedCategory);
+}
 
 // Initialize Web Push with VAPID credentials from environment variables (no hardcoded fallback)
 const isVapidConfigured = Boolean(
@@ -325,6 +347,7 @@ class PushNotificationService {
    */
   static async sendToUser({
     school_id = null,
+    branch_id = null,
     user_id,
     role,
     title,
@@ -332,10 +355,48 @@ class PushNotificationService {
     data = {},
     category = 'general',
     excludeEndpointHash = null,
+    skipInbox = false,
   }) {
     if (!user_id || !role) return { success: false, error: 'User ID and Role are required' };
 
     const resolvedSchoolId = Number(school_id) || null;
+    const rawRoleLower = String(role || '').trim().toLowerCase();
+
+    // Persist in-app bell notification & emit real-time Socket.IO event BEFORE device-token checks
+    // so users without push permissions/tokens still receive bell notifications.
+    if (resolvedSchoolId && rawRoleLower !== 'saas_admin' && shouldPersistInApp(category, skipInbox)) {
+      try {
+        const normalizedRole = AppNotificationModel.normalizeRole(role);
+        const eventKey = data?.eventKey || null;
+        const savedNotification = await AppNotificationModel.createUserNotification({
+          school_id: resolvedSchoolId,
+          branch_id,
+          user_id,
+          role: normalizedRole,
+          title,
+          body,
+          category,
+          event_key: eventKey,
+          data,
+        });
+
+        const socketHelpers = getSocketHelpers();
+        if (socketHelpers && typeof socketHelpers.getIO === 'function') {
+          try {
+            const io = socketHelpers.getIO();
+            io.to(socketHelpers.getUserRoom(resolvedSchoolId, normalizedRole, user_id)).emit(
+              'notification_received',
+              savedNotification
+            );
+          } catch (_) {
+            // Socket.IO may not be initialized in standalone scripts/tests
+          }
+        }
+      } catch (inAppErr) {
+        console.warn('[PushNotificationService.sendToUser] In-app persistence failed:', inAppErr?.message);
+      }
+    }
+
     const activeDevices = await DeviceTokenModel.getActiveTokensForUser(user_id, role, resolvedSchoolId);
     if (!activeDevices || activeDevices.length === 0) {
       return { success: true, sentCount: 0, message: 'No active device tokens found for user' };
@@ -615,9 +676,50 @@ class PushNotificationService {
     body,
     data = {},
     category = 'announcement',
+    skipInbox = false,
   }) {
     const resolvedSchoolId = Number(school_id) || null;
     if (!resolvedSchoolId) return { success: false, error: 'Valid school_id is required' };
+
+    // Persist in-app role broadcast & emit real-time Socket.IO event BEFORE device-token checks
+    if (shouldPersistInApp(category, skipInbox)) {
+      try {
+        const eventKey = data?.eventKey || null;
+        const { notification, normalizedRoles } =
+          await AppNotificationModel.createRoleBroadcastNotification({
+            school_id: resolvedSchoolId,
+            branch_id,
+            roles,
+            title,
+            body,
+            category,
+            event_key: eventKey,
+            data,
+          });
+
+        const socketHelpers = getSocketHelpers();
+        if (socketHelpers && typeof socketHelpers.getIO === 'function' && notification) {
+          try {
+            const io = socketHelpers.getIO();
+            const payload = {
+              ...notification,
+              branch_id: notification.branch_id ?? (branch_id ? Number(branch_id) : null),
+            };
+            if (normalizedRoles === null) {
+              io.to(`school_${resolvedSchoolId}`).emit('notification_received', payload);
+            } else {
+              for (const r of normalizedRoles) {
+                io.to(socketHelpers.getRoleRoom(resolvedSchoolId, r)).emit('notification_received', payload);
+              }
+            }
+          } catch (_) {
+            // Socket.IO may not be initialized in standalone scripts/tests
+          }
+        }
+      } catch (inAppErr) {
+        console.warn('[PushNotificationService.sendToRoles] In-app persistence failed:', inAppErr?.message);
+      }
+    }
 
     const activeDevices = await DeviceTokenModel.getActiveTokensForRoles(roles, resolvedSchoolId, branch_id);
     if (!activeDevices || activeDevices.length === 0) {
@@ -645,6 +747,7 @@ class PushNotificationService {
     body,
     data = {},
     category = 'announcement',
+    skipInbox = false,
   }) {
     if (!recipients || recipients.length === 0) {
       return { success: true, sentCount: 0, message: 'No recipients provided' };
@@ -652,6 +755,43 @@ class PushNotificationService {
 
     const resolvedSchoolId = Number(school_id) || null;
     if (!resolvedSchoolId) return { success: false, error: 'Valid school_id is required' };
+
+    // Persist in-app targeted notifications & emit real-time Socket.IO events BEFORE device-token checks
+    if (shouldPersistInApp(category, skipInbox)) {
+      try {
+        const eventKey = data?.eventKey || null;
+        const createdItems = await AppNotificationModel.createTargetedNotifications({
+          school_id: resolvedSchoolId,
+          branch_id,
+          recipients,
+          title,
+          body,
+          category,
+          event_key: eventKey,
+          data,
+        });
+
+        const socketHelpers = getSocketHelpers();
+        if (socketHelpers && typeof socketHelpers.getIO === 'function' && createdItems.length > 0) {
+          try {
+            const io = socketHelpers.getIO();
+            for (const item of createdItems) {
+              io.to(socketHelpers.getUserRoom(resolvedSchoolId, item.role, item.user_id)).emit(
+                'notification_received',
+                item.notification
+              );
+            }
+          } catch (_) {
+            // Socket.IO may not be initialized in standalone scripts/tests
+          }
+        }
+      } catch (inAppErr) {
+        console.warn(
+          '[PushNotificationService.sendToTargetedRecipients] In-app persistence failed:',
+          inAppErr?.message
+        );
+      }
+    }
 
     const activeDevices = await DeviceTokenModel.getActiveTokensForTargetedRecipients(
       recipients,

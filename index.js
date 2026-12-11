@@ -12,6 +12,7 @@ const MessageModel = require('./models/message.model');
 const BranchModel = require('./models/branch.model');
 const SupportTicketModel = require('./models/supportTicket.model');
 const DeviceTokenModel = require('./models/deviceToken.model');
+const AppNotificationModel = require('./models/appNotification.model');
 const TeacherSelfAttendanceModel = require('./models/teacherSelfAttendance.model');
 const SubscriptionSchemaModel = require('./models/subscriptionSchema.model');
 const FileStorageLedgerModel = require('./models/fileStorageLedger.model');
@@ -137,6 +138,7 @@ async function startServer() {
     await MessageModel.initTable();
     await SupportTicketModel.initTable();
     await DeviceTokenModel.initTable();
+    await AppNotificationModel.initTable();
     await AdminExaminationModel.initTable();
     await AcademicModel.ensureAssignmentSchema();
     await InventorySettingModel.initTable();

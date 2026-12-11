@@ -368,6 +368,12 @@ function initSocket(server, config = {}) {
           senderRole: normalizedSenderRole,
         });
 
+        const { unreadCount, unreadConversations } = await MessageModel.getUnreadSummary({
+          school_id: schoolId,
+          userId,
+          role,
+        });
+
         const senderRoom = getUserRoom(schoolId, normalizedSenderRole, senderId);
         io.to(senderRoom).emit('messages_read', {
           readerId: userId,
@@ -377,10 +383,12 @@ function initSocket(server, config = {}) {
         socket.to(userRoom).emit('unread_count_updated', {
           senderId: Number(senderId),
           senderRole: normalizedSenderRole,
+          unreadCount,
+          unreadConversations,
         });
 
         if (typeof callback === 'function') {
-          callback({ success: true });
+          callback({ success: true, unreadCount, unreadConversations });
         }
       } catch (err) {
         console.error('[Socket mark_read error]:', err);

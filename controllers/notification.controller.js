@@ -1,9 +1,31 @@
 const DeviceTokenModel = require('../models/deviceToken.model');
+const AppNotificationModel = require('../models/appNotification.model');
+const MessageModel = require('../models/message.model');
 const PushNotificationService = require('../services/pushNotification.service');
+const { getIO, getUserRoom } = require('../services/socket.service');
+
+function parsePositiveBranchId(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (String(value).trim().toLowerCase() === 'all') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function emitNotificationUnreadUpdated(actor, payload) {
+  try {
+    const io = getIO();
+    io.to(getUserRoom(actor.schoolId, actor.role, actor.userId)).emit(
+      'notification_unread_updated',
+      payload
+    );
+  } catch (_) {
+    // Socket.IO may not be active in some standalone/test contexts
+  }
+}
 
 /**
  * Resolve normalized authenticated actor context from either SaaS Admin (`req.saasAdmin`)
- * or School Portal (`req.user`). Kept in one helper so register, unregister, and test
+ * or School Portal (`req.user`). Kept in one helper so register, unregister, inbox, and test
  * endpoints always agree on user ID, role, school ID, and branch ID.
  */
 function resolveAuthenticatedActor(req) {
@@ -23,10 +45,7 @@ function resolveAuthenticatedActor(req) {
   }
 
   const rawRole = String(req.user?.roleName || req.user?.role || req.user?.portalType || '').toLowerCase();
-  let role = 'admin';
-  if (rawRole.includes('student')) role = 'student';
-  else if (rawRole.includes('parent')) role = 'parent';
-  else if (rawRole.includes('teacher')) role = 'teacher';
+  const role = AppNotificationModel.normalizeRole(rawRole);
 
   const userId = Number(
     req.user?.userId ||
@@ -39,7 +58,12 @@ function resolveAuthenticatedActor(req) {
     return { error: 'Unable to resolve authenticated user ID', statusCode: 401 };
   }
 
-  const branchId = req.user?.branch_id || req.user?.branchId || req.branchId || null;
+  const branchId =
+    parsePositiveBranchId(req.user?.branch_id) ||
+    parsePositiveBranchId(req.user?.branchId) ||
+    parsePositiveBranchId(req.branchId) ||
+    parsePositiveBranchId(req.headers?.['x-branch-id']) ||
+    null;
 
   return {
     isSaasAdmin: false,
@@ -202,6 +226,343 @@ class NotificationController {
       });
     } catch (err) {
       console.error('[sendTestPush Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * GET / - Paginated in-app notification bell inbox
+   */
+  static async listNotifications(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            notifications: [],
+            unreadCount: 0,
+            pagination: { page: 1, limit: 20, total: 0, hasMore: false },
+          },
+        });
+      }
+
+      const { page = 1, limit = 20, filter = 'all', category = null } = req.query || {};
+      const result = await AppNotificationModel.listNotifications({
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+        page,
+        limit,
+        filter,
+        category,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      console.error('[listNotifications Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * GET /unread-count - In-app bell unread count (strictly excludes chat & system_test)
+   */
+  static async getUnreadCount(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(200).json({
+          success: true,
+          data: { unreadCount: 0 },
+          unreadCount: 0,
+        });
+      }
+
+      const unreadCount = await AppNotificationModel.getUnreadCount({
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+      });
+
+      return res.status(200).json({
+        success: true,
+        data: { unreadCount },
+        unreadCount,
+      });
+    } catch (err) {
+      console.error('[getUnreadCount Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * GET /badge-counts - Combined navbar/tab-bar badge counts (bell + chat strictly separated)
+   */
+  static async getBadgeCounts(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            notificationUnreadCount: 0,
+            chatUnreadCount: 0,
+            chatUnreadConversations: 0,
+          },
+        });
+      }
+
+      const [notificationUnreadCount, chatSummary] = await Promise.all([
+        AppNotificationModel.getUnreadCount({
+          school_id: actor.schoolId,
+          branch_id: actor.branchId,
+          user_id: actor.userId,
+          role: actor.role,
+        }),
+        MessageModel.getUnreadSummary({
+          school_id: actor.schoolId,
+          userId: actor.userId,
+          role: actor.role,
+        }),
+      ]);
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          notificationUnreadCount,
+          chatUnreadCount: chatSummary.unreadCount,
+          chatUnreadConversations: chatSummary.unreadConversations,
+        },
+      });
+    } catch (err) {
+      console.error('[getBadgeCounts Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * PATCH|POST /read-all - Mark all visible bell notifications as read
+   */
+  static async markAllAsRead(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(403).json({
+          success: false,
+          message: 'In-app school notification inbox is not available for SaaS Admin accounts.',
+        });
+      }
+
+      const result = await AppNotificationModel.markAllAsRead({
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+      });
+
+      emitNotificationUnreadUpdated(actor, {
+        unreadCount: 0,
+        readAll: true,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: 'All notifications marked as read.',
+        data: { unreadCount: result.unreadCount },
+        unreadCount: result.unreadCount,
+      });
+    } catch (err) {
+      console.error('[markAllAsRead Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * PATCH|POST /:id/read - Mark a single visible notification as read
+   */
+  static async markAsRead(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(403).json({
+          success: false,
+          message: 'In-app school notification inbox is not available for SaaS Admin accounts.',
+        });
+      }
+
+      const notificationId = Number(req.params.id);
+      if (!notificationId || !Number.isFinite(notificationId)) {
+        return res.status(400).json({ success: false, message: 'Valid notification ID is required.' });
+      }
+
+      const result = await AppNotificationModel.markAsRead({
+        notification_id: notificationId,
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+      });
+
+      if (!result.found) {
+        return res.status(404).json({ success: false, message: 'Notification not found.' });
+      }
+
+      emitNotificationUnreadUpdated(actor, {
+        unreadCount: result.unreadCount,
+        notificationId,
+        is_read: true,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: 'Notification marked as read.',
+        data: {
+          notificationId,
+          is_read: true,
+          unreadCount: result.unreadCount,
+        },
+        unreadCount: result.unreadCount,
+      });
+    } catch (err) {
+      console.error('[markAsRead Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * PATCH|POST /:id/unread - Mark a single visible notification as unread
+   */
+  static async markAsUnread(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(403).json({
+          success: false,
+          message: 'In-app school notification inbox is not available for SaaS Admin accounts.',
+        });
+      }
+
+      const notificationId = Number(req.params.id);
+      if (!notificationId || !Number.isFinite(notificationId)) {
+        return res.status(400).json({ success: false, message: 'Valid notification ID is required.' });
+      }
+
+      const result = await AppNotificationModel.markAsUnread({
+        notification_id: notificationId,
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+      });
+
+      if (!result.found) {
+        return res.status(404).json({ success: false, message: 'Notification not found.' });
+      }
+
+      emitNotificationUnreadUpdated(actor, {
+        unreadCount: result.unreadCount,
+        notificationId,
+        is_read: false,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: 'Notification marked as unread.',
+        data: {
+          notificationId,
+          is_read: false,
+          unreadCount: result.unreadCount,
+        },
+        unreadCount: result.unreadCount,
+      });
+    } catch (err) {
+      console.error('[markAsUnread Error]:', err);
+      return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+    }
+  }
+
+  /**
+   * DELETE /:id - Dismiss (hide) a single visible notification for this user
+   */
+  static async dismissNotification(req, res) {
+    try {
+      const actor = resolveAuthenticatedActor(req);
+      if (actor.error) {
+        return res.status(actor.statusCode || 401).json({ success: false, message: actor.error });
+      }
+
+      if (actor.isSaasAdmin || !actor.schoolId) {
+        return res.status(403).json({
+          success: false,
+          message: 'In-app school notification inbox is not available for SaaS Admin accounts.',
+        });
+      }
+
+      const notificationId = Number(req.params.id);
+      if (!notificationId || !Number.isFinite(notificationId)) {
+        return res.status(400).json({ success: false, message: 'Valid notification ID is required.' });
+      }
+
+      const result = await AppNotificationModel.dismissNotification({
+        notification_id: notificationId,
+        school_id: actor.schoolId,
+        branch_id: actor.branchId,
+        user_id: actor.userId,
+        role: actor.role,
+      });
+
+      if (!result.found) {
+        return res.status(404).json({ success: false, message: 'Notification not found.' });
+      }
+
+      emitNotificationUnreadUpdated(actor, {
+        unreadCount: result.unreadCount,
+        notificationId,
+        dismissed: true,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: 'Notification dismissed.',
+        data: {
+          notificationId,
+          dismissed: true,
+          unreadCount: result.unreadCount,
+        },
+        unreadCount: result.unreadCount,
+      });
+    } catch (err) {
+      console.error('[dismissNotification Error]:', err);
       return res.status(500).json({ success: false, message: err.message || 'Internal server error' });
     }
   }

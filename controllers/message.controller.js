@@ -99,13 +99,25 @@ class MessageController {
         senderRole: contactRole,
       });
 
-      // If any messages were marked as read, notify sender over socket
+      // If any messages were marked as read, notify sender AND sync reader's own devices over socket
       if (affected > 0) {
+        const { unreadCount, unreadConversations } = await MessageModel.getUnreadSummary({
+          school_id: schoolId,
+          userId,
+          role,
+        });
+
         try {
           const io = getIO();
           io.to(getUserRoom(schoolId, contactRole, contactId)).emit('messages_read', {
             readerId: userId,
             readerRole: role,
+          });
+          io.to(getUserRoom(schoolId, role, userId)).emit('unread_count_updated', {
+            senderId: contactId,
+            senderRole: contactRole,
+            unreadCount,
+            unreadConversations,
           });
         } catch (_) {
           // Socket might not be active in some test environments
@@ -245,40 +257,150 @@ class MessageController {
         return ApiResponse.error(res, 'senderId and senderRole are required.', null, 400);
       }
 
+      const numericSenderId = Number(senderId);
+      const normalizedSenderRole = String(senderRole).toLowerCase();
+
       const affected = await MessageModel.markMessagesAsRead({
         school_id: schoolId,
         currentUserId: userId,
         currentUserRole: role,
-        senderId: Number(senderId),
-        senderRole: String(senderRole).toLowerCase(),
+        senderId: numericSenderId,
+        senderRole: normalizedSenderRole,
+      });
+
+      const { unreadCount, unreadConversations } = await MessageModel.getUnreadSummary({
+        school_id: schoolId,
+        userId,
+        role,
       });
 
       try {
         const io = getIO();
-        io.to(getUserRoom(schoolId, String(senderRole).toLowerCase(), Number(senderId))).emit('messages_read', {
+        io.to(getUserRoom(schoolId, normalizedSenderRole, numericSenderId)).emit('messages_read', {
           readerId: userId,
           readerRole: role,
         });
+        io.to(getUserRoom(schoolId, role, userId)).emit('unread_count_updated', {
+          senderId: numericSenderId,
+          senderRole: normalizedSenderRole,
+          unreadCount,
+          unreadConversations,
+        });
       } catch (_) {}
 
-      return ApiResponse.success(res, 'Messages marked as read.', { affectedRows: affected });
+      return ApiResponse.success(res, 'Messages marked as read.', {
+        affectedRows: affected,
+        unreadCount,
+        unreadConversations,
+      });
     } catch (error) {
       next(error);
     }
   }
 
   /**
-   * Get total unread count for current user
+   * Mark all incoming unread messages as read for current user
    */
-  static async getUnreadCount(req, res, next) {
+  static async markAllAsRead(req, res, next) {
     try {
       const { userId, role, schoolId } = MessageController.extractUserInfo(req);
-      const count = await MessageModel.getTotalUnreadCount({
+
+      const { affectedRows, senders } = await MessageModel.markAllMessagesAsRead({
+        school_id: schoolId,
+        currentUserId: userId,
+        currentUserRole: role,
+      });
+
+      try {
+        const io = getIO();
+        for (const s of senders) {
+          io.to(getUserRoom(schoolId, s.senderRole, s.senderId)).emit('messages_read', {
+            readerId: userId,
+            readerRole: role,
+          });
+        }
+        io.to(getUserRoom(schoolId, role, userId)).emit('unread_count_updated', {
+          unreadCount: 0,
+          unreadConversations: 0,
+          readAll: true,
+        });
+      } catch (_) {}
+
+      return ApiResponse.success(res, 'All messages marked as read.', {
+        affectedRows,
+        unreadCount: 0,
+        unreadConversations: 0,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Mark a conversation as unread (latest incoming active message seen = 0)
+   */
+  static async markAsUnread(req, res, next) {
+    try {
+      const { userId, role, schoolId } = MessageController.extractUserInfo(req);
+      const { senderId, senderRole } = req.body || {};
+
+      if (!senderId || !senderRole) {
+        return ApiResponse.error(res, 'senderId and senderRole are required.', null, 400);
+      }
+
+      const numericSenderId = Number(senderId);
+      const normalizedSenderRole = String(senderRole).toLowerCase();
+
+      const { affectedRows, messageId } = await MessageModel.markConversationAsUnread({
+        school_id: schoolId,
+        currentUserId: userId,
+        currentUserRole: role,
+        senderId: numericSenderId,
+        senderRole: normalizedSenderRole,
+      });
+
+      const { unreadCount, unreadConversations } = await MessageModel.getUnreadSummary({
         school_id: schoolId,
         userId,
         role,
       });
-      return ApiResponse.success(res, 'Unread count fetched.', { unreadCount: count });
+
+      try {
+        const io = getIO();
+        io.to(getUserRoom(schoolId, role, userId)).emit('unread_count_updated', {
+          senderId: numericSenderId,
+          senderRole: normalizedSenderRole,
+          unreadCount,
+          unreadConversations,
+        });
+      } catch (_) {}
+
+      return ApiResponse.success(res, 'Conversation marked as unread.', {
+        affectedRows,
+        messageId,
+        unreadCount,
+        unreadConversations,
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Get total unread count and unread conversation count for current user
+   */
+  static async getUnreadCount(req, res, next) {
+    try {
+      const { userId, role, schoolId } = MessageController.extractUserInfo(req);
+      const { unreadCount, unreadConversations } = await MessageModel.getUnreadSummary({
+        school_id: schoolId,
+        userId,
+        role,
+      });
+      return ApiResponse.success(res, 'Unread count fetched.', {
+        unreadCount,
+        unreadConversations,
+      });
     } catch (error) {
       next(error);
     }
