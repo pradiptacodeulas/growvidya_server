@@ -20,11 +20,15 @@ class TeacherPayrollController {
     try {
       const schoolId = TeacherPayrollController.getSchoolId(req);
       const teacherId = TeacherPayrollController.getTeacherId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const { search } = req.query;
+      const branchId = PayrollModel.normalizeBranchId(
+        req.branchId || req.query.branch_id || req.query.branchId || null
+      );
+      const { search, salary_month, payment_status } = req.query;
 
       const filters = {
         search,
+        salary_month: PayrollModel.normalizeMonthYM(salary_month),
+        payment_status,
         user_type: 2, // 2 = Teacher
         employee_id: teacherId,
         branchId,

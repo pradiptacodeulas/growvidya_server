@@ -2,8 +2,51 @@ const { pool } = require('../config/db.config');
 const SalaryDateModel = require('./salaryDate.model');
 
 class PayrollModel {
+  static normalizeBranchId(branchId) {
+    if (branchId === undefined || branchId === null || branchId === '' || branchId === 'all') {
+      return null;
+    }
+    const num = Number(branchId);
+    return Number.isInteger(num) && num > 0 ? num : null;
+  }
+
+  static formatDateYMD(val) {
+    if (!val) return '';
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      const y = val.getFullYear();
+      const m = String(val.getMonth() + 1).padStart(2, '0');
+      const d = String(val.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    const str = String(val).trim();
+    const match = str.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+    const parsed = new Date(str);
+    if (!isNaN(parsed.getTime())) {
+      const y = parsed.getFullYear();
+      const m = String(parsed.getMonth() + 1).padStart(2, '0');
+      const d = String(parsed.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    return str;
+  }
+
+  static normalizeMonthYM(val) {
+    if (!val) return null;
+    const str = String(val).trim();
+    const match = str.match(/^(\d{4})-(\d{2})/);
+    if (!match) return null;
+    const monthNum = Number(match[2]);
+    if (monthNum < 1 || monthNum > 12) return null;
+    return `${match[1]}-${match[2]}`;
+  }
+
   static async getConfiguredSalaryDate(schoolId, branchId = null, targetMonth = null) {
-    return SalaryDateModel.getActiveSalaryDateSetting(schoolId, branchId, targetMonth);
+    return SalaryDateModel.getActiveSalaryDateSetting(
+      schoolId,
+      PayrollModel.normalizeBranchId(branchId),
+      PayrollModel.normalizeMonthYM(targetMonth)
+    );
   }
 
   static async getAllBeneficiaries(schoolId, { search, user_type = null, branchId = null } = {}) {
@@ -802,11 +845,13 @@ class PayrollModel {
 
   static async getEmployeesByType(schoolId, userType, branchId = null, salaryMonth = null, { onlyBeneficiaries = false } = {}) {
     const sId = Number(schoolId);
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
     const uType = [1, 2, 3].includes(Number(userType)) ? Number(userType) : 1;
-    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, branchId, salaryMonth);
+    const normalizedMonth = PayrollModel.normalizeMonthYM(salaryMonth);
+    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, cleanBranchId, normalizedMonth);
     const targetMonth =
-      (salaryMonth && String(salaryMonth).trim().slice(0, 7)) ||
-      configuredDateSetting?.salary_month ||
+      normalizedMonth ||
+      PayrollModel.normalizeMonthYM(configuredDateSetting?.salary_month) ||
       new Date().toISOString().slice(0, 7);
 
     const joinType = onlyBeneficiaries ? 'INNER JOIN' : 'LEFT JOIN';
@@ -865,9 +910,9 @@ class PayrollModel {
          WHERE t.status = 1 AND t.status != 4 AND t.status != 2 AND t.status != 0 AND t.school_id = ?
       `;
       const params = [sId, sId, sId, sId];
-      if (branchId) {
+      if (cleanBranchId) {
         sql += ` AND COALESCE(t.branch_id, bm.branch_id) = ?`;
-        params.push(Number(branchId));
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY t.first_name ASC, t.id ASC`;
       const [resRows] = await pool.query(sql, params);
@@ -920,9 +965,9 @@ class PayrollModel {
          WHERE op.type = 1 AND op.status = 1 AND op.status != 4 AND op.status != 2 AND op.status != 0 AND op.school_id = ?
       `;
       const params = [sId, sId, sId];
-      if (branchId) {
+      if (cleanBranchId) {
         sql += ` AND COALESCE(op.branch_id, bm.branch_id) = ?`;
-        params.push(Number(branchId));
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY op.first_name ASC, op.id ASC`;
       const [resRows] = await pool.query(sql, params);
@@ -975,9 +1020,9 @@ class PayrollModel {
          WHERE u.status = 1 AND u.status != 4 AND u.status != 2 AND u.status != 0 AND u.school_id = ?
       `;
       const params = [sId, sId, sId];
-      if (branchId) {
+      if (cleanBranchId) {
         sql += ` AND COALESCE(u.branch_id, bm.branch_id) = ?`;
-        params.push(Number(branchId));
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY u.first_name ASC, u.id ASC`;
       const [resRows] = await pool.query(sql, params);
@@ -986,11 +1031,14 @@ class PayrollModel {
 
     // Fetch existing salary records for the target month to track status per employee
     const [existingSalaries] = await pool.query(
-      `SELECT id, school_id, branch_id, user_type, employee_id, payment_status, transaction_id, payment_date, basic_salary, total_deductions, net_salary
+      `SELECT id, school_id, branch_id, user_type, employee_id, payment_status, transaction_id,
+              COALESCE(DATE_FORMAT(payment_date, '%Y-%m-%d'), payment_date) AS payment_date,
+              basic_salary, total_deductions, net_salary
        FROM employee_salary
-       WHERE school_id = ? AND user_type = ? AND payment_date LIKE ?
+       WHERE school_id = ? AND user_type = ?
+         AND (DATE_FORMAT(payment_date, '%Y-%m') = ? OR payment_date LIKE ?)
        ORDER BY id DESC`,
-      [sId, uType, `${targetMonth}%`]
+      [sId, uType, targetMonth, `${targetMonth}%`]
     );
     const existingMap = {};
     for (const es of existingSalaries || []) {
@@ -1014,8 +1062,8 @@ class PayrollModel {
         ? Number(row.branch_id)
         : existing?.branch_id
         ? Number(existing.branch_id)
-        : branchId
-        ? Number(branchId)
+        : cleanBranchId
+        ? cleanBranchId
         : null;
 
       enriched.push({
@@ -1028,7 +1076,7 @@ class PayrollModel {
         existing_salary_id: existing ? existing.id : null,
         existing_payment_status: existing ? Number(existing.payment_status) : null,
         existing_transaction_id: existing ? existing.transaction_id : null,
-        existing_payment_date: existing ? existing.payment_date : null,
+        existing_payment_date: existing ? PayrollModel.formatDateYMD(existing.payment_date) : null,
         is_already_paid: existing ? Number(existing.payment_status) === 1 : false,
       });
     }
@@ -1042,16 +1090,19 @@ class PayrollModel {
    * leave deduction calculation, and monthly payment status for Bulk Salary Payment
    */
   static async getBulkSalaryCandidates(schoolId, { salary_month, user_type = null, branchId = null, search = '' } = {}) {
-    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(schoolId, branchId, salary_month);
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
+    const normalizedMonth = PayrollModel.normalizeMonthYM(salary_month);
+    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(schoolId, cleanBranchId, normalizedMonth);
     const targetMonth =
-      (salary_month && String(salary_month).trim().slice(0, 7)) ||
-      configuredDateSetting?.salary_month ||
+      normalizedMonth ||
+      PayrollModel.normalizeMonthYM(configuredDateSetting?.salary_month) ||
       new Date().toISOString().slice(0, 7);
-    const typesToFetch = user_type && Number(user_type) > 0 ? [Number(user_type)] : [1, 2, 3];
+    const parsedType = Number(user_type);
+    const typesToFetch = [1, 2, 3].includes(parsedType) ? [parsedType] : [1, 2, 3];
 
     let allCandidates = [];
     for (const t of typesToFetch) {
-      const list = await PayrollModel.getEmployeesByType(schoolId, t, branchId, targetMonth, {
+      const list = await PayrollModel.getEmployeesByType(schoolId, t, cleanBranchId, targetMonth, {
         onlyBeneficiaries: true,
       });
       allCandidates = allCandidates.concat(list);
@@ -1158,13 +1209,18 @@ class PayrollModel {
    */
   static async processBulkSalary(schoolId, { salary_month, payment_date, payment_status = 1, transaction_prefix = '', employees = [], branch_id = null, use_configured_salary_date = false }) {
     const sId = Number(schoolId);
-    const initialMonth = (salary_month && String(salary_month).trim().slice(0, 7)) || (payment_date ? String(payment_date).slice(0, 7) : null);
-    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, branch_id, initialMonth);
+    const cleanBranchId = PayrollModel.normalizeBranchId(branch_id);
+    const normalizedPaymentDate = PayrollModel.formatDateYMD(payment_date);
+    const initialMonth =
+      PayrollModel.normalizeMonthYM(salary_month) ||
+      PayrollModel.normalizeMonthYM(normalizedPaymentDate);
+    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, cleanBranchId, initialMonth);
     const effectiveDate =
-      (use_configured_salary_date && configuredDateSetting?.configured_salary_date) ||
-      payment_date ||
-      configuredDateSetting?.configured_salary_date ||
-      new Date().toISOString().split('T')[0];
+      PayrollModel.formatDateYMD(
+        (use_configured_salary_date && configuredDateSetting?.configured_salary_date) ||
+          normalizedPaymentDate ||
+          configuredDateSetting?.configured_salary_date
+      ) || new Date().toISOString().split('T')[0];
     const targetMonth = initialMonth || effectiveDate.slice(0, 7);
     const targetStatus = [1, 2, 3].includes(Number(payment_status)) ? Number(payment_status) : 1;
 
@@ -1176,7 +1232,7 @@ class PayrollModel {
 
     const allCandidates = await PayrollModel.getBulkSalaryCandidates(sId, {
       salary_month: targetMonth,
-      branchId: null,
+      branchId: cleanBranchId,
     });
     const candidateMap = {};
     for (const c of allCandidates) {
@@ -1184,6 +1240,7 @@ class PayrollModel {
     }
 
     const results = [];
+    const processedKeys = new Set();
     let successful = 0;
     let pending = 0;
     let failed = 0;
@@ -1199,11 +1256,29 @@ class PayrollModel {
       const key = `${uType}_${empId}`;
       const candidate = candidateMap[key];
 
+      if (processedKeys.has(key)) {
+        skippedAlreadyPaid++;
+        results.push({
+          school_id: sId,
+          branch_id: candidate?.branch_id ? Number(candidate.branch_id) : cleanBranchId,
+          campus_name: candidate?.campus_name || null,
+          user_type: uType,
+          employee_id: empId,
+          name: candidate?.name || item.name || `Employee #${empId}`,
+          type_name: candidate?.type_name || null,
+          outcome: 'skipped_already_paid',
+          payment_status: 1,
+          message: 'Duplicate employee entry skipped in the same bulk batch.',
+        });
+        continue;
+      }
+      processedKeys.add(key);
+
       if (!candidate) {
         failed++;
         results.push({
           school_id: sId,
-          branch_id: item.branch_id ? Number(item.branch_id) : (branch_id ? Number(branch_id) : null),
+          branch_id: PayrollModel.normalizeBranchId(item.branch_id) || cleanBranchId,
           user_type: uType,
           employee_id: empId,
           name: item.name || `Employee #${empId}`,
@@ -1217,11 +1292,7 @@ class PayrollModel {
       // Resolve authoritative branch_id from employee's record first
       let resolvedBranchId = candidate.branch_id
         ? Number(candidate.branch_id)
-        : item.branch_id
-        ? Number(item.branch_id)
-        : branch_id
-        ? Number(branch_id)
-        : null;
+        : PayrollModel.normalizeBranchId(item.branch_id) || cleanBranchId;
       if (!resolvedBranchId) {
         const [mb] = await pool.query('SELECT id FROM branch_master WHERE school_id = ? ORDER BY id ASC LIMIT 1', [sId]);
         if (mb.length) resolvedBranchId = Number(mb[0].id);
@@ -1434,9 +1505,10 @@ class PayrollModel {
    */
   static async retryFailedSalaries(schoolId, { salary_ids = [], payment_date = null, branchId = null }) {
     const sId = Number(schoolId);
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
     const ids = (Array.isArray(salary_ids) ? salary_ids : [salary_ids])
       .map((id) => Number(id))
-      .filter((id) => !isNaN(id) && id > 0);
+      .filter((id) => Number.isInteger(id) && id > 0);
 
     if (ids.length === 0) {
       const err = new Error('Please select at least one failed or pending salary record to retry.');
@@ -1447,9 +1519,9 @@ class PayrollModel {
     const placeholders = ids.map(() => '?').join(',');
     let sql = `SELECT * FROM employee_salary WHERE school_id = ? AND id IN (${placeholders})`;
     const params = [sId, ...ids];
-    if (branchId) {
+    if (cleanBranchId) {
       sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
 
@@ -1459,12 +1531,11 @@ class PayrollModel {
       throw err;
     }
 
-    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, branchId);
+    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, cleanBranchId);
     const effectiveDate =
-      payment_date ||
-      configuredDateSetting?.configured_salary_date ||
+      PayrollModel.formatDateYMD(payment_date) ||
+      PayrollModel.formatDateYMD(configuredDateSetting?.configured_salary_date) ||
       new Date().toISOString().split('T')[0];
-    const dateCompact = effectiveDate.replace(/-/g, '');
     const results = [];
     let retriedSuccess = 0;
     let stillFailed = 0;
@@ -1477,7 +1548,7 @@ class PayrollModel {
         results.push({
           salary_id: sal.id,
           school_id: sId,
-          branch_id: sal.branch_id ? Number(sal.branch_id) : (branchId ? Number(branchId) : null),
+          branch_id: sal.branch_id ? Number(sal.branch_id) : cleanBranchId,
           user_type: sal.user_type,
           employee_id: sal.employee_id,
           outcome: 'skipped_already_paid',
@@ -1487,20 +1558,27 @@ class PayrollModel {
         continue;
       }
 
+      // Preserve the record's original salary period date when retrying so past months stay in their original month
+      const existingPaymentDate = PayrollModel.formatDateYMD(sal.payment_date);
+      const retryPaymentDate = existingPaymentDate || effectiveDate;
+      const salMonth = retryPaymentDate.slice(0, 7);
+      const dateCompact = retryPaymentDate.replace(/-/g, '');
+
       // Check if another record for the same employee in the same month is already Paid
-      const salMonth = (sal.payment_date || effectiveDate).slice(0, 7);
       const [alreadyPaidRows] = await pool.query(
         `SELECT id, transaction_id FROM employee_salary
-         WHERE school_id = ? AND user_type = ? AND employee_id = ? AND payment_date LIKE ? AND payment_status = 1 AND id != ?
+         WHERE school_id = ? AND user_type = ? AND employee_id = ?
+           AND (DATE_FORMAT(payment_date, '%Y-%m') = ? OR payment_date LIKE ?)
+           AND payment_status = 1 AND id != ?
          LIMIT 1`,
-        [sId, sal.user_type, sal.employee_id, `${salMonth}%`, sal.id]
+        [sId, sal.user_type, sal.employee_id, salMonth, `${salMonth}%`, sal.id]
       );
       if (alreadyPaidRows && alreadyPaidRows.length > 0) {
         skippedPaid++;
         results.push({
           salary_id: sal.id,
           school_id: sId,
-          branch_id: sal.branch_id ? Number(sal.branch_id) : (branchId ? Number(branchId) : null),
+          branch_id: sal.branch_id ? Number(sal.branch_id) : cleanBranchId,
           user_type: sal.user_type,
           employee_id: sal.employee_id,
           outcome: 'skipped_already_paid',
@@ -1522,7 +1600,7 @@ class PayrollModel {
         results.push({
           salary_id: sal.id,
           school_id: sId,
-          branch_id: candidate?.branch_id || sal.branch_id || null,
+          branch_id: candidate?.branch_id || sal.branch_id || cleanBranchId,
           user_type: sal.user_type,
           employee_id: sal.employee_id,
           name: candidate?.name || `Employee #${sal.employee_id}`,
@@ -1537,9 +1615,7 @@ class PayrollModel {
         ? Number(candidate.branch_id)
         : sal.branch_id
         ? Number(sal.branch_id)
-        : branchId
-        ? Number(branchId)
-        : null;
+        : cleanBranchId;
 
       const FIXED_SALARY_DAYS = 30;
       const baseSalary = Number(candidate.basic_salary || sal.basic_salary || 0);
@@ -1560,7 +1636,7 @@ class PayrollModel {
         `UPDATE employee_salary
          SET branch_id = ?, basic_salary = ?, total_deductions = ?, net_salary = ?, payment_date = ?, transaction_id = ?, payment_status = 1
          WHERE id = ? AND school_id = ?`,
-        [resolvedBranchId, baseSalary, totalDeductions, netSalary, effectiveDate, newTxId, sal.id, sId]
+        [resolvedBranchId, baseSalary, totalDeductions, netSalary, retryPaymentDate, newTxId, sal.id, sId]
       );
 
       retriedSuccess++;
@@ -1578,7 +1654,7 @@ class PayrollModel {
         total_deductions: totalDeductions,
         net_salary: netSalary,
         transaction_id: newTxId,
-        payment_date: effectiveDate,
+        payment_date: retryPaymentDate,
         message: 'Payment retried and completed successfully.',
       });
     }
@@ -1608,6 +1684,7 @@ class PayrollModel {
   }
 
   static async getAllSalaries(schoolId, { search, user_type, employee_id, payment_status, salary_month, branchId = null } = {}) {
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
     let sql = `
       SELECT 
         es.id,
@@ -1663,7 +1740,8 @@ class PayrollModel {
         es.basic_salary,
         es.total_deductions,
         es.net_salary,
-        es.payment_date,
+        COALESCE(DATE_FORMAT(es.payment_date, '%Y-%m-%d'), es.payment_date) AS payment_date,
+        COALESCE(DATE_FORMAT(es.payment_date, '%Y-%m'), LEFT(es.payment_date, 7)) AS salary_month,
         es.transaction_id,
         es.slip,
         es.payment_status,
@@ -1704,7 +1782,7 @@ class PayrollModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    if (cleanBranchId) {
       sql += ` AND COALESCE(
         es.branch_id,
         CASE
@@ -1713,27 +1791,37 @@ class PayrollModel {
           ELSE u.branch_id
         END
       ) = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (user_type !== undefined && user_type !== null && user_type !== '') {
-      sql += ` AND es.user_type = ?`;
-      params.push(Number(user_type));
+      const parsedUserType = Number(user_type);
+      if ([1, 2, 3].includes(parsedUserType)) {
+        sql += ` AND es.user_type = ?`;
+        params.push(parsedUserType);
+      }
     }
     if (employee_id !== undefined && employee_id !== null && employee_id !== '') {
-      sql += ` AND es.employee_id = ?`;
-      params.push(Number(employee_id));
+      const parsedEmpId = Number(employee_id);
+      if (Number.isInteger(parsedEmpId) && parsedEmpId > 0) {
+        sql += ` AND es.employee_id = ?`;
+        params.push(parsedEmpId);
+      }
     }
     if (payment_status !== undefined && payment_status !== null && payment_status !== '') {
-      sql += ` AND es.payment_status = ?`;
-      params.push(Number(payment_status));
+      const parsedStatus = Number(payment_status);
+      if ([1, 2, 3].includes(parsedStatus)) {
+        sql += ` AND es.payment_status = ?`;
+        params.push(parsedStatus);
+      }
     }
-    if (salary_month && String(salary_month).trim() !== '') {
-      sql += ` AND es.payment_date LIKE ?`;
-      params.push(`${String(salary_month).trim().slice(0, 7)}%`);
+    const normalizedMonth = PayrollModel.normalizeMonthYM(salary_month);
+    if (normalizedMonth) {
+      sql += ` AND (DATE_FORMAT(es.payment_date, '%Y-%m') = ? OR es.payment_date LIKE ?)`;
+      params.push(normalizedMonth, `${normalizedMonth}%`);
     }
 
-    if (search && search.trim() !== '') {
+    if (search && String(search).trim() !== '') {
       sql += ` AND (
         t.first_name LIKE ? OR t.last_name LIKE ? OR 
         op.first_name LIKE ? OR op.last_name LIKE ? OR 
@@ -1741,7 +1829,7 @@ class PayrollModel {
         es.transaction_id LIKE ? OR
         br.branch_name LIKE ?
       )`;
-      const q = `%${search.trim()}%`;
+      const q = `%${String(search).trim()}%`;
       params.push(q, q, q, q, q, q, q, q);
     }
 
@@ -1751,16 +1839,30 @@ class PayrollModel {
   }
 
   static async updateSalaryStatus(schoolId, id, payment_status, branchId = null) {
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
+    const parsedId = Number(id);
+    const parsedStatus = Number(payment_status);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('Invalid salary record ID.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (![1, 2, 3].includes(parsedStatus)) {
+      const err = new Error('Invalid payment status. Must be 1 (Paid), 2 (Pending), or 3 (Failed).');
+      err.statusCode = 400;
+      throw err;
+    }
+
     let sql = `UPDATE employee_salary 
        SET payment_status = ? 
        WHERE id = ? AND school_id = ?`;
-    const params = [Number(payment_status), id, schoolId];
-    if (branchId) {
+    const params = [parsedStatus, parsedId, Number(schoolId)];
+    if (cleanBranchId) {
       sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Number(result?.affectedRows || 0) > 0;
   }
 }
 

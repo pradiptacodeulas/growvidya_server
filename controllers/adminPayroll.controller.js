@@ -12,10 +12,21 @@ class AdminPayrollController {
     return Number(schoolId);
   }
 
+  static resolveBranchId(req) {
+    const raw =
+      req.branchId ||
+      req.body?.branch_id ||
+      req.body?.branchId ||
+      req.query?.branch_id ||
+      req.query?.branchId ||
+      null;
+    return PayrollModel.normalizeBranchId(raw);
+  }
+
   static async getBeneficiaries(req, res, next) {
     try {
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { search, user_type } = req.query;
       const beneficiaries = await PayrollModel.getAllBeneficiaries(schoolId, { search, user_type, branchId });
       return ApiResponse.success(res, 'Beneficiaries retrieved successfully.', { beneficiaries });
@@ -27,7 +38,7 @@ class AdminPayrollController {
   static async getBeneficiaryById(req, res, next) {
     try {
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { id } = req.params;
       const beneficiary = await PayrollModel.getBeneficiaryById(schoolId, id, branchId);
       if (!beneficiary) {
@@ -72,7 +83,7 @@ class AdminPayrollController {
         return ApiResponse.badRequest(res, 'A beneficiary record already exists for this employee.');
       }
 
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const insertId = await PayrollModel.createBeneficiary(schoolId, { ...req.body, branch_id: branchId });
       return ApiResponse.created(res, 'Beneficiary created successfully.', { id: insertId });
     } catch (err) {
@@ -114,7 +125,7 @@ class AdminPayrollController {
         return ApiResponse.badRequest(res, 'A beneficiary record already exists for this employee.');
       }
 
-      const branchId = req.branchId || req.body?.branch_id || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       await PayrollModel.updateBeneficiary(schoolId, id, { ...req.body, branch_id: branchId }, branchId);
       return ApiResponse.success(res, 'Beneficiary updated successfully.');
     } catch (err) {
@@ -129,7 +140,7 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to manage beneficiaries.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { id } = req.params;
       await PayrollModel.deleteBeneficiary(schoolId, id, branchId);
       return ApiResponse.success(res, 'Beneficiary deleted successfully.');
@@ -141,9 +152,11 @@ class AdminPayrollController {
   static async getEmployeesByType(req, res, next) {
     try {
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { user_type, salary_month, payment_date, only_beneficiaries } = req.query;
-      const targetMonth = salary_month || (payment_date ? String(payment_date).slice(0, 7) : null);
+      const targetMonth =
+        PayrollModel.normalizeMonthYM(salary_month) ||
+        PayrollModel.normalizeMonthYM(payment_date);
       const onlyBeneficiaries = String(only_beneficiaries) === '1' || String(only_beneficiaries).toLowerCase() === 'true';
 
       const [employees, salaryDateSetting] = await Promise.all([
@@ -170,11 +183,16 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to process bulk salary.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { salary_month, payment_date, user_type, search } = req.query;
-      const requestedMonth = salary_month || (payment_date ? String(payment_date).slice(0, 7) : null);
+      const requestedMonth =
+        PayrollModel.normalizeMonthYM(salary_month) ||
+        PayrollModel.normalizeMonthYM(payment_date);
       const initialSetting = await PayrollModel.getConfiguredSalaryDate(schoolId, branchId, requestedMonth);
-      const targetMonth = requestedMonth || initialSetting?.salary_month || new Date().toISOString().slice(0, 7);
+      const targetMonth =
+        requestedMonth ||
+        PayrollModel.normalizeMonthYM(initialSetting?.salary_month) ||
+        new Date().toISOString().slice(0, 7);
 
       const [candidates, salaryDateSetting] = await Promise.all([
         PayrollModel.getBulkSalaryCandidates(schoolId, {
@@ -200,13 +218,20 @@ class AdminPayrollController {
   static async getSalaries(req, res, next) {
     try {
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { search, payment_status, salary_month, user_type } = req.query;
+      const normalizedMonth = PayrollModel.normalizeMonthYM(salary_month);
 
       const isTeacher = req.user?.roleName === 'Teacher' || req.user?.portalType === 'TeacherPortal' || req.user?.role === 'Teacher' || Boolean(req.user?.teacherId);
       const teacherId = req.user?.teacherId || req.user?.userId;
 
-      let filters = { search, payment_status, salary_month, user_type, branchId };
+      let filters = {
+        search,
+        payment_status,
+        salary_month: normalizedMonth,
+        user_type,
+        branchId,
+      };
       if (isTeacher && teacherId) {
         filters.user_type = 2; // Teacher
         filters.employee_id = teacherId;
@@ -214,7 +239,7 @@ class AdminPayrollController {
 
       const [salaries, salaryDateSetting] = await Promise.all([
         PayrollModel.getAllSalaries(schoolId, filters),
-        PayrollModel.getConfiguredSalaryDate(schoolId, branchId, salary_month),
+        PayrollModel.getConfiguredSalaryDate(schoolId, branchId, normalizedMonth),
       ]);
       return ApiResponse.success(res, 'Salaries retrieved successfully.', {
         salaries,
@@ -233,7 +258,7 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to create salary records.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const insertId = await PayrollModel.createSalary(schoolId, { ...req.body, branch_id: branchId });
       return ApiResponse.created(res, 'Salary record created successfully.', { id: insertId });
     } catch (err) {
@@ -248,7 +273,10 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to process bulk salary payments.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
+      if (!Array.isArray(req.body?.employees) || req.body.employees.length === 0) {
+        return ApiResponse.badRequest(res, 'Please select at least one registered beneficiary to process bulk salary.');
+      }
       const result = await PayrollModel.processBulkSalary(schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -271,7 +299,7 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to retry salary payments.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const result = await PayrollModel.retryFailedSalaries(schoolId, {
         salary_ids: req.body?.salary_ids || req.body?.id || [],
         payment_date: req.body?.payment_date || null,
@@ -296,10 +324,20 @@ class AdminPayrollController {
         return ApiResponse.forbidden(res, 'Teachers do not have permission to modify salary status.');
       }
       const schoolId = AdminPayrollController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = AdminPayrollController.resolveBranchId(req);
       const { id } = req.params;
       const { payment_status } = req.body;
-      await PayrollModel.updateSalaryStatus(schoolId, id, payment_status, branchId);
+      const parsedStatus = Number(payment_status);
+      if (![1, 2, 3].includes(parsedStatus)) {
+        return ApiResponse.badRequest(
+          res,
+          'Invalid payment status. Allowed values are 1 (Paid), 2 (Pending), or 3 (Failed).'
+        );
+      }
+      const updated = await PayrollModel.updateSalaryStatus(schoolId, id, parsedStatus, branchId);
+      if (!updated) {
+        return ApiResponse.notFound(res, 'Salary record not found.');
+      }
       return ApiResponse.success(res, 'Salary payment status updated successfully.');
     } catch (err) {
       next(err);
