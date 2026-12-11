@@ -154,7 +154,7 @@ class TeacherDashboardController {
         const [classStudents] = await pool.query(csSql, csParams);
         totalStudentsInClass = classStudents[0]?.count || 0;
       } else if (teacher.class_assignments && teacher.class_assignments.length > 0) {
-        const classIds = teacher.class_assignments.map((c) => c.class_id).filter(Boolean);
+        const classIds = [...new Set(teacher.class_assignments.map((c) => Number(c.class_id)).filter(Boolean))];
         if (classIds.length > 0) {
           let csSql = `SELECT COUNT(DISTINCT id) AS count FROM student_master WHERE school_id = ? AND class IN (?) AND status = 1`;
           const csParams = [schoolId, classIds];
@@ -195,9 +195,13 @@ class TeacherDashboardController {
         marked: false,
       };
 
-      const assignedClasses = (teacher.class_assignments || [])
-        .map((c) => Number(c.class_id))
-        .filter(Boolean);
+      const assignedClasses = [
+        ...new Set(
+          (teacher.class_assignments || [])
+            .map((c) => Number(c.class_id))
+            .filter(Boolean)
+        ),
+      ];
       if (teacher.class && !assignedClasses.includes(Number(teacher.class))) {
         assignedClasses.push(Number(teacher.class));
       }
@@ -372,11 +376,15 @@ class TeacherDashboardController {
           sylParams.push(Number(branchId));
         }
 
-        const assignedClassIds = (teacher.class_assignments || [])
-          .map((c) => c.class_id)
-          .filter(Boolean);
-        if (teacher.class && !assignedClassIds.includes(teacher.class)) {
-          assignedClassIds.push(teacher.class);
+        const assignedClassIds = [
+          ...new Set(
+            (teacher.class_assignments || [])
+              .map((c) => Number(c.class_id))
+              .filter(Boolean)
+          ),
+        ];
+        if (teacher.class && !assignedClassIds.includes(Number(teacher.class))) {
+          assignedClassIds.push(Number(teacher.class));
         }
 
         if (assignedClassIds.length > 0) {
@@ -472,7 +480,11 @@ class TeacherDashboardController {
           sectionName: safeTeacher.section_name || null,
           sectionId: safeTeacher.section || null,
           subjectName: safeTeacher.subject_name || null,
+          assignedClasses: safeTeacher.assigned_classes || safeTeacher.class_name || null,
           classAssignments: safeTeacher.class_assignments || [],
+          class_assignments: safeTeacher.class_assignments || [],
+          classSubjectAssignments: safeTeacher.class_subject_assignments || [],
+          class_subject_assignments: safeTeacher.class_subject_assignments || [],
           qualification: safeTeacher.qualification,
           schoolName: safeTeacher.school_name || null,
         },

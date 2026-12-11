@@ -38,6 +38,179 @@ class TeacherModel {
     return null;
   }
 
+  /**
+   * Normalizes class assignments from either:
+   *  - Grouped multi-subject format: [{ class_id: 1, subject_ids: [1, 5, 9] }] (or subjects / subjectIds)
+   *  - Flat single-subject format:   [{ class_id: 1, subject_id: 1 }, { class_id: 1, subject_id: 5 }]
+   * into deduplicated { class_id: Number, subject_id: Number } pairs.
+   * Drops redundant subject_id = 0 placeholder if the same class also has explicit subjects.
+   */
+  static normalizeClassAssignments(rawAssignments = []) {
+    if (!Array.isArray(rawAssignments) || rawAssignments.length === 0) return [];
+
+    const classSubjectsMap = new Map(); // classId -> Set<subjectId>
+    const classOrder = [];
+
+    const ensureClass = (cid) => {
+      if (!classSubjectsMap.has(cid)) {
+        classSubjectsMap.set(cid, new Set());
+        classOrder.push(cid);
+      }
+      return classSubjectsMap.get(cid);
+    };
+
+    const parsePositiveInt = (val) => {
+      if (val === null || val === undefined || val === '') return 0;
+      const num = Number(val);
+      return Number.isInteger(num) && num > 0 ? num : 0;
+    };
+
+    for (const item of rawAssignments) {
+      if (!item || typeof item !== 'object') continue;
+      const cid = parsePositiveInt(item.class_id ?? item.classId ?? item.class);
+      if (!cid) continue;
+
+      const subSet = ensureClass(cid);
+      const multiList =
+        Array.isArray(item.subject_ids)
+          ? item.subject_ids
+          : Array.isArray(item.subjectIds)
+          ? item.subjectIds
+          : Array.isArray(item.subjects)
+          ? item.subjects
+          : null;
+
+      if (multiList !== null) {
+        for (const subEntry of multiList) {
+          const sid =
+            subEntry && typeof subEntry === 'object'
+              ? parsePositiveInt(subEntry.subject_id ?? subEntry.subjectId ?? subEntry.id ?? subEntry.value)
+              : parsePositiveInt(subEntry);
+          if (sid > 0) {
+            subSet.add(sid);
+          }
+        }
+      } else {
+        const sid = parsePositiveInt(item.subject_id ?? item.subjectId ?? item.subject);
+        if (sid > 0) {
+          subSet.add(sid);
+        }
+      }
+    }
+
+    const normalized = [];
+    for (const cid of classOrder) {
+      const subSet = classSubjectsMap.get(cid);
+      if (subSet && subSet.size > 0) {
+        for (const sid of subSet) {
+          normalized.push({ class_id: cid, subject_id: sid });
+        }
+      } else {
+        normalized.push({ class_id: cid, subject_id: 0 });
+      }
+    }
+
+    return normalized;
+  }
+
+  /**
+   * Normalizes and validates class-subject pairs against subject_master for the given school,
+   * ensuring every assigned subject belongs to its selected class.
+   */
+  static async validateAndNormalizeClassAssignments(schoolId, rawAssignments = []) {
+    const normalized = TeacherModel.normalizeClassAssignments(rawAssignments);
+    if (normalized.length === 0) return [];
+
+    const subjectIds = [...new Set(normalized.map((item) => item.subject_id).filter((sid) => sid > 0))];
+    if (subjectIds.length === 0) return normalized;
+
+    try {
+      const [subRows] = await pool.query(
+        `SELECT id, class_id FROM subject_master WHERE school_id = ? AND id IN (?) AND (status != 4 OR status IS NULL)`,
+        [schoolId, subjectIds]
+      );
+      const validSubjectClassMap = new Map();
+      for (const row of subRows || []) {
+        validSubjectClassMap.set(Number(row.id), row.class_id ? Number(row.class_id) : null);
+      }
+
+      const classSubjectsMap = new Map();
+      const classOrder = [];
+      for (const item of normalized) {
+        if (!classSubjectsMap.has(item.class_id)) {
+          classSubjectsMap.set(item.class_id, new Set());
+          classOrder.push(item.class_id);
+        }
+        if (item.subject_id > 0 && validSubjectClassMap.has(item.subject_id)) {
+          const subjectClassId = validSubjectClassMap.get(item.subject_id);
+          if (!subjectClassId || subjectClassId === item.class_id) {
+            classSubjectsMap.get(item.class_id).add(item.subject_id);
+          }
+        }
+      }
+
+      const validated = [];
+      for (const cid of classOrder) {
+        const subSet = classSubjectsMap.get(cid);
+        if (subSet && subSet.size > 0) {
+          for (const sid of subSet) {
+            validated.push({ class_id: cid, subject_id: sid });
+          }
+        } else {
+          validated.push({ class_id: cid, subject_id: 0 });
+        }
+      }
+      return validated;
+    } catch (err) {
+      console.warn('[TeacherModel.validateAndNormalizeClassAssignments] Validation fallback:', err.message);
+      return normalized;
+    }
+  }
+
+  /**
+   * Groups flat teacher_class_assign rows by class_id into multi-subject class objects
+   * for both Web UI and Mobile App APIs.
+   */
+  static groupClassAssignments(flatRows = []) {
+    if (!Array.isArray(flatRows) || flatRows.length === 0) return [];
+
+    const map = new Map();
+    const grouped = [];
+
+    for (const row of flatRows) {
+      const cid = Number(row.class_id);
+      if (!cid) continue;
+
+      if (!map.has(cid)) {
+        const entry = {
+          class_id: cid,
+          class_name: row.class_name || '',
+          subject_ids: [],
+          subjects: [],
+        };
+        map.set(cid, entry);
+        grouped.push(entry);
+      }
+
+      const entry = map.get(cid);
+      if (!entry.class_name && row.class_name) {
+        entry.class_name = row.class_name;
+      }
+
+      const sid = Number(row.subject_id || 0);
+      if (sid > 0 && !entry.subject_ids.includes(sid)) {
+        entry.subject_ids.push(sid);
+        entry.subjects.push({
+          id: sid,
+          subject_id: sid,
+          subject_name: row.subject_name || '',
+        });
+      }
+    }
+
+    return grouped;
+  }
+
   static async getAllTeachers(schoolId, { search = '', email = '', status = '', branchId = null, limit = 12, offset = 0 } = {}) {
     const cleanBranchId = TeacherModel.parseBranchId(branchId);
     let sql = `
@@ -263,7 +436,7 @@ class TeacherModel {
            FROM teacher_class_assign tca
            LEFT JOIN class_master cm ON tca.class_id = cm.id
            LEFT JOIN subject_master sm ON tca.subject_id = sm.id
-           WHERE tca.teacher_id IN (?) AND tca.school_id = ? AND (tca.status = 1 OR tca.status = '1') AND (cm.status IS NULL OR cm.status != 4)
+           WHERE tca.teacher_id IN (?) AND tca.school_id = ? AND (tca.status = 1 OR tca.status = '1') AND (cm.status IS NULL OR cm.status != 4) AND (sm.status IS NULL OR sm.status != 4)
            ORDER BY tca.id ASC`,
           [teacherIds, schoolId]
         );
@@ -293,6 +466,7 @@ class TeacherModel {
         gender: genderId,
         gender_name: t.gender_name || null,
         class_assignments: myAssignments,
+        class_subject_assignments: TeacherModel.groupClassAssignments(myAssignments),
         assigned_classes: assignedClassesStr,
         assigned_classes_list: distinctClasses.length > 0 ? distinctClasses : (t.class_name ? [t.class_name] : []),
       };
@@ -391,14 +565,14 @@ class TeacherModel {
       teacher.payroll_info = null;
     }
 
-    // Fetch Class Assignments
+    // Fetch Class Assignments (include status 1 & 2 so editing inactive teachers preserves assignments)
     try {
       const [classAssignRows] = await pool.query(
         `SELECT tca.*, cm.class_name, sm.subject_name
          FROM teacher_class_assign tca
          LEFT JOIN class_master cm ON tca.class_id = cm.id
          LEFT JOIN subject_master sm ON tca.subject_id = sm.id
-         WHERE tca.teacher_id = ? AND tca.school_id = ? AND (tca.status = 1 OR tca.status = '1') AND (cm.status IS NULL OR cm.status != 4)
+         WHERE tca.teacher_id = ? AND tca.school_id = ? AND tca.status IN (1, 2) AND (cm.status IS NULL OR cm.status != 4) AND (sm.status IS NULL OR sm.status != 4)
          ORDER BY tca.id ASC`,
         [id, schoolId]
       );
@@ -407,7 +581,7 @@ class TeacherModel {
         const uniqueAssignRows = [];
         const seenAssign = new Set();
         for (const row of classAssignRows) {
-          const key = `${row.class_id}-${row.subject_id || 0}`;
+          const key = `${Number(row.class_id)}-${Number(row.subject_id || 0)}`;
           if (!seenAssign.has(key)) {
             seenAssign.add(key);
             uniqueAssignRows.push(row);
@@ -415,13 +589,18 @@ class TeacherModel {
         }
         teacher.class_assignments = uniqueAssignRows;
       }
+      teacher.class_subject_assignments = TeacherModel.groupClassAssignments(teacher.class_assignments);
       const distinctClasses = [...new Set((teacher.class_assignments || []).map((a) => a.class_name).filter(Boolean))];
+      const distinctSubjects = [...new Set((teacher.class_assignments || []).map((a) => a.subject_name).filter(Boolean))];
       teacher.assigned_classes = distinctClasses.length > 0 ? distinctClasses.join(', ') : (teacher.class_name || '');
       teacher.assigned_classes_list = distinctClasses.length > 0 ? distinctClasses : (teacher.class_name ? [teacher.class_name] : []);
+      teacher.assigned_subjects = distinctSubjects.length > 0 ? distinctSubjects.join(', ') : (teacher.subject_name || '');
     } catch {
       teacher.class_assignments = [];
+      teacher.class_subject_assignments = [];
       teacher.assigned_classes = teacher.class_name || '';
       teacher.assigned_classes_list = teacher.class_name ? [teacher.class_name] : [];
+      teacher.assigned_subjects = teacher.subject_name || '';
     }
 
     // Fetch Social Media Links
@@ -897,7 +1076,10 @@ class TeacherModel {
       permanent_address,
       same_permanent = 1,
       // Class Assign
-      class_assignments = [],
+      class_assignments,
+      class_subject_assignments,
+      classAssignments,
+      classSubjectAssignments,
       // Payroll
       payroll,
       // Bank
@@ -912,7 +1094,23 @@ class TeacherModel {
       documents = [],
     } = data;
 
-    const primarySubject = subject || subject_id || (class_assignments && class_assignments[0]?.subject_id ? class_assignments[0].subject_id : null);
+    const rawCreateAssignments =
+      Array.isArray(class_assignments)
+        ? class_assignments
+        : Array.isArray(class_subject_assignments)
+        ? class_subject_assignments
+        : Array.isArray(classAssignments)
+        ? classAssignments
+        : Array.isArray(classSubjectAssignments)
+        ? classSubjectAssignments
+        : [];
+    const normalizedCreateAssignments = await TeacherModel.validateAndNormalizeClassAssignments(
+      schoolId,
+      rawCreateAssignments
+    );
+    const firstCreateSubjectId =
+      normalizedCreateAssignments.find((item) => Number(item.subject_id) > 0)?.subject_id || null;
+    const primarySubject = subject || subject_id || firstCreateSubjectId;
 
     if (email_address && String(email_address).trim()) {
       const isEmailDup = await TeacherModel.checkEmail(schoolId, email_address, null, branchId);
@@ -1036,21 +1234,11 @@ class TeacherModel {
       }
     }
 
-    // 2. Insert Class Assignments
-    if (Array.isArray(class_assignments) && class_assignments.length > 0) {
+    // 2. Insert Class Assignments (supports multiple subjects per class)
+    if (normalizedCreateAssignments.length > 0) {
       try {
-        const assignStatus = Number(status) === 2 ? 4 : 1;
-        const uniqueAssignments = [];
-        const seenPairs = new Set();
-        for (const item of class_assignments) {
-          if (!item.class_id) continue;
-          const key = `${item.class_id}-${item.subject_id || 0}`;
-          if (!seenPairs.has(key)) {
-            seenPairs.add(key);
-            uniqueAssignments.push(item);
-          }
-        }
-        for (const item of uniqueAssignments) {
+        const assignStatus = Number(status) === 2 ? 2 : 1;
+        for (const item of normalizedCreateAssignments) {
           await pool.query(
             `INSERT INTO teacher_class_assign (school_id, branch_id, teacher_id, class_id, subject_id, academic_year, status)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -1299,7 +1487,31 @@ class TeacherModel {
     const take_attendance = data.take_attendance !== undefined 
       ? Number(data.take_attendance) 
       : (existing.take_attendance !== undefined ? Number(existing.take_attendance) : 2);
-    const primarySubject = subject || existing.subject || (data.class_assignments && data.class_assignments[0]?.subject_id ? data.class_assignments[0].subject_id : null);
+
+    const rawUpdateAssignments =
+      data.class_assignments !== undefined
+        ? data.class_assignments
+        : data.class_subject_assignments !== undefined
+        ? data.class_subject_assignments
+        : data.classAssignments !== undefined
+        ? data.classAssignments
+        : data.classSubjectAssignments !== undefined
+        ? data.classSubjectAssignments
+        : undefined;
+    const hasClassAssignmentsUpdate = rawUpdateAssignments !== undefined && Array.isArray(rawUpdateAssignments);
+    const normalizedUpdateAssignments = hasClassAssignmentsUpdate
+      ? await TeacherModel.validateAndNormalizeClassAssignments(schoolId, rawUpdateAssignments)
+      : null;
+
+    const explicitSubject = data.subject !== undefined ? data.subject : data.subject_id;
+    const firstAssignedSubjectId =
+      normalizedUpdateAssignments?.find((item) => Number(item.subject_id) > 0)?.subject_id || null;
+    const primarySubject =
+      explicitSubject !== undefined
+        ? (explicitSubject || null)
+        : hasClassAssignmentsUpdate
+        ? firstAssignedSubjectId
+        : (existing.subject || null);
 
     if (email_address && String(email_address).trim()) {
       const isEmailDup = await TeacherModel.checkEmail(schoolId, email_address, id, teacherBranchId);
@@ -1439,9 +1651,9 @@ class TeacherModel {
       } catch {}
     }
 
-    // 2. Class Assignments Update Handling
+    // 2. Class Assignments Update Handling (supports multiple subjects per class)
     try {
-      if (data.class_assignments !== undefined && Array.isArray(data.class_assignments)) {
+      if (hasClassAssignmentsUpdate) {
         // Fetch existing active assignments before soft-deleting
         const [existingAssigns] = await pool.query(
           `SELECT DISTINCT class_id, subject_id FROM teacher_class_assign 
@@ -1456,16 +1668,11 @@ class TeacherModel {
         );
 
         const assignStatus = isInactive ? 2 : 1;
-        const uniqueAssignments = [];
-        const seenPairs = new Set();
-        for (const item of data.class_assignments) {
-          if (!item.class_id) continue;
-          const key = `${item.class_id}-${item.subject_id || 0}`;
-          if (!seenPairs.has(key)) {
-            seenPairs.add(key);
-            uniqueAssignments.push(item);
-          }
-        }
+        const uniqueAssignments = normalizedUpdateAssignments || [];
+        const seenPairs = new Set(
+          uniqueAssignments.map((u) => `${Number(u.class_id)}-${Number(u.subject_id || 0)}`)
+        );
+
         for (const item of uniqueAssignments) {
           await pool.query(
             `INSERT INTO teacher_class_assign (school_id, branch_id, teacher_id, class_id, subject_id, academic_year, status)
@@ -1930,27 +2137,32 @@ class TeacherModel {
          FROM teacher_class_assign tca
          LEFT JOIN class_master cm ON tca.class_id = cm.id
          LEFT JOIN subject_master sm ON tca.subject_id = sm.id
-         WHERE tca.teacher_id = ? AND (tca.status = 1 OR tca.status = '1') AND (cm.status IS NULL OR cm.status != 4)
+         WHERE tca.teacher_id = ? AND tca.school_id = ? AND (tca.status = 1 OR tca.status = '1') AND (cm.status IS NULL OR cm.status != 4) AND (sm.status IS NULL OR sm.status != 4)
          ORDER BY tca.id ASC`,
-        [teacherId]
+        [teacherId, teacher.school_id]
       );
 
       teacher.class_assignments = [];
+      teacher.class_subject_assignments = [];
       if (tcaRows && tcaRows.length > 0) {
         const uniqueTca = [];
         const seenTca = new Set();
         for (const row of tcaRows) {
-          const key = `${row.class_id}-${row.subject_id || 0}`;
+          const key = `${Number(row.class_id)}-${Number(row.subject_id || 0)}`;
           if (!seenTca.has(key)) {
             seenTca.add(key);
             uniqueTca.push(row);
           }
         }
         teacher.class_assignments = uniqueTca;
+        teacher.class_subject_assignments = TeacherModel.groupClassAssignments(uniqueTca);
 
         const uniqueClasses = uniqueTca.map((r) => r.class_name).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
         if (uniqueClasses.length > 0) {
-          teacher.class_name = uniqueClasses.join(', ');
+          teacher.assigned_classes = uniqueClasses.join(', ');
+          if (!teacher.class_name) {
+            teacher.class_name = uniqueClasses.join(', ');
+          }
         }
         const uniqueSubjects = uniqueTca.map((r) => r.subject_name).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
         if (uniqueSubjects.length > 0) {
@@ -1960,6 +2172,7 @@ class TeacherModel {
     } catch (e) {
       console.error('Error fetching teacher class assignments in findAuthProfileById:', e.message);
       teacher.class_assignments = [];
+      teacher.class_subject_assignments = [];
     }
 
     return teacher;
