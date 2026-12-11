@@ -20,6 +20,8 @@ router.post('/logout', AdminAuthController.logout);
 router.get('/me', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), AdminAuthController.getProfile);
 router.get('/profile', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), AdminAuthController.getFullProfile);
 router.post('/profile/request-otp', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), otpRequestLimiter, AdminAuthController.requestProfileOtp);
+router.post('/profile/email-change/request-otp', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), otpRequestLimiter, AdminAuthController.requestEmailChangeOtp);
+router.post('/profile/email-change/verify-otp', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), otpVerifyLimiter, AdminAuthController.verifyEmailChangeOtp);
 router.put('/profile', authMiddleware, rbacMiddleware(['Super Admin', 'Admin']), AdminAuthController.updateProfile);
 
 module.exports = router;

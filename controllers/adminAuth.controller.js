@@ -803,6 +803,158 @@ class AdminAuthController {
   }
 
   /**
+   * Step 1 of Admin Email Change: Send a 6-digit verification OTP to the NEW email address.
+   * Does NOT update the email in the database until OTP verification succeeds.
+   */
+  static async requestEmailChangeOtp(req, res, next) {
+    try {
+      const userId = req.user.userId;
+      const user = await AdminUserModel.findById(userId);
+      if (!user) {
+        return ApiResponse.error(res, 'Admin profile not found.', null, 404);
+      }
+
+      const rawNewEmail = req.body?.new_email ?? req.body?.newEmail ?? req.body?.email ?? '';
+      const cleanNewEmail = String(rawNewEmail).trim();
+      if (!cleanNewEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+        return ApiResponse.error(res, 'Please enter a valid new email address.', null, 400);
+      }
+
+      const currentEmail = String(user.email || '').trim();
+      if (currentEmail && cleanNewEmail.toLowerCase() === currentEmail.toLowerCase()) {
+        return ApiResponse.error(
+          res,
+          'The new email address is the same as your current email address.',
+          null,
+          400
+        );
+      }
+
+      const isDuplicate = await StaffModel.checkEmail(
+        user.school_id,
+        cleanNewEmail,
+        userId,
+        user.branch_id || null
+      );
+      if (isDuplicate) {
+        return ApiResponse.error(
+          res,
+          'A staff member or admin with this email address already exists.',
+          null,
+          409
+        );
+      }
+
+      const otpCode = PasscodeService.generatePasscode();
+      PasscodeService.storeEmailChangeOtp('user_master', userId, cleanNewEmail, otpCode, 10);
+
+      const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || 'Admin';
+      try {
+        await PasscodeService.sendActionOtpEmail({
+          toEmail: cleanNewEmail,
+          toName: fullName,
+          otpCode,
+          actionTitle: 'Admin Email Address Change Verification',
+          actionWarning: `Use this one-time passcode to verify ownership of ${cleanNewEmail} and confirm changing your School Admin account email address.`,
+          expiresInMinutes: 10,
+        });
+      } catch (emailErr) {
+        console.error('[AdminAuth.requestEmailChangeOtp] Email dispatch failed:', emailErr);
+        PasscodeService.clearEmailChangeOtp('user_master', userId);
+        return ApiResponse.error(
+          res,
+          'Unable to send verification OTP to the new email address at the moment. Please try again shortly.',
+          null,
+          502
+        );
+      }
+
+      const maskedEmail = PasscodeService.maskIdentifier(cleanNewEmail);
+      return ApiResponse.success(
+        res,
+        `A 6-digit verification OTP has been sent to ${maskedEmail}.`,
+        {
+          maskedEmail,
+          newEmail: cleanNewEmail,
+          expiresInMinutes: 10,
+        }
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Step 2 of Admin Email Change: Verify the 6-digit OTP sent to the NEW email address
+   * and issue a single-use verification token required by PUT /profile to persist the new email.
+   */
+  static async verifyEmailChangeOtp(req, res, next) {
+    try {
+      const userId = req.user.userId;
+      const user = await AdminUserModel.findById(userId);
+      if (!user) {
+        return ApiResponse.error(res, 'Admin profile not found.', null, 404);
+      }
+
+      const rawNewEmail = req.body?.new_email ?? req.body?.newEmail ?? req.body?.email ?? '';
+      const cleanNewEmail = String(rawNewEmail).trim();
+      const otpCode = String(req.body?.otp ?? req.body?.code ?? '').trim();
+
+      if (!cleanNewEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+        return ApiResponse.error(res, 'Please enter a valid new email address.', null, 400);
+      }
+      if (!otpCode || otpCode.length !== 6 || !/^\d{6}$/.test(otpCode)) {
+        return ApiResponse.error(res, 'Please enter a valid 6-digit verification OTP.', null, 400);
+      }
+
+      const verification = PasscodeService.verifyEmailChangeOtp(
+        'user_master',
+        userId,
+        cleanNewEmail,
+        otpCode
+      );
+      if (!verification.valid) {
+        return ApiResponse.error(res, verification.message || 'Invalid or expired OTP.', null, 400);
+      }
+
+      const isDuplicate = await StaffModel.checkEmail(
+        user.school_id,
+        cleanNewEmail,
+        userId,
+        user.branch_id || null
+      );
+      if (isDuplicate) {
+        return ApiResponse.error(
+          res,
+          'A staff member or admin with this email address already exists.',
+          null,
+          409
+        );
+      }
+
+      const emailChangeToken = PasscodeService.issueEmailChangeToken({
+        userId,
+        portalType: 'AdminPortal',
+        oldEmail: user.email || '',
+        newEmail: cleanNewEmail,
+      });
+
+      return ApiResponse.success(
+        res,
+        'New email address verified successfully.',
+        {
+          verified: true,
+          newEmail: cleanNewEmail,
+          emailChangeToken,
+          expiresInMinutes: 15,
+        }
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * Update Current Admin Profile (Self-Service)
    */
   static async updateProfile(req, res, next) {
@@ -819,6 +971,81 @@ class AdminAuthController {
         const parsedGender = Number(data.gender);
         if (!parsedGender || Number.isNaN(parsedGender)) {
           return ApiResponse.error(res, 'Gender is required.', null, 400);
+        }
+      }
+
+      // Enforce mandatory OTP verification when changing email address (never save unverified new email)
+      const currentEmail = String(user.email || '').trim();
+      const hasEmailField = data.email !== undefined;
+      const requestedEmail = hasEmailField ? String(data.email || '').trim() : currentEmail;
+
+      if (hasEmailField && !requestedEmail) {
+        return ApiResponse.error(res, 'Email address is required.', null, 400);
+      }
+      if (hasEmailField && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requestedEmail)) {
+        return ApiResponse.error(res, 'Please enter a valid email address.', null, 400);
+      }
+
+      const isEmailChanging =
+        hasEmailField && requestedEmail.toLowerCase() !== currentEmail.toLowerCase();
+      let verifiedEmailTokenPayload = null;
+
+      if (isEmailChanging) {
+        const isDuplicate = await StaffModel.checkEmail(
+          user.school_id,
+          requestedEmail,
+          userId,
+          user.branch_id || null
+        );
+        if (isDuplicate) {
+          return ApiResponse.error(
+            res,
+            'A staff member or admin with this email address already exists.',
+            null,
+            409
+          );
+        }
+
+        const emailChangeToken = data.email_change_token || data.emailChangeToken || '';
+        const directEmailOtp = String(data.email_otp || data.emailOtp || '').trim();
+
+        if (emailChangeToken) {
+          const tokenCheck = PasscodeService.verifyEmailChangeToken(emailChangeToken, {
+            expectedPortalType: 'AdminPortal',
+            expectedUserId: userId,
+            expectedNewEmail: requestedEmail,
+          });
+          if (!tokenCheck.valid) {
+            return ApiResponse.error(
+              res,
+              tokenCheck.message || 'Email verification failed. Please verify the OTP sent to your new email.',
+              { emailVerificationRequired: true },
+              400
+            );
+          }
+          verifiedEmailTokenPayload = tokenCheck.payload;
+        } else if (directEmailOtp) {
+          const otpCheck = PasscodeService.verifyEmailChangeOtp(
+            'user_master',
+            userId,
+            requestedEmail,
+            directEmailOtp
+          );
+          if (!otpCheck.valid) {
+            return ApiResponse.error(
+              res,
+              otpCheck.message || 'Invalid or expired email verification OTP.',
+              { emailVerificationRequired: true },
+              400
+            );
+          }
+        } else {
+          return ApiResponse.error(
+            res,
+            'Please verify the 6-digit OTP sent to your new email address before updating your email.',
+            { emailVerificationRequired: true },
+            400
+          );
         }
       }
 
@@ -861,9 +1088,10 @@ class AdminAuthController {
         }
       }
 
-      // Prevent self-modification of role or account status
+      // Prevent self-modification of role or account status; preserve current email unless verified
       const safeUpdatePayload = {
         ...data,
+        email: isEmailChanging ? requestedEmail : currentEmail,
         role: user.role_id,
         status: user.status,
         branch_id: user.branch_id || null,
@@ -873,6 +1101,10 @@ class AdminAuthController {
       const updatedProfile = await StaffModel.update(userId, user.school_id, safeUpdatePayload);
       if (!updatedProfile) {
         return ApiResponse.error(res, 'Failed to update admin profile.', null, 404);
+      }
+
+      if (verifiedEmailTokenPayload) {
+        PasscodeService.consumeEmailChangeToken(verifiedEmailTokenPayload);
       }
 
       const refreshedUser = await AdminUserModel.findById(userId);

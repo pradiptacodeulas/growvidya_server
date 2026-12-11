@@ -17,6 +17,7 @@ const PURPOSE_PREFIX_MAP = {
   login: 'L',
   forgot_password: 'R',
   change_password: 'C',
+  change_email: 'E',
   branch_delete: 'D',
 };
 
@@ -25,8 +26,23 @@ const MAX_OTP_ATTEMPTS = 5;
 // In-memory failed OTP attempt tracker: `${tableName}:${recordId}` -> failed count
 const otpAttemptMap = new Map();
 
-// Consumed single-use password reset token IDs (`jti` -> expiry ms)
+// In-memory pending email change OTP store: `${tableName}:${recordId}` -> { newEmail, otpHash, expiresAt, attempts }
+const pendingEmailChangeOtpMap = new Map();
+
+// Consumed single-use password reset & email change token IDs (`jti` -> expiry ms)
 const consumedResetTokens = new Map();
+const consumedEmailChangeTokens = new Map();
+
+function pruneConsumedEmailChangeTokens() {
+  const now = Date.now();
+  for (const [jti, expMs] of consumedEmailChangeTokens.entries()) {
+    if (expMs <= now) consumedEmailChangeTokens.delete(jti);
+  }
+}
+
+function hashOtpCode(otpCode) {
+  return crypto.createHash('sha256').update(String(otpCode).trim()).digest('hex');
+}
 
 function pruneConsumedResetTokens() {
   const now = Date.now();
@@ -376,6 +392,140 @@ class PasscodeService {
     if (decodedPayload?.jti) {
       const expMs = decodedPayload.exp ? Number(decodedPayload.exp) * 1000 : Date.now() + 10 * 60 * 1000;
       consumedResetTokens.set(decodedPayload.jti, expMs);
+    }
+  }
+
+  /**
+   * Store a pending 6-digit email-change OTP bound strictly to (tableName, recordId, newEmail)
+   * so it cannot be reused for a different email address and does not collide with password OTPs.
+   */
+  static storeEmailChangeOtp(tableName, recordId, newEmail, otpCode, expiresInMinutes = 10) {
+    if (!ALLOWED_OTP_TABLES.has(tableName)) {
+      throw new Error(`Unsupported OTP table: ${tableName}`);
+    }
+    const cleanEmail = String(newEmail || '').trim().toLowerCase();
+    const key = `${tableName}:${recordId}`;
+    pendingEmailChangeOtpMap.set(key, {
+      newEmail: cleanEmail,
+      otpHash: hashOtpCode(otpCode),
+      expiresAt: Date.now() + Number(expiresInMinutes) * 60 * 1000,
+      attempts: 0,
+    });
+    return true;
+  }
+
+  /**
+   * Clear any pending email-change OTP for the given user.
+   */
+  static clearEmailChangeOtp(tableName, recordId) {
+    pendingEmailChangeOtpMap.delete(`${tableName}:${recordId}`);
+    return true;
+  }
+
+  /**
+   * Verify a 6-digit email-change OTP strictly matching (tableName, recordId, newEmail).
+   */
+  static verifyEmailChangeOtp(tableName, recordId, newEmail, inputOtp) {
+    if (!ALLOWED_OTP_TABLES.has(tableName)) {
+      throw new Error(`Unsupported OTP table: ${tableName}`);
+    }
+    const key = `${tableName}:${recordId}`;
+    const entry = pendingEmailChangeOtpMap.get(key);
+    if (!entry) {
+      const msg = 'No active email verification OTP found. Please request a new code.';
+      return { valid: false, message: msg };
+    }
+    if (Date.now() > entry.expiresAt) {
+      pendingEmailChangeOtpMap.delete(key);
+      const msg = 'Verification OTP has expired. Please request a new 6-digit code.';
+      return { valid: false, message: msg };
+    }
+    const cleanEmail = String(newEmail || '').trim().toLowerCase();
+    if (!cleanEmail || entry.newEmail !== cleanEmail) {
+      const msg = 'This OTP was requested for a different email address. Please request a new code for your updated email.';
+      return { valid: false, message: msg };
+    }
+    const cleanInput = String(inputOtp || '').trim();
+    const isMatch = constantTimeEquals(entry.otpHash, hashOtpCode(cleanInput));
+    if (!isMatch) {
+      entry.attempts += 1;
+      if (entry.attempts >= MAX_OTP_ATTEMPTS) {
+        pendingEmailChangeOtpMap.delete(key);
+        const msg = 'Too many invalid OTP attempts. This code has been invalidated — please request a new one.';
+        return { valid: false, message: msg, locked: true };
+      }
+      const remaining = MAX_OTP_ATTEMPTS - entry.attempts;
+      const msg = `Invalid 6-digit OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`;
+      return { valid: false, message: msg };
+    }
+
+    pendingEmailChangeOtpMap.delete(key);
+    return { valid: true, verifiedEmail: cleanEmail };
+  }
+
+  /**
+   * Issue a single-use, short-lived (15-minute) scoped token proving ownership of newEmail.
+   */
+  static issueEmailChangeToken({ userId, portalType, oldEmail, newEmail }) {
+    const jti = crypto.randomBytes(16).toString('hex');
+    return generateScopedToken(
+      {
+        jti,
+        userId: Number(userId),
+        portalType,
+        oldEmail: String(oldEmail || '').trim().toLowerCase(),
+        newEmail: String(newEmail || '').trim().toLowerCase(),
+      },
+      'email_change_verified',
+      '15m'
+    );
+  }
+
+  /**
+   * Verify a single-use emailChangeToken against expected userId, portalType, and newEmail.
+   */
+  static verifyEmailChangeToken(token, { expectedPortalType, expectedUserId, expectedNewEmail }) {
+    if (!token || typeof token !== 'string') {
+      return {
+        valid: false,
+        message: 'Email verification is required before updating your email address.',
+      };
+    }
+    pruneConsumedEmailChangeTokens();
+    const decoded = verifyScopedToken(token.trim(), 'email_change_verified');
+    if (
+      !decoded ||
+      decoded.portalType !== expectedPortalType ||
+      Number(decoded.userId) !== Number(expectedUserId)
+    ) {
+      return {
+        valid: false,
+        message: 'Your email verification session has expired or is invalid. Please verify your new email again.',
+      };
+    }
+    if (decoded.jti && consumedEmailChangeTokens.has(decoded.jti)) {
+      return {
+        valid: false,
+        message: 'This email verification token has already been used. Please request a new OTP.',
+      };
+    }
+    const cleanExpected = String(expectedNewEmail || '').trim().toLowerCase();
+    if (!cleanExpected || String(decoded.newEmail || '').toLowerCase() !== cleanExpected) {
+      return {
+        valid: false,
+        message: 'The verified email does not match the email address being saved. Please verify the new email address.',
+      };
+    }
+    return { valid: true, payload: decoded };
+  }
+
+  /**
+   * Mark a verified emailChangeToken as single-use consumed after updating the email in DB.
+   */
+  static consumeEmailChangeToken(decodedPayload) {
+    if (decodedPayload?.jti) {
+      const expMs = decodedPayload.exp ? Number(decodedPayload.exp) * 1000 : Date.now() + 15 * 60 * 1000;
+      consumedEmailChangeTokens.set(decodedPayload.jti, expMs);
     }
   }
 }
