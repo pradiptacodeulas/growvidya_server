@@ -899,7 +899,16 @@ class ParentModel {
         sa.date,
         sa.notes,
         sa.academic_year,
-        sa.status
+        sa.status,
+        sa.source,
+        sa.check_in_time,
+        sa.check_out_time,
+        sa.check_out_source,
+        CASE
+          WHEN sa.check_in_time IS NOT NULL AND sa.check_out_time IS NOT NULL AND sa.check_out_time >= sa.check_in_time
+          THEN TIMESTAMPDIFF(MINUTE, sa.check_in_time, sa.check_out_time)
+          ELSE NULL
+        END AS working_minutes
       FROM student_attendance sa
       WHERE sa.student_id = ? AND (sa.school_id = ? OR ? IS NULL) AND sa.status != 0 AND sa.status != 4
     `;

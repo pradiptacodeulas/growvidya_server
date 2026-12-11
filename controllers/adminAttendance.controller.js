@@ -148,6 +148,7 @@ class AdminAttendanceController {
         academic_year,
         attendanceRecords,
         branch_id: branchId,
+        marked_by: Number(req.user?.userId || req.user?.id) || null,
       });
 
       return ApiResponse.success(res, 'Student attendance submitted successfully.');
@@ -477,6 +478,19 @@ class AdminAttendanceController {
 
       const date = body.date || body.attendanceDate || null;
       const checkOutTime = body.check_out_time ?? body.checkOutTime ?? null;
+      const notes = body.notes ?? null;
+      const allowOverwrite =
+        body.allow_overwrite !== undefined
+          ? Boolean(body.allow_overwrite)
+          : body.allowOverwrite !== undefined
+          ? Boolean(body.allowOverwrite)
+          : true;
+      const notifyParents =
+        body.notify_parents !== undefined
+          ? Boolean(body.notify_parents)
+          : body.notifyParents !== undefined
+          ? Boolean(body.notifyParents)
+          : true;
 
       const result = await AttendanceModel.recordManualCheckOut(schoolId, {
         entityType,
@@ -485,9 +499,19 @@ class AdminAttendanceController {
         checkOutTime,
         markedBy,
         branchId,
+        checkOutSource: 'admin',
+        notes,
+        allowOverwrite,
+        notifyParents,
       });
 
-      return ApiResponse.success(res, 'Check-out time recorded successfully.', result);
+      return ApiResponse.success(
+        res,
+        result.already_checked_out
+          ? 'Student is already checked out for this date.'
+          : 'Check-out time recorded successfully.',
+        result
+      );
     } catch (error) {
       next(error);
     }
@@ -495,6 +519,49 @@ class AdminAttendanceController {
 
   static async recordStudentCheckOut(req, res, next) {
     return AdminAttendanceController.recordManualCheckOut('student', req, res, next);
+  }
+
+  static async recordStudentBulkCheckOut(req, res, next) {
+    try {
+      const schoolId = req.user.schoolId;
+      const markedBy = Number(req.user?.userId || req.user?.id) || null;
+      const rawBranch = req.branchId || req.body?.branch_id || req.body?.branchId || null;
+      const branchId = rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch)) ? Number(rawBranch) : null;
+
+      const body = req.body || {};
+      const studentIds = body.student_ids || body.studentIds || body.entity_ids || body.ids || [];
+      const date = body.date || body.attendanceDate || null;
+      const checkOutTime = body.check_out_time ?? body.checkOutTime ?? null;
+      const notes = body.notes ?? null;
+      const allowOverwrite = Boolean(body.allow_overwrite ?? body.allowOverwrite ?? false);
+      const notifyParents =
+        body.notify_parents !== undefined
+          ? Boolean(body.notify_parents)
+          : body.notifyParents !== undefined
+          ? Boolean(body.notifyParents)
+          : true;
+
+      const result = await AttendanceModel.recordBulkManualCheckOut(schoolId, {
+        entityType: 'student',
+        studentIds,
+        date,
+        checkOutTime,
+        markedBy,
+        branchId,
+        checkOutSource: 'admin',
+        notes,
+        allowOverwrite,
+        notifyParents,
+      });
+
+      const msg =
+        result.summary.checked_out > 0
+          ? `Check-out recorded for ${result.summary.checked_out} student(s).`
+          : 'No eligible students were checked out.';
+      return ApiResponse.success(res, msg, result);
+    } catch (error) {
+      next(error);
+    }
   }
 
   static async recordTeacherCheckOut(req, res, next) {

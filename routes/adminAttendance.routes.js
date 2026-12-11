@@ -30,6 +30,7 @@ router.get('/student/list', AdminAttendanceController.getStudentAttendanceList);
 router.get('/student/roster', AdminAttendanceController.getStudentsForAttendance);
 router.post('/student/save', AdminAttendanceController.saveStudentAttendance);
 router.post('/student/check-out', AdminAttendanceController.recordStudentCheckOut);
+router.post('/student/check-out/bulk', AdminAttendanceController.recordStudentBulkCheckOut);
 router.post('/student/qr-scan', AdminAttendanceController.scanStudentAttendance);
 router.post('/qr-scan', AdminAttendanceController.scanStudentAttendance);
 

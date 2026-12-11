@@ -84,6 +84,12 @@ function resolveWebNotificationUrl(role, category, data = {}) {
       teacher: '/teacher/students/activities',
       admin: '/admin/students/activities',
     },
+    attendance: {
+      parent: '/parent/attendance',
+      student: '/student/attendance',
+      teacher: '/teacher/attendance/student',
+      admin: '/admin/attendance/student',
+    },
   };
 
   const roleMap = CATEGORY_ROUTES[normalizedType];

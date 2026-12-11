@@ -10,6 +10,29 @@ const {
 
 class AttendanceModel {
   /**
+   * Safely decode numeric or base64-encoded numeric IDs from web/mobile clients
+   */
+  static decodeNumericId(rawId) {
+    if (rawId === undefined || rawId === null || rawId === '') return null;
+    if (typeof rawId === 'number') {
+      return Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+    }
+    const str = String(rawId).trim();
+    if (/^\d+$/.test(str)) {
+      const n = Number(str);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    }
+    try {
+      const decoded = Buffer.from(str, 'base64').toString('utf-8').trim();
+      if (/^\d+$/.test(decoded)) {
+        const n = Number(decoded);
+        return Number.isInteger(n) && n > 0 ? n : null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /**
    * Helper to format academic year into standard year range (e.g. '2025 - 2026')
    */
   static formatAcademicYearRange(row) {
@@ -306,8 +329,13 @@ class AttendanceModel {
     }
 
     const [rows] = await pool.query(sql, dataParams);
+    const enrichedRows = (rows || []).map((r) => ({
+      ...r,
+      is_checked_out: Boolean(r.check_out_time),
+      can_check_out: Boolean([1, 2, 3].includes(Number(r.attendance)) && !r.check_out_time),
+    }));
     return {
-      students: rows || [],
+      students: enrichedRows,
       total,
       page: parsedPage,
       limit: parsedLimit > 0 ? parsedLimit : total,
@@ -454,8 +482,13 @@ class AttendanceModel {
     }
 
     const [rows] = await pool.query(sql, dataParams);
+    const enrichedRows = (rows || []).map((r) => ({
+      ...r,
+      is_checked_out: Boolean(r.check_out_time),
+      can_check_out: Boolean([1, 2, 3].includes(Number(r.attendance)) && !r.check_out_time),
+    }));
     return {
-      students: rows || [],
+      students: enrichedRows,
       total,
       page: parsedPage,
       limit: parsedLimit > 0 ? parsedLimit : total,
@@ -507,15 +540,17 @@ class AttendanceModel {
   /**
    * Batch Save / Upsert Student Attendance
    */
-  static async saveStudentAttendance(schoolId, { attendanceDate, academic_year, attendanceRecords = [], branch_id = null }) {
+  static async saveStudentAttendance(schoolId, { attendanceDate, academic_year, attendanceRecords = [], branch_id = null, marked_by = null }) {
     const validDate = AttendanceModel.validateAttendanceDate(attendanceDate, 'student');
+    const now = nowInTz();
+    const isToday = validDate === now.dateStr;
     const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
     const resolvedYearId = academic_year
       ? await AttendanceModel.resolveAcademicYearId(schoolId, academic_year, cleanBranch)
       : null;
 
     for (const record of attendanceRecords) {
-      const studentId = Number(record.student_id);
+      const studentId = AttendanceModel.decodeNumericId(record.student_id);
       if (!studentId) continue;
       // Students strictly support Present (1) or Absent (0) only
       const attendance = Number(record.attendance) === 0 ? 0 : 1;
@@ -540,7 +575,7 @@ class AttendanceModel {
 
       // Check existing record
       const [existing] = await pool.query(
-        `SELECT id, attendance, notes, source FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`,
+        `SELECT id, attendance, notes, source, check_in_time FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`,
         [studentId, validDate, schoolId]
       );
 
@@ -550,19 +585,39 @@ class AttendanceModel {
           String(prev.source || '').toLowerCase() === 'system' ||
           Number(prev.attendance) !== attendance ||
           String(prev.notes || '') !== String(notes);
-        await pool.query(
-          `UPDATE student_attendance
-           SET attendance = ?, notes = ?, academic_year = ?, status = 1,
-               source = ${shouldSetAdminSource ? "'admin'" : 'source'},
-               branch_id = COALESCE(?, branch_id)
-           WHERE id = ?`,
-          [attendance, notes, effectiveAcademicYear, recBranchId, prev.id]
-        );
+
+        if (attendance === 0) {
+          // Switching to Absent clears stale check-in / check-out timestamps
+          await pool.query(
+            `UPDATE student_attendance
+             SET attendance = 0, notes = ?, academic_year = ?, status = 1,
+                 source = ${shouldSetAdminSource ? "'admin'" : 'source'},
+                 check_in_time = NULL,
+                 check_out_time = NULL,
+                 check_out_source = NULL,
+                 check_out_marked_by = NULL,
+                 branch_id = COALESCE(?, branch_id)
+             WHERE id = ?`,
+            [notes, effectiveAcademicYear, recBranchId, prev.id]
+          );
+        } else {
+          const fallbackCheckIn = !prev.check_in_time && isToday ? now.dateTimeStr : null;
+          await pool.query(
+            `UPDATE student_attendance
+             SET attendance = 1, notes = ?, academic_year = ?, status = 1,
+                 source = ${shouldSetAdminSource ? "'admin'" : 'source'},
+                 check_in_time = COALESCE(check_in_time, ?),
+                 branch_id = COALESCE(?, branch_id)
+             WHERE id = ?`,
+            [notes, effectiveAcademicYear, fallbackCheckIn, recBranchId, prev.id]
+          );
+        }
       } else {
+        const initialCheckIn = attendance === 1 && isToday ? now.dateTimeStr : null;
         await pool.query(
-          `INSERT INTO student_attendance (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'admin')`,
-          [schoolId, recBranchId, studentId, attendance, effectiveAcademicYear, notes, validDate]
+          `INSERT INTO student_attendance (school_id, branch_id, student_id, attendance, academic_year, notes, date, status, source, check_in_time, marked_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'admin', ?, ?)`,
+          [schoolId, recBranchId, studentId, attendance, effectiveAcademicYear, notes, validDate, initialCheckIn, marked_by || null]
         );
       }
     }
@@ -1304,32 +1359,152 @@ class AttendanceModel {
   }
 
   /* =========================================================================
-   * 5. ADMIN MANUAL CHECK-OUT (Teacher / Staff / Student)
+   * 5. MANUAL CHECK-OUT (Admin & Teacher — Single & Bulk + Parent Push Alerts)
    * ========================================================================= */
 
-  static async recordManualCheckOut(
-    schoolId,
-    { entityType, entityId, date, checkOutTime = null, markedBy = null, branchId = null }
-  ) {
-    const tableMeta = {
-      student: { table: 'student_attendance', fkCol: 'student_id', label: 'student' },
-      teacher: { table: 'teacher_attendance', fkCol: 'teacher_id', label: 'teacher' },
-      staff: { table: 'user_master_attendance', fkCol: 'user_master_id', label: 'staff' },
-    }[entityType];
+  static async notifyParentsOnStudentCheckOut(schoolId, branchId, entries = []) {
+    try {
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
 
-    if (!tableMeta) {
-      const err = new Error('Invalid entity type for check-out.');
-      err.statusCode = 400;
-      throw err;
+      const PushNotificationService = require('../services/pushNotification.service');
+      const { getIO, getUserRoom } = require('../services/socket.service');
+
+      const studentIds = [...new Set(entries.map((e) => Number(e.student_id)).filter((id) => id > 0))];
+      if (studentIds.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const [rows] = await pool.query(
+        `
+        SELECT
+          s.id AS student_id,
+          s.first_name,
+          s.last_name,
+          s.branch_id,
+          sp.father_id,
+          sp.mother_id,
+          sp.guardian_id
+        FROM student_master s
+        LEFT JOIN student_to_parent sp
+          ON sp.student_id = s.id AND sp.school_id = s.school_id AND sp.status = 1
+        WHERE s.school_id = ? AND s.status = 1 AND s.id IN (${studentIds.map(() => '?').join(',')})
+        `,
+        [schoolId, ...studentIds]
+      );
+
+      if (!rows || rows.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const studentMap = new Map();
+      for (const r of rows) {
+        const sid = Number(r.student_id);
+        if (!studentMap.has(sid)) {
+          const fullName = `${r.first_name || ''} ${r.last_name || ''}`.trim() || 'Student';
+          studentMap.set(sid, {
+            id: sid,
+            name: fullName,
+            branch_id: r.branch_id ? Number(r.branch_id) : (branchId ? Number(branchId) : null),
+            parentIds: new Set(),
+          });
+        }
+        const info = studentMap.get(sid);
+        if (r.father_id) info.parentIds.add(Number(r.father_id));
+        if (r.mother_id) info.parentIds.add(Number(r.mother_id));
+        if (r.guardian_id) info.parentIds.add(Number(r.guardian_id));
+      }
+
+      let io = null;
+      try {
+        io = getIO();
+      } catch (_) {
+        io = null;
+      }
+
+      let totalDevicesSent = 0;
+      const notifiedParentSet = new Set();
+
+      for (const entry of entries) {
+        const sid = Number(entry.student_id);
+        const sInfo = studentMap.get(sid);
+        if (!sInfo || sInfo.parentIds.size === 0) continue;
+
+        const dateStr = String(entry.date || '').split('T')[0];
+        const rawTimePart = String(entry.check_out_time || '').includes(' ')
+          ? String(entry.check_out_time).split(' ')[1]
+          : String(entry.check_out_time || '');
+        const formattedTime = AttendanceModel.formatTime12h(rawTimePart) || rawTimePart || 'now';
+
+        const title = `Student Checked Out: ${sInfo.name}`;
+        const body = `${sInfo.name} checked out at ${formattedTime} on ${dateStr}.`;
+        const parentList = Array.from(sInfo.parentIds);
+        const recipients = parentList.map((pid) => ({ id: pid, role: 'parent' }));
+        const eventKey = `attendance_checkout_${dateStr}_${sid}_${Date.now()}`;
+
+        const pushPayload = {
+          type: 'attendance',
+          category: 'attendance',
+          action: 'check_out',
+          eventKey,
+          student_id: String(sid),
+          date: dateStr,
+          check_out_time: entry.check_out_iso || entry.check_out_time || '',
+          url: '/parent/attendance',
+        };
+
+        const pushRes = await PushNotificationService.sendToTargetedRecipients({
+          recipients,
+          school_id: schoolId,
+          branch_id: sInfo.branch_id,
+          title,
+          body,
+          data: pushPayload,
+          category: 'attendance',
+        });
+
+        totalDevicesSent += Number(pushRes?.sentCount || 0);
+
+        if (io) {
+          const socketPayload = {
+            id: eventKey,
+            eventKey,
+            type: 'attendance',
+            category: 'attendance',
+            action: 'check_out',
+            title,
+            message: body,
+            student_id: sid,
+            student_name: sInfo.name,
+            date: dateStr,
+            check_out_time: entry.check_out_iso || entry.check_out_time || null,
+            url: '/parent/attendance',
+          };
+          for (const pid of parentList) {
+            notifiedParentSet.add(pid);
+            const parentRoom = getUserRoom(schoolId, 'parent', pid);
+            io.to(parentRoom).emit('student_attendance_checkout', socketPayload);
+          }
+        } else {
+          for (const pid of parentList) {
+            notifiedParentSet.add(pid);
+          }
+        }
+      }
+
+      return {
+        pushSent: notifiedParentSet.size > 0 || totalDevicesSent > 0,
+        notifiedParentsCount: notifiedParentSet.size,
+        totalDevicesSent,
+      };
+    } catch (err) {
+      console.error('[Student Check-Out Parent Push Notification Error]:', err.message);
+      return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
     }
+  }
 
-    const parsedEntityId = Number(entityId);
-    if (!Number.isInteger(parsedEntityId) || parsedEntityId <= 0) {
-      const err = new Error(`Valid ${tableMeta.label} ID is required.`);
-      err.statusCode = 400;
-      throw err;
-    }
-
+  static resolveManualCheckOutDateTime(date, checkOutTime = null) {
     const now = nowInTz();
     const dateStr = String(date || now.dateStr).split('T')[0].trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
@@ -1352,7 +1527,6 @@ class AttendanceModel {
       throw err;
     }
 
-    // Resolve target check-out DATETIME in school timezone
     let checkOutDateTimeStr = null;
     if (checkOutTime === null || checkOutTime === undefined || String(checkOutTime).trim() === '') {
       if (dateStr !== now.dateStr) {
@@ -1384,6 +1558,54 @@ class AttendanceModel {
       throw err;
     }
 
+    return { now, dateStr, checkOutDateTimeStr };
+  }
+
+  static async recordManualCheckOut(
+    schoolId,
+    {
+      entityType,
+      entityId,
+      date,
+      checkOutTime = null,
+      markedBy = null,
+      branchId = null,
+      checkOutSource = 'admin',
+      notes = null,
+      allowOverwrite = true,
+      notifyParents = true,
+    }
+  ) {
+    const tableMeta = {
+      student: { table: 'student_attendance', fkCol: 'student_id', label: 'student' },
+      teacher: { table: 'teacher_attendance', fkCol: 'teacher_id', label: 'teacher' },
+      staff: { table: 'user_master_attendance', fkCol: 'user_master_id', label: 'staff' },
+    }[entityType];
+
+    if (!tableMeta) {
+      const err = new Error('Invalid entity type for check-out.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const parsedEntityId = AttendanceModel.decodeNumericId(entityId);
+    if (!parsedEntityId) {
+      const err = new Error(`Valid ${tableMeta.label} ID is required.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const { dateStr, checkOutDateTimeStr } = AttendanceModel.resolveManualCheckOutDateTime(
+      date,
+      checkOutTime
+    );
+
+    const safeSource = ['admin', 'teacher', 'app', 'qr', 'machine'].includes(
+      String(checkOutSource || '').toLowerCase()
+    )
+      ? String(checkOutSource).toLowerCase()
+      : 'admin';
+
     const cleanBranch = AttendanceModel.cleanBranchId(branchId);
     const whereSql = cleanBranch
       ? `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1 AND (branch_id = ? OR branch_id IS NULL)`
@@ -1393,7 +1615,7 @@ class AttendanceModel {
       : [schoolId, parsedEntityId, dateStr, dateStr];
 
     const [rows] = await pool.query(
-      `SELECT id, attendance, check_in_time, check_out_time
+      `SELECT id, attendance, check_in_time, check_out_time, check_out_source, notes
        FROM \`${tableMeta.table}\`
        WHERE ${whereSql}
        ORDER BY id DESC
@@ -1415,32 +1637,284 @@ class AttendanceModel {
     }
 
     const checkInStr = toSchoolDateTimeStr(existing.check_in_time);
+
+    if (!allowOverwrite && existing.check_out_time) {
+      const existingOutStr = toSchoolDateTimeStr(existing.check_out_time);
+      const existingMinutes = checkInStr && existingOutStr ? diffMinutes(checkInStr, existingOutStr) : null;
+      return {
+        id: existing.id,
+        entity_type: entityType,
+        entity_id: parsedEntityId,
+        ...(entityType === 'student' ? { student_id: parsedEntityId } : {}),
+        date: dateStr,
+        check_in_time: toSchoolIso(existing.check_in_time),
+        check_out_time: toSchoolIso(existing.check_out_time),
+        check_out_source: existing.check_out_source || safeSource,
+        working_minutes: existingMinutes,
+        is_checked_out: true,
+        already_checked_out: true,
+      };
+    }
+
     if (checkInStr && diffSeconds(checkInStr, checkOutDateTimeStr) < 0) {
       const err = new Error('Check-out time cannot be earlier than check-in time.');
       err.statusCode = 400;
       throw err;
     }
 
-    await pool.query(
-      `UPDATE \`${tableMeta.table}\`
-       SET check_out_time = ?,
-           check_out_source = 'admin',
-           check_out_marked_by = ?
-       WHERE id = ?`,
-      [checkOutDateTimeStr, markedBy || null, existing.id]
-    );
+    const cleanNote = notes !== null && notes !== undefined && String(notes).trim() !== ''
+      ? String(notes).trim()
+      : null;
+
+    if (cleanNote) {
+      const updatedNotes = existing.notes
+        ? `${String(existing.notes).trim()} | ${cleanNote}`
+        : cleanNote;
+      await pool.query(
+        `UPDATE \`${tableMeta.table}\`
+         SET check_out_time = ?,
+             check_out_source = ?,
+             check_out_marked_by = ?,
+             notes = ?
+         WHERE id = ?`,
+        [checkOutDateTimeStr, safeSource, markedBy || null, updatedNotes, existing.id]
+      );
+    } else {
+      await pool.query(
+        `UPDATE \`${tableMeta.table}\`
+         SET check_out_time = ?,
+             check_out_source = ?,
+             check_out_marked_by = ?
+         WHERE id = ?`,
+        [checkOutDateTimeStr, safeSource, markedBy || null, existing.id]
+      );
+    }
 
     const workingMinutes = checkInStr ? diffMinutes(checkInStr, checkOutDateTimeStr) : null;
+    const checkOutIso = toSchoolIso(checkOutDateTimeStr);
+
+    let notification = null;
+    if (entityType === 'student' && notifyParents) {
+      notification = await AttendanceModel.notifyParentsOnStudentCheckOut(schoolId, cleanBranch, [
+        {
+          student_id: parsedEntityId,
+          date: dateStr,
+          check_out_time: checkOutDateTimeStr,
+          check_out_iso: checkOutIso,
+        },
+      ]);
+    }
 
     return {
       id: existing.id,
       entity_type: entityType,
       entity_id: parsedEntityId,
+      ...(entityType === 'student' ? { student_id: parsedEntityId } : {}),
       date: dateStr,
       check_in_time: toSchoolIso(existing.check_in_time),
-      check_out_time: toSchoolIso(checkOutDateTimeStr),
-      check_out_source: 'admin',
+      check_out_time: checkOutIso,
+      check_out_source: safeSource,
       working_minutes: workingMinutes,
+      is_checked_out: true,
+      already_checked_out: false,
+      ...(notification ? { notification } : {}),
+    };
+  }
+
+  static async recordBulkManualCheckOut(
+    schoolId,
+    {
+      entityType = 'student',
+      studentIds = [],
+      date,
+      checkOutTime = null,
+      markedBy = null,
+      branchId = null,
+      checkOutSource = 'admin',
+      notes = null,
+      allowOverwrite = false,
+      notifyParents = true,
+    }
+  ) {
+    if (entityType !== 'student') {
+      const err = new Error('Bulk manual check-out is currently supported for students only.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const rawIds = Array.isArray(studentIds) ? studentIds : [];
+    const parsedIds = [
+      ...new Set(rawIds.map((id) => AttendanceModel.decodeNumericId(id)).filter((n) => n > 0)),
+    ];
+
+    if (parsedIds.length === 0) {
+      const err = new Error('At least one valid student ID is required for bulk check-out.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (parsedIds.length > 500) {
+      const err = new Error('Bulk check-out is limited to at most 500 students per request.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const { dateStr, checkOutDateTimeStr } = AttendanceModel.resolveManualCheckOutDateTime(
+      date,
+      checkOutTime
+    );
+    const checkOutIso = toSchoolIso(checkOutDateTimeStr);
+    const safeSource = ['admin', 'teacher', 'app', 'qr', 'machine'].includes(
+      String(checkOutSource || '').toLowerCase()
+    )
+      ? String(checkOutSource).toLowerCase()
+      : 'admin';
+    const cleanBranch = AttendanceModel.cleanBranchId(branchId);
+    const cleanNote = notes !== null && notes !== undefined && String(notes).trim() !== ''
+      ? String(notes).trim()
+      : null;
+
+    const placeholders = parsedIds.map(() => '?').join(',');
+    const branchSql = cleanBranch ? ' AND (branch_id = ? OR branch_id IS NULL)' : '';
+    const queryParams = cleanBranch
+      ? [schoolId, ...parsedIds, dateStr, dateStr, cleanBranch]
+      : [schoolId, ...parsedIds, dateStr, dateStr];
+
+    const [attRows] = await pool.query(
+      `SELECT id, student_id, attendance, check_in_time, check_out_time, check_out_source, notes
+       FROM student_attendance
+       WHERE school_id = ? AND student_id IN (${placeholders})
+         AND (date = ? OR DATE(date) = ?) AND status = 1${branchSql}
+       ORDER BY id DESC`,
+      queryParams
+    );
+
+    const latestByStudent = new Map();
+    for (const row of attRows || []) {
+      const sid = Number(row.student_id);
+      if (!latestByStudent.has(sid)) {
+        latestByStudent.set(sid, row);
+      }
+    }
+
+    const summary = {
+      total: parsedIds.length,
+      checked_out: 0,
+      skipped_already_checked_out: 0,
+      skipped_absent: 0,
+      not_found: 0,
+      failed: 0,
+    };
+    const results = [];
+    const newlyCheckedOutEntries = [];
+
+    for (const sid of parsedIds) {
+      const existing = latestByStudent.get(sid);
+      if (!existing) {
+        summary.not_found += 1;
+        results.push({
+          student_id: sid,
+          status: 'not_found',
+          message: `No attendance record found on ${dateStr}.`,
+        });
+        continue;
+      }
+
+      if (Number(existing.attendance) === 0) {
+        summary.skipped_absent += 1;
+        results.push({
+          student_id: sid,
+          id: existing.id,
+          status: 'skipped_absent',
+          message: 'Student is marked Absent.',
+        });
+        continue;
+      }
+
+      const checkInStr = toSchoolDateTimeStr(existing.check_in_time);
+      if (!allowOverwrite && existing.check_out_time) {
+        summary.skipped_already_checked_out += 1;
+        results.push({
+          student_id: sid,
+          id: existing.id,
+          status: 'skipped_already_checked_out',
+          check_out_time: toSchoolIso(existing.check_out_time),
+          message: 'Student is already checked out.',
+        });
+        continue;
+      }
+
+      if (checkInStr && diffSeconds(checkInStr, checkOutDateTimeStr) < 0) {
+        summary.failed += 1;
+        results.push({
+          student_id: sid,
+          id: existing.id,
+          status: 'failed',
+          message: 'Check-out time cannot be earlier than check-in time.',
+        });
+        continue;
+      }
+
+      if (cleanNote) {
+        const updatedNotes = existing.notes
+          ? `${String(existing.notes).trim()} | ${cleanNote}`
+          : cleanNote;
+        await pool.query(
+          `UPDATE student_attendance
+           SET check_out_time = ?,
+               check_out_source = ?,
+               check_out_marked_by = ?,
+               notes = ?
+           WHERE id = ?`,
+          [checkOutDateTimeStr, safeSource, markedBy || null, updatedNotes, existing.id]
+        );
+      } else {
+        await pool.query(
+          `UPDATE student_attendance
+           SET check_out_time = ?,
+               check_out_source = ?,
+               check_out_marked_by = ?
+           WHERE id = ?`,
+          [checkOutDateTimeStr, safeSource, markedBy || null, existing.id]
+        );
+      }
+
+      const workingMinutes = checkInStr ? diffMinutes(checkInStr, checkOutDateTimeStr) : null;
+      summary.checked_out += 1;
+      newlyCheckedOutEntries.push({
+        student_id: sid,
+        date: dateStr,
+        check_out_time: checkOutDateTimeStr,
+        check_out_iso: checkOutIso,
+      });
+      results.push({
+        student_id: sid,
+        id: existing.id,
+        status: 'checked_out',
+        check_in_time: toSchoolIso(existing.check_in_time),
+        check_out_time: checkOutIso,
+        check_out_source: safeSource,
+        working_minutes: workingMinutes,
+        is_checked_out: true,
+      });
+    }
+
+    let notification = { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+    if (notifyParents && newlyCheckedOutEntries.length > 0) {
+      notification = await AttendanceModel.notifyParentsOnStudentCheckOut(
+        schoolId,
+        cleanBranch,
+        newlyCheckedOutEntries
+      );
+    }
+
+    return {
+      date: dateStr,
+      check_out_time: checkOutIso,
+      check_out_source: safeSource,
+      summary,
+      results,
+      notification,
     };
   }
 }

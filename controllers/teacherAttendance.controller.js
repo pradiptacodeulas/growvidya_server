@@ -1,5 +1,6 @@
 const AttendanceModel = require('../models/attendance.model');
 const ApiResponse = require('../utils/api.response');
+const { nowInTz } = require('../utils/schoolTime.util');
 
 class TeacherAttendanceController {
   static getTeacherId(req) {
@@ -143,6 +144,7 @@ class TeacherAttendanceController {
         academic_year,
         attendanceRecords,
         branch_id: branchId,
+        marked_by: Number(TeacherAttendanceController.getTeacherId(req)) || null,
       });
 
       return ApiResponse.success(res, 'Student attendance saved successfully.');
@@ -195,6 +197,137 @@ class TeacherAttendanceController {
       }
 
       return ApiResponse.success(res, message, result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Manual Student Check-Out for Teachers (Web & Mobile App)
+   * Restricted strictly to today's date in school timezone.
+   */
+  static async recordStudentCheckOut(req, res, next) {
+    try {
+      const schoolId = TeacherAttendanceController.getSchoolId(req);
+      const teacherId = Number(TeacherAttendanceController.getTeacherId(req)) || null;
+      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || req.body?.branchId || null;
+      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+
+      const body = req.body || {};
+      const entityId = body.student_id ?? body.studentId ?? body.entity_id ?? body.id;
+      const todayStr = nowInTz().dateStr;
+      const requestedDate = body.date || body.attendanceDate || todayStr;
+      const formattedDate = String(requestedDate).split('T')[0].trim();
+
+      if (formattedDate < todayStr) {
+        return ApiResponse.error(
+          res,
+          `Previous student attendance cannot be modified. Teachers can only record check-out for today (${todayStr}).`,
+          null,
+          403
+        );
+      }
+      if (formattedDate > todayStr) {
+        return ApiResponse.error(res, 'Future date check-out is not allowed.', null, 400);
+      }
+
+      const checkOutTime = body.check_out_time ?? body.checkOutTime ?? null;
+      const notes = body.notes ?? null;
+      const allowOverwrite =
+        body.allow_overwrite !== undefined
+          ? Boolean(body.allow_overwrite)
+          : body.allowOverwrite !== undefined
+          ? Boolean(body.allowOverwrite)
+          : false;
+      const notifyParents =
+        body.notify_parents !== undefined
+          ? Boolean(body.notify_parents)
+          : body.notifyParents !== undefined
+          ? Boolean(body.notifyParents)
+          : true;
+
+      const result = await AttendanceModel.recordManualCheckOut(schoolId, {
+        entityType: 'student',
+        entityId,
+        date: formattedDate,
+        checkOutTime,
+        markedBy: teacherId,
+        branchId,
+        checkOutSource: 'teacher',
+        notes,
+        allowOverwrite,
+        notifyParents,
+      });
+
+      return ApiResponse.success(
+        res,
+        result.already_checked_out
+          ? 'Student is already checked out for today.'
+          : 'Student check-out recorded successfully.',
+        result
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Bulk Manual Student Check-Out for Teachers (Web & Mobile App)
+   * Restricted strictly to today's date in school timezone.
+   */
+  static async recordStudentBulkCheckOut(req, res, next) {
+    try {
+      const schoolId = TeacherAttendanceController.getSchoolId(req);
+      const teacherId = Number(TeacherAttendanceController.getTeacherId(req)) || null;
+      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || req.body?.branchId || null;
+      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+
+      const body = req.body || {};
+      const studentIds = body.student_ids || body.studentIds || body.entity_ids || body.ids || [];
+      const todayStr = nowInTz().dateStr;
+      const requestedDate = body.date || body.attendanceDate || todayStr;
+      const formattedDate = String(requestedDate).split('T')[0].trim();
+
+      if (formattedDate < todayStr) {
+        return ApiResponse.error(
+          res,
+          `Previous student attendance cannot be modified. Teachers can only record check-out for today (${todayStr}).`,
+          null,
+          403
+        );
+      }
+      if (formattedDate > todayStr) {
+        return ApiResponse.error(res, 'Future date check-out is not allowed.', null, 400);
+      }
+
+      const checkOutTime = body.check_out_time ?? body.checkOutTime ?? null;
+      const notes = body.notes ?? null;
+      const allowOverwrite = Boolean(body.allow_overwrite ?? body.allowOverwrite ?? false);
+      const notifyParents =
+        body.notify_parents !== undefined
+          ? Boolean(body.notify_parents)
+          : body.notifyParents !== undefined
+          ? Boolean(body.notifyParents)
+          : true;
+
+      const result = await AttendanceModel.recordBulkManualCheckOut(schoolId, {
+        entityType: 'student',
+        studentIds,
+        date: formattedDate,
+        checkOutTime,
+        markedBy: teacherId,
+        branchId,
+        checkOutSource: 'teacher',
+        notes,
+        allowOverwrite,
+        notifyParents,
+      });
+
+      const msg =
+        result.summary.checked_out > 0
+          ? `Check-out recorded for ${result.summary.checked_out} student(s).`
+          : 'No eligible students were checked out.';
+      return ApiResponse.success(res, msg, result);
     } catch (error) {
       next(error);
     }

@@ -16,6 +16,8 @@ router.get('/meta', TeacherAttendanceController.getMetaOptions);
 router.get('/student/list', TeacherAttendanceController.getStudentAttendanceList);
 router.get('/student/roster', TeacherAttendanceController.getStudentsForAttendance);
 router.post('/student/save', TeacherAttendanceController.saveStudentAttendance);
+router.post('/student/check-out', TeacherAttendanceController.recordStudentCheckOut);
+router.post('/student/check-out/bulk', TeacherAttendanceController.recordStudentBulkCheckOut);
 router.post('/qr-scan', TeacherAttendanceController.scanStudentAttendance);
 router.post('/student/qr-scan', TeacherAttendanceController.scanStudentAttendance);
 
