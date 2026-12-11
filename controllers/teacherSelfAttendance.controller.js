@@ -103,33 +103,47 @@ function validateGeoCheckPayload(body, geofence) {
 
 class TeacherSelfAttendanceController {
   static getContext(req) {
-    const isTeacherToken =
-      String(req.user?.roleName || req.user?.role || '').toLowerCase() === 'teacher' ||
-      req.user?.portalType === 'TeacherPortal';
-    const teacherId = Number(req.user?.teacherId || (isTeacherToken ? req.user?.userId || req.user?.id : 0) || 0);
+    const isAdminPortal = req.user?.portalType === 'AdminPortal';
     const schoolId = Number(req.user?.schoolId || req.user?.school_id || 0);
-    if (!teacherId) {
-      const err = new Error('Only teacher accounts can mark self attendance.');
-      err.statusCode = 403;
-      throw err;
-    }
     if (!schoolId) {
       const err = new Error('School context required. Please log in again.');
       err.statusCode = 401;
       throw err;
     }
-    return { teacherId, schoolId };
+
+    if (isAdminPortal) {
+      const actorId = Number(req.user?.userId || req.user?.id || 0);
+      if (!actorId) {
+        const err = new Error('Only teacher or staff accounts can mark self attendance.');
+        err.statusCode = 403;
+        throw err;
+      }
+      return { actorId, teacherId: actorId, schoolId, isAdminPortal: true };
+    }
+
+    const isTeacherToken =
+      String(req.user?.roleName || req.user?.role || '').toLowerCase() === 'teacher' ||
+      req.user?.portalType === 'TeacherPortal';
+    const teacherId = Number(req.user?.teacherId || (isTeacherToken ? req.user?.userId || req.user?.id : 0) || 0);
+    if (!teacherId) {
+      const err = new Error('Only teacher or staff accounts can mark self attendance.');
+      err.statusCode = 403;
+      throw err;
+    }
+    return { actorId: teacherId, teacherId, schoolId, isAdminPortal: false };
   }
 
   /**
-   * Builds the full status for the teacher for "today" (school timezone).
+   * Builds the full status for the teacher or admin/staff user for "today" (school timezone).
    * Shared by GET /status, POST /check-in, and POST /check-out.
    */
-  static async buildStatus(teacherId, schoolId) {
+  static async buildStatus(actorId, schoolId, isAdminPortal = false) {
     const now = nowInTz();
-    const cfg = await TeacherSelfAttendanceModel.getTeacherBranchConfig(teacherId, schoolId);
+    const cfg = isAdminPortal
+      ? await TeacherSelfAttendanceModel.getStaffBranchConfig(actorId, schoolId)
+      : await TeacherSelfAttendanceModel.getTeacherBranchConfig(actorId, schoolId);
     if (!cfg) {
-      const err = new Error('Teacher account not found.');
+      const err = new Error(isAdminPortal ? 'Staff account not found.' : 'Teacher account not found.');
       err.statusCode = 404;
       throw err;
     }
@@ -149,7 +163,7 @@ class TeacherSelfAttendanceController {
         }
       : null;
 
-    const record = await TeacherSelfAttendanceModel.getTodayRecord(teacherId, schoolId, now.dateStr);
+    const record = await TeacherSelfAttendanceModel.getTodayRecord(actorId, schoolId, now.dateStr, isAdminPortal);
     const marked = Boolean(record && Number(record.status) === 1);
     const attendanceNum = marked ? Number(record.attendance) : null;
     const checkedOut = Boolean(marked && record.check_out_time);
@@ -199,7 +213,12 @@ class TeacherSelfAttendanceController {
       canCheckOut = true;
     }
 
-    const leave = await TeacherSelfAttendanceModel.getTodayApprovedLeave(teacherId, schoolId, now.dateStr);
+    const leave = await TeacherSelfAttendanceModel.getTodayApprovedLeave(
+      actorId,
+      schoolId,
+      now.dateStr,
+      isAdminPortal ? 1 : 2
+    );
     const halfDayLeave = Boolean(leave && Number(leave.duration) === 2);
 
     const status = {
@@ -306,8 +325,8 @@ class TeacherSelfAttendanceController {
    */
   static async getStatus(req, res, next) {
     try {
-      const { teacherId, schoolId } = TeacherSelfAttendanceController.getContext(req);
-      const { status } = await TeacherSelfAttendanceController.buildStatus(teacherId, schoolId);
+      const { actorId, schoolId, isAdminPortal } = TeacherSelfAttendanceController.getContext(req);
+      const { status } = await TeacherSelfAttendanceController.buildStatus(actorId, schoolId, isAdminPortal);
       const { extra, ...payload } = status;
       return ApiResponse.success(res, 'Attendance status fetched successfully.', payload);
     } catch (error) {
@@ -321,9 +340,9 @@ class TeacherSelfAttendanceController {
    */
   static async checkIn(req, res, next) {
     try {
-      const { teacherId, schoolId } = TeacherSelfAttendanceController.getContext(req);
+      const { actorId, schoolId, isAdminPortal } = TeacherSelfAttendanceController.getContext(req);
 
-      if (isRateLimited(`${schoolId}:${teacherId}`)) {
+      if (isRateLimited(`${isAdminPortal ? 'staff' : 'teacher'}:${schoolId}:${actorId}`)) {
         return ApiResponse.error(res, 'Too many attempts. Please wait a few minutes and try again.', { code: 'RATE_LIMITED' }, 429);
       }
 
@@ -332,7 +351,7 @@ class TeacherSelfAttendanceController {
         return ApiResponse.error(res, 'Unable to read your location. Please enable GPS and try again.', { code: 'INVALID_LOCATION' }, 400);
       }
 
-      const { status, cfg, now, record } = await TeacherSelfAttendanceController.buildStatus(teacherId, schoolId);
+      const { status, cfg, now, record } = await TeacherSelfAttendanceController.buildStatus(actorId, schoolId, isAdminPortal);
 
       if (status.blocked) {
         const httpByReason = { GEOFENCE_NOT_SET: 400, HOLIDAY: 403, WEEKLY_OFF: 403, ON_LEAVE: 403, ALREADY_MARKED: 409 };
@@ -350,10 +369,12 @@ class TeacherSelfAttendanceController {
       if (status.half_day_leave) attendance = 3;
       else if (lateAfter && now.timeStr > lateAfter) attendance = 2;
 
+      const appLabel = isAdminPortal ? 'Staff App' : 'Teacher App';
       const data = {
         schoolId,
         branchId: cfg.branch_id,
-        teacherId,
+        teacherId: actorId,
+        userId: actorId,
         attendance,
         dateStr: now.dateStr,
         checkInTime: now.dateTimeStr,
@@ -362,14 +383,14 @@ class TeacherSelfAttendanceController {
         accuracy: geoCheck.accuracy,
         distance: geoCheck.distanceRounded,
         deviceInfo: device_info,
-        notes: status.half_day_leave ? 'Self check-in (Teacher App) - Half day leave' : 'Self check-in (Teacher App)',
+        notes: status.half_day_leave ? `Self check-in (${appLabel}) - Half day leave` : `Self check-in (${appLabel})`,
       };
 
       try {
         if (record && Number(record.status) !== 1) {
-          await TeacherSelfAttendanceModel.reuseRowForAppCheckIn(record.id, data);
+          await TeacherSelfAttendanceModel.reuseRowForAppCheckIn(record.id, data, isAdminPortal);
         } else {
-          await TeacherSelfAttendanceModel.insertAppCheckIn(data);
+          await TeacherSelfAttendanceModel.insertAppCheckIn(data, isAdminPortal);
         }
       } catch (dbErr) {
         if (dbErr && dbErr.code === 'ER_DUP_ENTRY') {
@@ -402,9 +423,9 @@ class TeacherSelfAttendanceController {
    */
   static async checkOut(req, res, next) {
     try {
-      const { teacherId, schoolId } = TeacherSelfAttendanceController.getContext(req);
+      const { actorId, schoolId, isAdminPortal } = TeacherSelfAttendanceController.getContext(req);
 
-      if (isRateLimited(`checkout:${schoolId}:${teacherId}`)) {
+      if (isRateLimited(`checkout:${isAdminPortal ? 'staff' : 'teacher'}:${schoolId}:${actorId}`)) {
         return ApiResponse.error(res, 'Too many attempts. Please wait a few minutes and try again.', { code: 'RATE_LIMITED' }, 429);
       }
 
@@ -413,7 +434,7 @@ class TeacherSelfAttendanceController {
         return ApiResponse.error(res, 'Unable to read your location. Please enable GPS and try again.', { code: 'INVALID_LOCATION' }, 400);
       }
 
-      const { status, now, record } = await TeacherSelfAttendanceController.buildStatus(teacherId, schoolId);
+      const { status, now, record } = await TeacherSelfAttendanceController.buildStatus(actorId, schoolId, isAdminPortal);
 
       if (!status.can_check_out) {
         const httpByReason = {
@@ -440,20 +461,25 @@ class TeacherSelfAttendanceController {
         return ApiResponse.error(res, geoCheck.message, geoCheck.errors, geoCheck.statusCode);
       }
 
-      const updated = await TeacherSelfAttendanceModel.recordAppCheckOut(record.id, {
-        checkOutTime: now.dateTimeStr,
-        latitude: geoCheck.latitude,
-        longitude: geoCheck.longitude,
-        accuracy: geoCheck.accuracy,
-        distance: geoCheck.distanceRounded,
-        deviceInfo: device_info,
-      });
+      const workingMinutes = record.check_in_time ? diffMinutes(record.check_in_time, now.dateTimeStr) : null;
+      const updated = await TeacherSelfAttendanceModel.recordAppCheckOut(
+        record.id,
+        {
+          checkOutTime: now.dateTimeStr,
+          latitude: geoCheck.latitude,
+          longitude: geoCheck.longitude,
+          accuracy: geoCheck.accuracy,
+          distance: geoCheck.distanceRounded,
+          deviceInfo: device_info,
+          workingMinutes,
+        },
+        isAdminPortal
+      );
 
       if (!updated) {
         return ApiResponse.error(res, 'You have already checked out for today.', { code: 'ALREADY_CHECKED_OUT' }, 409);
       }
 
-      const workingMinutes = record.check_in_time ? diffMinutes(record.check_in_time, now.dateTimeStr) : null;
       const msg = `Checked out at ${formatTime12(now.timeStr)}.`;
 
       return ApiResponse.success(res, msg, {

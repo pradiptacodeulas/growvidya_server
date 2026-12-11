@@ -8,6 +8,25 @@ class TeacherLeaveController {
     return req.user?.teacherId || req.user?.userId || req.user?.id;
   }
 
+  /**
+   * Resolve leave actor for both Teachers (leaves.role = 2, teacher_master)
+   * and School Admins / Non-Teaching Staff (leaves.role = 1, user_master).
+   */
+  static getLeaveActor(req) {
+    if (req.user?.portalType === 'AdminPortal') {
+      return {
+        staffId: Number(req.user.userId || req.user.id),
+        leaveRole: 1,
+        isAdminPortal: true,
+      };
+    }
+    return {
+      staffId: Number(req.user?.teacherId || req.user?.userId || req.user?.id),
+      leaveRole: 2,
+      isAdminPortal: false,
+    };
+  }
+
   static getSchoolId(req) {
     const schoolId = req.user?.schoolId || req.user?.school_id;
     if (!schoolId) {
@@ -19,11 +38,11 @@ class TeacherLeaveController {
   }
 
   /**
-   * Fetch all applied leaves strictly for the logged-in teacher
+   * Fetch all applied leaves strictly for the logged-in teacher or admin/staff user
    */
   static async getMyLeaves(req, res, next) {
     try {
-      const teacherId = TeacherLeaveController.getTeacherId(req);
+      const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
       const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
       const { search } = req.query;
@@ -77,12 +96,12 @@ class TeacherLeaveController {
         FROM leaves l
         LEFT JOIN leave_master lm ON (l.leave_id = lm.id AND lm.school_id = l.school_id)
         WHERE l.school_id = ?
-          AND l.role = 2 
+          AND l.role = ? 
           AND l.staff_id = ?
           AND l.status != 4 AND l.status != 0
       `;
 
-      const params = [schoolId, teacherId];
+      const params = [schoolId, leaveRole, staffId];
 
       if (branchId) {
         sql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
@@ -109,7 +128,7 @@ class TeacherLeaveController {
    */
   static async getMyLeaveById(req, res, next) {
     try {
-      const teacherId = TeacherLeaveController.getTeacherId(req);
+      const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
       const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
       const { id } = req.params;
@@ -132,7 +151,10 @@ class TeacherLeaveController {
            END AS duration_label,
            l.document,
            l.leave_reason,
-           TRIM(CONCAT(IFNULL(t.first_name, ''), ' ', IFNULL(t.last_name, ''))) AS person_name,
+           CASE
+             WHEN l.role = 1 THEN TRIM(CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, '')))
+             ELSE TRIM(CONCAT(IFNULL(t.first_name, ''), ' ', IFNULL(t.last_name, '')))
+           END AS person_name,
            COALESCE(
              (
                SELECT 
@@ -156,14 +178,15 @@ class TeacherLeaveController {
            ) AS leave_date
          FROM leaves l
          LEFT JOIN leave_master lm ON (l.leave_id = lm.id AND lm.school_id = l.school_id)
+         LEFT JOIN user_master u ON (l.role = 1 AND l.staff_id = u.id AND u.school_id = l.school_id)
          LEFT JOIN teacher_master t ON (l.role = 2 AND l.staff_id = t.id AND t.school_id = l.school_id)
          WHERE l.id = ? 
-           AND l.role = 2 
+           AND l.role = ? 
            AND l.staff_id = ?
            AND l.school_id = ?
            AND l.status != 4 AND l.status != 0`;
 
-      const params = [id, teacherId, schoolId];
+      const params = [id, leaveRole, staffId, schoolId];
       if (branchId) {
         sql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
         params.push(Number(branchId));
@@ -191,8 +214,8 @@ class TeacherLeaveController {
       try {
         const quotaInfo = await LeaveModel.getStaffLeaveQuota(
           leave.school_id || schoolId,
-          2,
-          teacherId,
+          leaveRole,
+          staffId,
           leave.leave_id
         );
         leave.total_quota = quotaInfo.max_quota;
@@ -210,17 +233,17 @@ class TeacherLeaveController {
   }
 
   /**
-   * Fetch active leave types for teachers (role = 1)
+   * Fetch active leave types for the logged-in teacher (role = 2) or admin/staff (role = 1)
    */
   static async getTeacherLeaveTypes(req, res, next) {
     try {
       const schoolId = TeacherLeaveController.getSchoolId(req);
-      const teacherId = TeacherLeaveController.getTeacherId(req);
+      const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
       const rawBranch = req.branchId || req.user?.branch_id || req.user?.branchId || null;
       const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
 
-      const typesWithQuota = await LeaveModel.getLeaveTypes(schoolId, 2, branchId, {
-        staffId: teacherId,
+      const typesWithQuota = await LeaveModel.getLeaveTypes(schoolId, leaveRole, branchId, {
+        staffId,
         activeOnly: true,
       });
 
@@ -232,13 +255,13 @@ class TeacherLeaveController {
   }
 
   /**
-   * Apply for a new leave request
+   * Apply for a new leave request (Teachers: role = 2, Admin/Staff: role = 1)
    */
   static async applyLeave(req, res, next) {
     try {
-      const teacherId = TeacherLeaveController.getTeacherId(req);
+      const { staffId, leaveRole, isAdminPortal } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
-      const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      let branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
       const { leave_id, duration, document, leave_reason, dates = [] } = req.body;
 
       if (!leave_id || !duration) {
@@ -274,8 +297,8 @@ class TeacherLeaveController {
 
       // Check duplicate leave applications
       const duplicateCheck = await LeaveModel.checkDuplicateLeave(schoolId, {
-        role: 2,
-        staff_id: teacherId,
+        role: leaveRole,
+        staff_id: staffId,
         dates,
       });
 
@@ -291,7 +314,7 @@ class TeacherLeaveController {
       }
 
       // Check quota restriction (includes both approved and pending active leave requests)
-      const quota = await LeaveModel.getStaffLeaveQuota(schoolId, 2, teacherId, Number(leave_id));
+      const quota = await LeaveModel.getStaffLeaveQuota(schoolId, leaveRole, staffId, Number(leave_id));
       if (!quota || !quota.leave_exists || quota.leave_status !== 1) {
         return ApiResponse.error(res, 'Selected leave type is invalid or inactive.', null, 400);
       }
@@ -324,9 +347,24 @@ class TeacherLeaveController {
         }
       }
 
+      // Resolve applicant name and branch from user_master (role 1) or teacher_master (role 2)
+      let applicantFullName = [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim();
+      try {
+        const table = leaveRole === 1 ? 'user_master' : 'teacher_master';
+        const [actorRows] = await pool.query(
+          `SELECT first_name, last_name, branch_id FROM ${table} WHERE id = ? AND school_id = ? LIMIT 1`,
+          [staffId, schoolId]
+        );
+        if (actorRows && actorRows[0]) {
+          const dbName = [actorRows[0].first_name, actorRows[0].last_name].filter(Boolean).join(' ').trim();
+          if (dbName) applicantFullName = dbName;
+          if (!branchId && actorRows[0].branch_id) branchId = Number(actorRows[0].branch_id);
+        }
+      } catch (_) {}
+
       const leaveId = await LeaveModel.createLeave(schoolId, {
-        role: 2,
-        staff_id: teacherId,
+        role: leaveRole,
+        staff_id: staffId,
         leave_id,
         duration,
         document,
@@ -336,14 +374,13 @@ class TeacherLeaveController {
       });
 
       // Notify School Admins / Branch Admins asynchronously about the new leave request
-      const teacherFullName =
-        [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || 'A teacher';
+      const displayApplicantName = applicantFullName || (isAdminPortal ? 'A staff member' : 'A teacher');
       const dateSummary =
         firstDate && lastDate && firstDate !== lastDate
           ? `${firstDate} to ${lastDate}`
           : firstDate || '';
       const leaveTypeLabel = quota?.leave_name ? `${quota.leave_name} ` : '';
-      const pushBody = `${teacherFullName} applied for ${leaveTypeLabel}leave${dateSummary ? ` (${dateSummary})` : ''}.`;
+      const pushBody = `${displayApplicantName} applied for ${leaveTypeLabel}leave${dateSummary ? ` (${dateSummary})` : ''}.`;
 
       PushNotificationService.sendToRoles({
         roles: ['admin', 'staff'],

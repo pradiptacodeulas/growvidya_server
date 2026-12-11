@@ -85,9 +85,14 @@ class AdminAuthController {
 
     return ApiResponse.success(res, message, {
       authType: 'hybrid (session + token)',
+      accountType: 'admin',
+      portalType: 'AdminPortal',
       token,
       user: {
         id: user.id,
+        staff_code: user.staff_code || null,
+        staffCode: user.staff_code || null,
+        status: user.status,
         schoolId: user.school_id,
         schoolName: user.school_name || '',
         schoolLogo: user.school_logo || null,
@@ -115,6 +120,34 @@ class AdminAuthController {
   }
 
   /**
+   * Validate Email OR non-phone Staff ID / staff_code Identifier for School Admin / Staff.
+   * Phone number login remains explicitly disabled.
+   */
+  static _validateAdminIdentifier(rawInput) {
+    const cleanIdent = String(rawInput || '').trim();
+    if (!cleanIdent) {
+      return { valid: false, message: 'Email address or Staff ID is required.' };
+    }
+    const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanIdent);
+    if (isEmail) {
+      return { valid: true, identifier: cleanIdent, email: cleanIdent, isEmail: true };
+    }
+    if (/^[+]?[\d\s\-()]{7,15}$/.test(cleanIdent)) {
+      return {
+        valid: false,
+        message: 'Phone number login is not supported. Please enter your registered email address or Staff ID.',
+      };
+    }
+    if (cleanIdent.includes('@')) {
+      return {
+        valid: false,
+        message: 'Please enter a valid registered email address or Staff ID.',
+      };
+    }
+    return { valid: true, identifier: cleanIdent, email: cleanIdent, isEmail: false };
+  }
+
+  /**
    * Validate Email-Only Identifier for School Admin / Staff
    */
   static _validateAdminEmail(rawInput) {
@@ -132,27 +165,27 @@ class AdminAuthController {
   }
 
   /**
-   * Request 6-digit OTP for School Admin / Staff Login
+   * Request 6-digit OTP for School Admin / Staff Login (accepts Email or Staff ID / staff_code)
    */
   static async requestOtp(req, res, next) {
     try {
-      const rawIdentifier = req.body.email || req.body.identifier || req.body.login;
-      const emailCheck = AdminAuthController._validateAdminEmail(rawIdentifier);
-      if (!emailCheck.valid) {
-        return ApiResponse.error(res, emailCheck.message, null, 400);
+      const rawIdentifier = req.body.email || req.body.identifier || req.body.staff_code || req.body.login;
+      const identCheck = AdminAuthController._validateAdminIdentifier(rawIdentifier);
+      if (!identCheck.valid) {
+        return ApiResponse.error(res, identCheck.message, null, 400);
       }
 
-      const cleanIdent = emailCheck.email;
+      const cleanIdent = identCheck.identifier;
       const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
       const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
       if (candidates.length === 0) {
-        return ApiResponse.error(res, 'Admin account not found with this email address.', null, 404);
+        return ApiResponse.error(res, 'Admin or staff account not found with this Email Address or Staff ID.', null, 404);
       }
       const activeCandidates = candidates.filter((c) => Number(c.status) === 1);
       if (activeCandidates.length > 1) {
         return ApiResponse.error(
           res,
-          'Multiple school accounts exist for this email. Please select your school.',
+          'Multiple school accounts exist for this identifier. Please select your school.',
           {
             code: 'MULTIPLE_SCHOOLS_FOUND',
             schools: activeCandidates.map((c) => ({
@@ -226,7 +259,12 @@ class AdminAuthController {
 
       const targetEmail = String(user.email || '').trim();
       if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
-        return ApiResponse.error(res, 'No valid email address is registered for this account to receive the OTP.', null, 400);
+        return ApiResponse.error(
+          res,
+          'No valid email address is registered for this account to receive the OTP. Please contact your School Administrator or sign in using your password.',
+          { emailMissing: true, identifier: cleanIdent },
+          400
+        );
       }
 
       const otpCode = PasscodeService.generatePasscode();
@@ -269,18 +307,18 @@ class AdminAuthController {
    */
   static async verifyOtp(req, res, next) {
     try {
-      const rawIdentifier = req.body.email || req.body.identifier || req.body.login;
+      const rawIdentifier = req.body.email || req.body.identifier || req.body.staff_code || req.body.login;
       const otpCode = req.body.otp || req.body.passcode || req.body.code;
 
-      const emailCheck = AdminAuthController._validateAdminEmail(rawIdentifier);
-      if (!emailCheck.valid) {
-        return ApiResponse.error(res, emailCheck.message, null, 400);
+      const identCheck = AdminAuthController._validateAdminIdentifier(rawIdentifier);
+      if (!identCheck.valid) {
+        return ApiResponse.error(res, identCheck.message, null, 400);
       }
       if (!otpCode || !String(otpCode).trim()) {
         return ApiResponse.error(res, '6-digit OTP is required.', null, 400);
       }
 
-      const cleanIdent = emailCheck.email;
+      const cleanIdent = identCheck.identifier;
       const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
       const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
       const user = candidates.find((c) => Number(c.status) === 1) || candidates[0] || null;
@@ -327,22 +365,41 @@ class AdminAuthController {
   }
 
   /**
-   * Step 1 of Forgot Password: Request 6-digit Password Reset OTP via Email
+   * Step 1 of Forgot Password: Request 6-digit Password Reset OTP via Email (accepts Email or Staff ID / staff_code)
    */
   static async requestForgotPasswordOtp(req, res, next) {
     try {
-      const rawIdentifier = req.body.email || req.body.identifier || req.body.login;
-      const emailCheck = AdminAuthController._validateAdminEmail(rawIdentifier);
-      if (!emailCheck.valid) {
-        return ApiResponse.error(res, emailCheck.message, null, 400);
+      const rawIdentifier = req.body.email || req.body.identifier || req.body.staff_code || req.body.login;
+      const identCheck = AdminAuthController._validateAdminIdentifier(rawIdentifier);
+      if (!identCheck.valid) {
+        return ApiResponse.error(res, identCheck.message, null, 400);
       }
 
-      const cleanEmail = emailCheck.email;
-      const user = await AdminUserModel.findByLoginIdentifier(cleanEmail);
+      const cleanIdent = identCheck.identifier;
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
 
-      if (!user) {
-        return ApiResponse.error(res, 'No admin or staff account found with this email address.', null, 404);
+      if (candidates.length === 0) {
+        return ApiResponse.error(res, 'No admin or staff account found with this Email Address or Staff ID.', null, 404);
       }
+
+      const activeCandidates = candidates.filter((c) => Number(c.status) === 1);
+      if (activeCandidates.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple school accounts exist for this identifier. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: activeCandidates.map((c) => ({
+              schoolId: c.school_id,
+              schoolCode: c.school_code || null,
+              schoolName: c.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+      const user = activeCandidates[0] || candidates[0];
 
       if (Number(user.status) !== 1) {
         return ApiResponse.error(
@@ -370,6 +427,15 @@ class AdminAuthController {
       }
 
       const targetEmail = String(user.email || '').trim();
+      if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        return ApiResponse.error(
+          res,
+          'No valid email address is registered for this account to receive the password reset OTP. Please contact your School Administrator.',
+          { emailMissing: true, identifier: cleanIdent },
+          400
+        );
+      }
+
       const otpCode = PasscodeService.generatePasscode();
       const expiresInMinutes = 10;
 
@@ -396,7 +462,7 @@ class AdminAuthController {
       }
 
       return ApiResponse.success(res, 'A 6-digit password reset OTP has been sent to your registered email address.', {
-        identifier: cleanEmail,
+        identifier: cleanIdent,
         maskedIdentifier: PasscodeService.maskIdentifier(targetEmail),
         expiresInMinutes,
       });
@@ -410,19 +476,22 @@ class AdminAuthController {
    */
   static async verifyForgotPasswordOtp(req, res, next) {
     try {
-      const rawIdentifier = req.body.email || req.body.identifier || req.body.login;
+      const rawIdentifier = req.body.email || req.body.identifier || req.body.staff_code || req.body.login;
       const otpCode = req.body.otp || req.body.passcode || req.body.code;
 
-      const emailCheck = AdminAuthController._validateAdminEmail(rawIdentifier);
-      if (!emailCheck.valid) {
-        return ApiResponse.error(res, emailCheck.message, null, 400);
+      const identCheck = AdminAuthController._validateAdminIdentifier(rawIdentifier);
+      if (!identCheck.valid) {
+        return ApiResponse.error(res, identCheck.message, null, 400);
       }
       if (!otpCode || !String(otpCode).trim()) {
         return ApiResponse.error(res, '6-digit OTP is required.', null, 400);
       }
 
-      const cleanEmail = emailCheck.email;
-      const user = await AdminUserModel.findByLoginIdentifier(cleanEmail);
+      const cleanIdent = identCheck.identifier;
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      const user = candidates.find((c) => Number(c.status) === 1) || candidates[0] || null;
+
       if (!user || Number(user.status) !== 1) {
         return ApiResponse.error(res, 'Admin account not found or inactive.', null, 404);
       }
@@ -435,12 +504,12 @@ class AdminAuthController {
       const resetToken = PasscodeService.issuePasswordResetToken({
         userId: user.id,
         portalType: 'AdminPortal',
-        identifier: cleanEmail,
+        identifier: cleanIdent,
       });
 
       return ApiResponse.success(res, 'OTP verified. Please enter your new password.', {
         resetToken,
-        identifier: cleanEmail,
+        identifier: cleanIdent,
       });
     } catch (error) {
       next(error);
@@ -495,20 +564,20 @@ class AdminAuthController {
    */
   static async login(req, res, next) {
     try {
-      const rawIdentifier = req.body.email || req.body.identifier || req.body.login;
+      const rawIdentifier = req.body.email || req.body.identifier || req.body.staff_code || req.body.login;
       const { password } = req.body;
 
       if (!rawIdentifier || !password) {
-        return ApiResponse.error(res, 'Email address and password are required.', null, 400);
+        return ApiResponse.error(res, 'Email address or Staff ID and password are required.', null, 400);
       }
 
-      const emailCheck = AdminAuthController._validateAdminEmail(rawIdentifier);
-      if (!emailCheck.valid) {
-        return ApiResponse.error(res, emailCheck.message, null, 400);
+      const identCheck = AdminAuthController._validateAdminIdentifier(rawIdentifier);
+      if (!identCheck.valid) {
+        return ApiResponse.error(res, identCheck.message, null, 400);
       }
 
       const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
-      const candidates = await AdminUserModel.findAllByLoginIdentifier(emailCheck.email, schoolFilter);
+      const candidates = await AdminUserModel.findAllByLoginIdentifier(identCheck.identifier, schoolFilter);
 
       if (candidates.length === 0) {
         return ApiResponse.error(res, 'Invalid credentials. User not found or inactive.', null, 401);

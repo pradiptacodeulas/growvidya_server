@@ -37,6 +37,7 @@ const parentLibraryRoutes = require('./parentLibrary.routes');
 const studentLibraryRoutes = require('./studentLibrary.routes');
 
 const teacherAuthRoutes = require('./teacherAuth.routes');
+const staffAppAuthRoutes = require('./staffAppAuth.routes');
 const teacherDashboardRoutes = require('./teacherDashboard.routes');
 const teacherAcademicRoutes = require('./teacherAcademic.routes');
 const teacherAttendanceRoutes = require('./teacherAttendance.routes');
@@ -157,6 +158,7 @@ router.use('/v1/admin/library', adminLibraryRoutes);
 // 4. Teacher Portal Routes
 // ==========================================
 router.use('/v1/teacher/auth', teacherAuthRoutes);
+router.use('/v1/staff-app/auth', staffAppAuthRoutes);
 router.use('/v1/teacher/dashboard', teacherDashboardRoutes);
 router.use('/v1/teacher/academics', teacherAcademicRoutes);
 router.use('/v1/teacher/attendance', teacherAttendanceRoutes);

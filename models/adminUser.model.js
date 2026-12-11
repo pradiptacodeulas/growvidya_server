@@ -74,9 +74,12 @@ class AdminUserModel {
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN school_master sm ON u.school_id = sm.id
       LEFT JOIN branch_master bm ON u.branch_id = bm.id
-      WHERE u.email = ? AND u.status != 4
+      WHERE (
+        LOWER(u.email) = LOWER(?)
+        OR (u.staff_code IS NOT NULL AND u.staff_code != '' AND LOWER(u.staff_code) = LOWER(?))
+      ) AND u.status != 4
     `;
-    const params = [cleanIdent];
+    const params = [cleanIdent, cleanIdent];
     if (schoolFilter) {
       const numericId = Number(schoolFilter);
       if (Number.isInteger(numericId) && numericId > 0) {

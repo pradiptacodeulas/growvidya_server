@@ -164,6 +164,7 @@ async function subscriptionGuard(req, res, next) {
       '/api/health',
       '/api/v1/admin/auth',
       '/api/v1/teacher/auth',
+      '/api/v1/staff-app/auth',
       '/api/v1/parent/auth',
       '/api/v1/student/auth',
       '/api/v1/attendance-device/auth',

@@ -61,6 +61,8 @@ class TeacherAuthController {
 
     return ApiResponse.success(res, message, {
       authType: 'hybrid (session + token)',
+      accountType: 'teacher',
+      portalType: 'TeacherPortal',
       token,
       teacher: TeacherAuthController._formatTeacherResponse(safeTeacher),
     });
@@ -258,7 +260,9 @@ class TeacherAuthController {
       }
 
       const cleanIdent = String(emailOrIdentifier).trim();
-      const teacher = await TeacherModel.findByLoginIdentifier(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await TeacherModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      const teacher = candidates.find((c) => TeacherAuthController._isTeacherActive(c)) || candidates[0] || null;
 
       if (!teacher || Number(teacher.status) === 4) {
         return ApiResponse.error(res, 'Teacher account not found.', null, 401);
@@ -296,7 +300,9 @@ class TeacherAuthController {
       }
 
       const cleanIdent = String(emailOrIdentifier).trim();
-      const teacher = await TeacherModel.findByLoginIdentifier(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await TeacherModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      const teacher = candidates.find((c) => TeacherAuthController._isTeacherActive(c)) || candidates[0] || null;
 
       if (!teacher || Number(teacher.status) === 4) {
         return ApiResponse.error(res, 'No teacher account found with this Email or Teacher ID.', null, 404);
@@ -372,7 +378,9 @@ class TeacherAuthController {
       }
 
       const cleanIdent = String(emailOrIdentifier).trim();
-      const teacher = await TeacherModel.findByLoginIdentifier(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await TeacherModel.findAllByLoginIdentifier(cleanIdent, schoolFilter);
+      const teacher = candidates.find((c) => TeacherAuthController._isTeacherActive(c)) || candidates[0] || null;
       if (!teacher || !TeacherAuthController._isTeacherActive(teacher)) {
         return ApiResponse.error(res, 'Teacher account not found or inactive.', null, 404);
       }

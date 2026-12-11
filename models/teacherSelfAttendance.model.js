@@ -15,6 +15,8 @@ class TeacherSelfAttendanceModel {
       await TeacherSelfAttendanceModel.ensureBranchGeoColumns();
       await TeacherSelfAttendanceModel.ensureTeacherAttendanceColumns();
       await TeacherSelfAttendanceModel.ensureUniqueTeacherDay();
+      await TeacherSelfAttendanceModel.ensureStaffAttendanceColumns();
+      await TeacherSelfAttendanceModel.ensureUniqueStaffDay();
     } catch (err) {
       console.error('[TeacherSelfAttendanceModel] Error initializing schema:', err.message);
     }
@@ -109,6 +111,80 @@ class TeacherSelfAttendanceModel {
     );
   }
 
+  /**
+   * Idempotent schema guard for user_master_attendance audit/geofence columns
+   * matching teacher_attendance (plus working_minutes).
+   */
+  static async ensureStaffAttendanceColumns() {
+    const cols = await TeacherSelfAttendanceModel.getColumns('user_master_attendance');
+    const defs = [
+      ['source', "VARCHAR(10) NOT NULL DEFAULT 'admin' COMMENT 'admin | app | machine'"],
+      ['check_in_time', 'DATETIME NULL DEFAULT NULL'],
+      ['latitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
+      ['longitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
+      ['accuracy_m', 'DECIMAL(8,2) NULL DEFAULT NULL'],
+      ['distance_m', 'DECIMAL(8,2) NULL DEFAULT NULL'],
+      ['device_info', 'VARCHAR(255) NULL DEFAULT NULL'],
+      ['marked_by', 'INT(11) NULL DEFAULT NULL'],
+      ['check_out_time', 'DATETIME NULL DEFAULT NULL'],
+      ['check_out_source', "VARCHAR(10) NULL DEFAULT NULL COMMENT 'admin | app | machine'"],
+      ['check_out_latitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
+      ['check_out_longitude', 'DECIMAL(10,7) NULL DEFAULT NULL'],
+      ['check_out_accuracy_m', 'DECIMAL(8,2) NULL DEFAULT NULL'],
+      ['check_out_distance_m', 'DECIMAL(8,2) NULL DEFAULT NULL'],
+      ['check_out_device_info', 'VARCHAR(255) NULL DEFAULT NULL'],
+      ['check_out_marked_by', 'INT(11) NULL DEFAULT NULL'],
+      ['working_minutes', 'INT(11) NULL DEFAULT NULL'],
+    ];
+    for (const [name, def] of defs) {
+      if (!cols.includes(name)) {
+        await pool.query(`ALTER TABLE \`user_master_attendance\` ADD COLUMN \`${name}\` ${def}`);
+      }
+    }
+    if (!cols.includes('att_date')) {
+      await pool.query(
+        'ALTER TABLE `user_master_attendance` ADD COLUMN `att_date` DATE GENERATED ALWAYS AS (DATE(`date`)) STORED'
+      );
+    }
+  }
+
+  static async ensureUniqueStaffDay() {
+    const [idx] = await pool.query(`SHOW INDEX FROM \`user_master_attendance\` WHERE Key_name = 'uq_staff_day'`);
+    if (idx.length > 0) return;
+
+    // Back up and remove duplicates (keep the latest row per staff user per day)
+    const [dups] = await pool.query(`
+      SELECT COUNT(*) AS cnt FROM user_master_attendance u1
+      INNER JOIN user_master_attendance u2
+        ON u1.school_id <=> u2.school_id AND u1.user_master_id = u2.user_master_id
+       AND u1.att_date = u2.att_date AND u1.id < u2.id
+    `);
+    if (Number(dups[0]?.cnt) > 0) {
+      await pool.query(`CREATE TABLE IF NOT EXISTS user_master_attendance_dup_backup LIKE user_master_attendance`);
+      await pool.query(`
+        INSERT IGNORE INTO user_master_attendance_dup_backup (id, school_id, branch_id, user_master_id, attendance, notes, date, status)
+        SELECT u1.id, u1.school_id, u1.branch_id, u1.user_master_id, u1.attendance, u1.notes, u1.date, u1.status
+        FROM user_master_attendance u1
+        INNER JOIN user_master_attendance u2
+          ON u1.school_id <=> u2.school_id AND u1.user_master_id = u2.user_master_id
+         AND u1.att_date = u2.att_date AND u1.id < u2.id
+      `);
+      await pool.query(`
+        DELETE u1 FROM user_master_attendance u1
+        INNER JOIN user_master_attendance u2
+          ON u1.school_id <=> u2.school_id AND u1.user_master_id = u2.user_master_id
+         AND u1.att_date = u2.att_date AND u1.id < u2.id
+      `);
+      console.warn(
+        `[TeacherSelfAttendanceModel] Removed ${dups[0].cnt} duplicate user_master_attendance rows (backup: user_master_attendance_dup_backup).`
+      );
+    }
+
+    await pool.query(
+      'ALTER TABLE `user_master_attendance` ADD UNIQUE KEY `uq_staff_day` (`school_id`, `user_master_id`, `att_date`)'
+    );
+  }
+
   /* =========================================================================
    * Queries
    * ========================================================================= */
@@ -133,18 +209,52 @@ class TeacherSelfAttendanceModel {
   }
 
   /**
-   * Today's row (any status). The caller treats only status = 1 as "marked";
-   * an inactive row is re-used on check-in because of the unique (teacher, day) key.
+   * Admin / Non-Teaching Staff + branch geofence configuration.
+   * Falls back to school's main/default active branch when u.branch_id is NULL (e.g. Super Admin),
+   * and uses staff_late_after (falling back to late_after).
    */
-  static async getTodayRecord(teacherId, schoolId, dateStr) {
+  static async getStaffBranchConfig(userId, schoolId) {
+    const [rows] = await pool.query(
+      `SELECT
+         u.id AS user_id, u.school_id, COALESCE(u.branch_id, b.id) AS branch_id, u.status AS user_status,
+         b.id AS b_id, b.branch_name, b.latitude, b.longitude, b.geo_address,
+         b.attendance_radius_m, b.gps_max_accuracy_m,
+         COALESCE(b.staff_late_after, b.late_after) AS late_after,
+         b.staff_late_after, b.working_days,
+         b.geo_attendance_enabled, b.status AS branch_status
+       FROM user_master u
+       LEFT JOIN branch_master b ON b.id = COALESCE(
+         u.branch_id,
+         (
+           SELECT bm.id
+           FROM branch_master bm
+           WHERE bm.school_id = u.school_id AND bm.status = 1
+           ORDER BY bm.is_main_branch DESC, bm.id ASC
+           LIMIT 1
+         )
+       ) AND b.school_id = u.school_id
+       WHERE u.id = ? AND u.school_id = ? AND u.status != 4
+       LIMIT 1`,
+      [userId, schoolId]
+    );
+    return rows[0] || null;
+  }
+
+  /**
+   * Today's row (any status). The caller treats only status = 1 as "marked";
+   * an inactive row is re-used on check-in because of the unique (actor, day) key.
+   */
+  static async getTodayRecord(actorId, schoolId, dateStr, isAdminPortal = false) {
+    const table = isAdminPortal ? 'user_master_attendance' : 'teacher_attendance';
+    const actorCol = isAdminPortal ? 'user_master_id' : 'teacher_id';
     const [rows] = await pool.query(
       `SELECT id, attendance, source, check_in_time, distance_m, notes, status,
               check_out_time, check_out_source, check_out_distance_m,
               check_out_latitude, check_out_longitude
-       FROM teacher_attendance
-       WHERE teacher_id = ? AND school_id = ? AND att_date = ?
+       FROM \`${table}\`
+       WHERE \`${actorCol}\` = ? AND school_id = ? AND att_date = ?
        ORDER BY (status = 1) DESC, id DESC LIMIT 1`,
-      [teacherId, schoolId, dateStr]
+      [actorId, schoolId, dateStr]
     );
     return rows[0] || null;
   }
@@ -152,20 +262,24 @@ class TeacherSelfAttendanceModel {
   /**
    * Re-activate an inactive row for today with the app check-in data.
    */
-  static async reuseRowForAppCheckIn(id, data) {
+  static async reuseRowForAppCheckIn(id, data, isAdminPortal = false) {
+    const table = isAdminPortal ? 'user_master_attendance' : 'teacher_attendance';
+    const defaultNote = isAdminPortal ? 'Self check-in (Staff App)' : 'Self check-in (Teacher App)';
+    const workingMinReset = isAdminPortal ? ', working_minutes = NULL' : '';
+
     await pool.query(
-      `UPDATE teacher_attendance
+      `UPDATE \`${table}\`
        SET attendance = ?, notes = ?, status = 1, source = 'app', check_in_time = ?,
            latitude = ?, longitude = ?, accuracy_m = ?, distance_m = ?, device_info = ?,
            branch_id = COALESCE(?, branch_id), marked_by = NULL,
            check_out_time = NULL, check_out_source = NULL,
            check_out_latitude = NULL, check_out_longitude = NULL,
            check_out_accuracy_m = NULL, check_out_distance_m = NULL,
-           check_out_device_info = NULL, check_out_marked_by = NULL
+           check_out_device_info = NULL, check_out_marked_by = NULL${workingMinReset}
        WHERE id = ? AND status != 1`,
       [
         data.attendance,
-        data.notes || 'Self check-in (Teacher App)',
+        data.notes || defaultNote,
         data.checkInTime,
         data.latitude,
         data.longitude,
@@ -180,29 +294,36 @@ class TeacherSelfAttendanceModel {
   }
 
   /**
-   * Atomically record Teacher App self check-out on an active, open attendance row.
+   * Atomically record App self check-out on an active, open attendance row.
    * Returns true if updated, false if already checked out or inactive.
    */
-  static async recordAppCheckOut(id, data) {
+  static async recordAppCheckOut(id, data, isAdminPortal = false) {
+    const table = isAdminPortal ? 'user_master_attendance' : 'teacher_attendance';
+    const workingMinClause = isAdminPortal ? ', working_minutes = ?' : '';
+    const params = [
+      data.checkOutTime,
+      data.latitude,
+      data.longitude,
+      data.accuracy,
+      data.distance,
+      data.deviceInfo ? String(data.deviceInfo).slice(0, 255) : null,
+    ];
+    if (isAdminPortal) {
+      params.push(data.workingMinutes !== undefined && data.workingMinutes !== null ? Number(data.workingMinutes) : null);
+    }
+    params.push(id);
+
     const [result] = await pool.query(
-      `UPDATE teacher_attendance
+      `UPDATE \`${table}\`
        SET check_out_time = ?,
            check_out_source = 'app',
            check_out_latitude = ?,
            check_out_longitude = ?,
            check_out_accuracy_m = ?,
            check_out_distance_m = ?,
-           check_out_device_info = ?
+           check_out_device_info = ?${workingMinClause}
        WHERE id = ? AND status = 1 AND check_out_time IS NULL`,
-      [
-        data.checkOutTime,
-        data.latitude,
-        data.longitude,
-        data.accuracy,
-        data.distance,
-        data.deviceInfo ? String(data.deviceInfo).slice(0, 255) : null,
-        id,
-      ]
+      params
     );
     return Number(result?.affectedRows || 0) > 0;
   }
@@ -221,19 +342,21 @@ class TeacherSelfAttendanceModel {
 
   /**
    * Approved leave covering today. duration: 1 = Full Day, 2 = Half Day, 3 = Multiple
+   * leaveRole: 1 = Admin / Non-Teaching Staff (user_master), 2 = Teacher (teacher_master)
    */
-  static async getTodayApprovedLeave(teacherId, schoolId, dateStr) {
+  static async getTodayApprovedLeave(actorId, schoolId, dateStr, leaveRole = 2) {
+    const resolvedRole = Number(leaveRole) === 1 ? 1 : 2;
     try {
       const [rows] = await pool.query(
         `SELECT l.id, l.duration, lm.leave_name
          FROM leaves l
          INNER JOIN leaves_date ld ON ld.staff_leave_id = l.id
          LEFT JOIN leave_master lm ON lm.id = l.leave_id
-         WHERE l.role = 1 AND l.staff_id = ? AND l.school_id = ?
+         WHERE l.role = ? AND l.staff_id = ? AND l.school_id = ?
            AND DATE(ld.date) = ? AND ld.status = 2
          ORDER BY (l.duration = 2) ASC, l.id DESC
          LIMIT 1`,
-        [teacherId, schoolId, dateStr]
+        [resolvedRole, actorId, schoolId, dateStr]
       );
       return rows[0] || null;
     } catch (err) {
@@ -242,11 +365,11 @@ class TeacherSelfAttendanceModel {
         `SELECT l.id, l.duration, NULL AS leave_name
          FROM leaves l
          INNER JOIN leaves_date ld ON ld.staff_leave_id = l.id
-         WHERE l.role = 1 AND l.staff_id = ? AND l.school_id = ?
+         WHERE l.role = ? AND l.staff_id = ? AND l.school_id = ?
            AND DATE(ld.date) = ? AND ld.status = 2
          ORDER BY (l.duration = 2) ASC, l.id DESC
          LIMIT 1`,
-        [teacherId, schoolId, dateStr]
+        [resolvedRole, actorId, schoolId, dateStr]
       );
       return rows[0] || null;
     }
@@ -255,31 +378,40 @@ class TeacherSelfAttendanceModel {
   /**
    * Insert app check-in. Throws ER_DUP_ENTRY if already marked (unique key).
    */
-  static async insertAppCheckIn({
-    schoolId,
-    branchId,
-    teacherId,
-    attendance,
-    dateStr,
-    checkInTime,
-    latitude,
-    longitude,
-    accuracy,
-    distance,
-    deviceInfo,
-    notes = 'Self check-in (Teacher App)',
-  }) {
+  static async insertAppCheckIn(
+    {
+      schoolId,
+      branchId,
+      teacherId,
+      userId,
+      attendance,
+      dateStr,
+      checkInTime,
+      latitude,
+      longitude,
+      accuracy,
+      distance,
+      deviceInfo,
+      notes,
+    },
+    isAdminPortal = false
+  ) {
+    const table = isAdminPortal ? 'user_master_attendance' : 'teacher_attendance';
+    const actorCol = isAdminPortal ? 'user_master_id' : 'teacher_id';
+    const actorId = isAdminPortal ? (userId ?? teacherId) : (teacherId ?? userId);
+    const resolvedNotes = notes || (isAdminPortal ? 'Self check-in (Staff App)' : 'Self check-in (Teacher App)');
+
     const [result] = await pool.query(
-      `INSERT INTO teacher_attendance
-         (school_id, branch_id, teacher_id, attendance, notes, date, status,
+      `INSERT INTO \`${table}\`
+         (school_id, branch_id, \`${actorCol}\`, attendance, notes, date, status,
           source, check_in_time, latitude, longitude, accuracy_m, distance_m, device_info)
        VALUES (?, ?, ?, ?, ?, ?, 1, 'app', ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
         branchId || null,
-        teacherId,
+        actorId,
         attendance,
-        notes,
+        resolvedNotes,
         dateStr,
         checkInTime,
         latitude,
