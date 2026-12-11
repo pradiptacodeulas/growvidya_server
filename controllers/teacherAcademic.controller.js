@@ -118,7 +118,24 @@ class TeacherAcademicController {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
       const teacherId = TeacherAcademicController.getTeacherId(req);
-      const classId = req.params.classId || req.query.classId || req.query.class_id;
+      const hasClassFilter =
+        req.params.classId !== undefined ||
+        req.query.classId !== undefined ||
+        req.query.class_id !== undefined;
+      const rawClassId = req.params.classId ?? req.query.classId ?? req.query.class_id;
+      let classId = null;
+
+      if (hasClassFilter) {
+        const trimmed = rawClassId !== null && rawClassId !== undefined ? String(rawClassId).trim() : '';
+        if (trimmed.toLowerCase() !== 'all') {
+          const parsedClassId = Number(trimmed);
+          if (!trimmed || !Number.isInteger(parsedClassId) || parsedClassId <= 0) {
+            return ApiResponse.success(res, 'Teacher subjects fetched successfully', []);
+          }
+          classId = parsedClassId;
+        }
+      }
+
       const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const subjects = await AcademicModel.getSubjects(schoolId, classId, true, teacherId, branchId);
       return ApiResponse.success(res, 'Teacher subjects fetched successfully', subjects);

@@ -261,7 +261,24 @@ class AdminAcademicController {
   static async getSubjects(req, res, next) {
     try {
       const schoolId = AdminAcademicController.getSchoolId(req);
-      const classId = req.query.classId || req.query.class_id || req.params.classId || null;
+      const hasClassFilter =
+        req.query.classId !== undefined ||
+        req.query.class_id !== undefined ||
+        req.params.classId !== undefined;
+      const rawClassId = req.query.classId ?? req.query.class_id ?? req.params.classId;
+      let classId = null;
+
+      if (hasClassFilter) {
+        const trimmed = rawClassId !== null && rawClassId !== undefined ? String(rawClassId).trim() : '';
+        if (trimmed.toLowerCase() !== 'all') {
+          const parsedClassId = Number(trimmed);
+          if (!trimmed || !Number.isInteger(parsedClassId) || parsedClassId <= 0) {
+            return ApiResponse.success(res, 'Subjects fetched successfully.', []);
+          }
+          classId = parsedClassId;
+        }
+      }
+
       const activeOnly = req.query.activeOnly === 'true' || req.query.status === '1' || req.user?.roleName === 'Teacher';
       const rawBranch = req.branchId !== undefined ? req.branchId : (req.query.branch_id || req.query.branchId || null);
       const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;

@@ -1145,6 +1145,17 @@ class AcademicModel {
   // Filter subjects strictly by teacher_class_assign for teachers, status = 1
   static async getSubjects(schoolId, classId = null, activeOnly = false, teacherId = null, branchId = null) {
     const cleanBranchId = AcademicModel.parseBranchId(branchId);
+
+    // If a class filter is explicitly provided, validate it strictly so invalid/empty values never leak all subjects
+    let parsedClassId = null;
+    if (classId !== null && classId !== undefined) {
+      const numClassId = Number(classId);
+      if (!Number.isInteger(numClassId) || numClassId <= 0) {
+        return [];
+      }
+      parsedClassId = numClassId;
+    }
+
     let sql = `SELECT sm.*, cm.class_name, bm.branch_name, bm.branch_code 
                FROM subject_master sm
                LEFT JOIN class_master cm ON sm.class_id = cm.id
@@ -1163,9 +1174,9 @@ class AcademicModel {
       params.push(cleanBranchId);
     }
 
-    if (classId) {
-      sql += ` AND sm.class_id = ?`;
-      params.push(classId);
+    if (parsedClassId !== null) {
+      sql += ` AND sm.class_id IS NOT NULL AND sm.class_id = ?`;
+      params.push(parsedClassId);
     }
 
     if (teacherId) {
@@ -1173,21 +1184,21 @@ class AcademicModel {
         EXISTS (
           SELECT 1 FROM teacher_class_assign tca 
           WHERE tca.teacher_id = ? AND tca.subject_id = sm.id AND tca.school_id = sm.school_id AND tca.status = 1
-          ${classId ? 'AND tca.class_id = ?' : ''}
+          ${parsedClassId !== null ? 'AND tca.class_id = ?' : ''}
         )
         OR EXISTS (
           SELECT 1 FROM teacher_master tm
           WHERE tm.id = ? AND tm.subject = sm.id AND tm.school_id = sm.school_id AND tm.status = 1
-          ${classId ? 'AND (tm.class = ? OR sm.class_id = ?)' : ''}
+          ${parsedClassId !== null ? 'AND tm.class = ? AND sm.class_id = ?' : ''}
         )
       )`;
       params.push(teacherId);
-      if (classId) {
-        params.push(classId);
+      if (parsedClassId !== null) {
+        params.push(parsedClassId);
       }
       params.push(teacherId);
-      if (classId) {
-        params.push(classId, classId);
+      if (parsedClassId !== null) {
+        params.push(parsedClassId, parsedClassId);
       }
     }
 
@@ -3138,10 +3149,10 @@ class AcademicModel {
       }
     }
 
-    // 3. Validate Subject belongs to school, branch, and class
+    // 3. Validate Subject strictly belongs to school, branch, and selected class
     let subSql = `SELECT sm.id FROM subject_master sm
       LEFT JOIN class_master cm ON sm.class_id = cm.id
-      WHERE sm.id = ? AND sm.school_id = ? AND (sm.class_id = ? OR sm.class_id IS NULL) AND (sm.status != 4 OR sm.status IS NULL)`;
+      WHERE sm.id = ? AND sm.school_id = ? AND sm.class_id IS NOT NULL AND sm.class_id = ? AND (sm.status != 4 OR sm.status IS NULL)`;
     const subParams = [subject_id, schoolId, class_id];
     if (effectiveBranchId) {
       subSql += ` AND COALESCE(sm.branch_id, cm.branch_id) = ?`;
@@ -5992,10 +6003,10 @@ class AcademicModel {
       }
     }
 
-    // 3. Validate Subject belongs to school, branch, and class
+    // 3. Validate Subject strictly belongs to school, branch, and selected class
     let subSql = `SELECT sm.id FROM subject_master sm
       LEFT JOIN class_master cm ON sm.class_id = cm.id
-      WHERE sm.id = ? AND sm.school_id = ? AND (sm.class_id = ? OR sm.class_id IS NULL) AND (sm.status != 4 OR sm.status IS NULL)`;
+      WHERE sm.id = ? AND sm.school_id = ? AND sm.class_id IS NOT NULL AND sm.class_id = ? AND (sm.status != 4 OR sm.status IS NULL)`;
     const subParams = [subject_id, schoolId, class_id];
     if (effectiveBranchId) {
       subSql += ` AND COALESCE(sm.branch_id, cm.branch_id) = ?`;
