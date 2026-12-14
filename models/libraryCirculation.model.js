@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const LibrarySettingModel = require('./librarySetting.model');
 const LibraryFineAuditReportModel = require('./libraryFineAuditReport.model');
+const LibraryLookupModel = require('./libraryLookup.model');
 
 const VALID_MEMBER_TYPES = ['STUDENT', 'TEACHER', 'STAFF'];
 const VALID_MEMBERSHIP_STATUSES = ['ACTIVE', 'SUSPENDED', 'CLEARED'];
@@ -375,8 +376,17 @@ class LibraryCirculationModel {
     const like = qStr ? `%${qStr}%` : null;
 
     if (type === 'STUDENT') {
-      const whereParts = ['s.school_id = ?', 's.status != 4'];
-      const params = [parsedSchoolId];
+      const ayFilter = await LibraryLookupModel.resolveCurrentAcademicYearFilter(
+        parsedSchoolId,
+        branchId,
+        's'
+      );
+      if (!ayFilter.hasCurrentYear) {
+        return [];
+      }
+
+      const whereParts = ['s.school_id = ?', 's.status = 1', ayFilter.clause];
+      const params = [parsedSchoolId, ...ayFilter.params];
 
       if (branchId) {
         whereParts.push('s.branch_id = ?');
@@ -515,14 +525,27 @@ class LibraryCirculationModel {
         throw createValidationError('Please select a student to enroll.');
       }
       const [[stu]] = await pool.query(
-        `SELECT id, branch_id, class FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        `SELECT id, branch_id, class, academic_year, status FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
         [studentId, parsedSchoolId]
       );
       if (!stu) {
         throw createValidationError('Selected student was not found in this school.');
       }
+      if (Number(stu.status) !== 1) {
+        throw createValidationError('Only active students can be enrolled as library members.');
+      }
       if (stu.branch_id && Number(stu.branch_id) !== branchId) {
         throw createValidationError('Selected student belongs to a different branch.');
+      }
+      const ayFilter = await LibraryLookupModel.resolveCurrentAcademicYearFilter(
+        parsedSchoolId,
+        stu.branch_id || branchId,
+        's'
+      );
+      if (!ayFilter.hasCurrentYear || Number(stu.academic_year) !== Number(ayFilter.currentYearId)) {
+        throw createValidationError(
+          'Only students belonging to the currently active academic year can be enrolled as library members.'
+        );
       }
       studentClassId = stu.class ? Number(stu.class) : null;
     } else if (memberType === 'TEACHER') {

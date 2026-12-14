@@ -315,6 +315,96 @@ class LibraryLookupModel {
     return rows;
   }
 
+  static async resolveCurrentAcademicYearFilter(schoolId, branchId = null, alias = 's') {
+    const parsedSchoolId = Number(schoolId);
+    const parsedBranchId = parseOptionalPositiveInt(branchId);
+
+    if (parsedBranchId) {
+      const [ayRows] = await pool.query(
+        `SELECT id
+         FROM academic_year_master
+         WHERE school_id = ?
+           AND is_current = 1
+           AND status = 1
+           AND (branch_id = ? OR branch_id IS NULL)
+         ORDER BY (branch_id = ?) DESC, id DESC
+         LIMIT 1`,
+        [parsedSchoolId, parsedBranchId, parsedBranchId]
+      );
+      const currentYearId = ayRows[0]?.id ? Number(ayRows[0].id) : null;
+      if (!currentYearId) {
+        return { hasCurrentYear: false, currentYearId: null, clause: '1 = 0', params: [] };
+      }
+      return {
+        hasCurrentYear: true,
+        currentYearId,
+        clause: `${alias}.academic_year = ?`,
+        params: [currentYearId],
+      };
+    }
+
+    // All-branches scope: resolve the latest active current academic year per branch
+    const [ayRows] = await pool.query(
+      `SELECT id, branch_id
+       FROM academic_year_master
+       WHERE school_id = ?
+         AND is_current = 1
+         AND status = 1
+       ORDER BY id DESC`,
+      [parsedSchoolId]
+    );
+
+    if (!ayRows || ayRows.length === 0) {
+      return { hasCurrentYear: false, currentYearId: null, clause: '1 = 0', params: [] };
+    }
+
+    const branchYearMap = new Map();
+    let schoolDefaultYearId = null;
+    for (const row of ayRows) {
+      const yId = Number(row.id);
+      if (row.branch_id != null && Number(row.branch_id) > 0) {
+        const bId = Number(row.branch_id);
+        if (!branchYearMap.has(bId)) {
+          branchYearMap.set(bId, yId);
+        }
+      } else if (!schoolDefaultYearId) {
+        schoolDefaultYearId = yId;
+      }
+    }
+
+    const orParts = [];
+    const params = [];
+    for (const [bId, yId] of branchYearMap.entries()) {
+      orParts.push(`(${alias}.branch_id = ? AND ${alias}.academic_year = ?)`);
+      params.push(bId, yId);
+    }
+    if (schoolDefaultYearId) {
+      if (branchYearMap.size > 0) {
+        const configuredBranches = Array.from(branchYearMap.keys());
+        orParts.push(
+          `((${alias}.branch_id IS NULL OR ${alias}.branch_id NOT IN (${configuredBranches
+            .map(() => '?')
+            .join(',')})) AND ${alias}.academic_year = ?)`
+        );
+        params.push(...configuredBranches, schoolDefaultYearId);
+      } else {
+        orParts.push(`${alias}.academic_year = ?`);
+        params.push(schoolDefaultYearId);
+      }
+    }
+
+    if (orParts.length === 0) {
+      return { hasCurrentYear: false, currentYearId: null, clause: '1 = 0', params: [] };
+    }
+
+    return {
+      hasCurrentYear: true,
+      currentYearId: schoolDefaultYearId,
+      clause: `(${orParts.join(' OR ')})`,
+      params,
+    };
+  }
+
   static async getMemberCandidatesLookup(
     schoolId,
     branchId = null,
@@ -327,8 +417,17 @@ class LibraryLookupModel {
     }
 
     if (type === 'STUDENT') {
-      const whereParts = ['s.school_id = ?', 's.status != 4'];
-      const params = [parsedSchoolId];
+      const ayFilter = await LibraryLookupModel.resolveCurrentAcademicYearFilter(
+        parsedSchoolId,
+        branchId,
+        's'
+      );
+      if (!ayFilter.hasCurrentYear) {
+        return [];
+      }
+
+      const whereParts = ['s.school_id = ?', 's.status = 1', ayFilter.clause];
+      const params = [parsedSchoolId, ...ayFilter.params];
       if (branchId) {
         whereParts.push('s.branch_id = ?');
         params.push(Number(branchId));
