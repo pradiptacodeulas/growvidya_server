@@ -6,6 +6,7 @@ const NotificationRecordModel = require('./notificationRecord.model');
 const FileStorageLedgerModel = require('./fileStorageLedger.model');
 const SubscriptionSchemaModel = require('./subscriptionSchema.model');
 const SubscriptionFulfillmentService = require('../services/subscriptionFulfillment.service');
+const StorageQuotaService = require('../services/storageQuota.service');
 const { parsePagination, buildPagination } = require('../utils/pagination.util');
 const {
   BILLING_CYCLES,
@@ -1092,7 +1093,10 @@ class SaasAdminModel {
     const [rows] = await pool.query(
       `SELECT ss.*,
               s.school_name, s.school_code, s.email AS school_email, s.phone_number AS school_phone, s.address AS school_address,
-              sp.plan_name, sp.plan_code, sp.tier_rank, sp.included_storage_gb, sp.price AS plan_price, sp.billing_cycle, sp.free_trial_days, sp.max_students,
+              sp.plan_name, sp.plan_code, sp.tier_rank,
+              COALESCE(ss.snapshot_storage_gb, sp.included_storage_gb) AS included_storage_gb,
+              sp.price AS plan_price, sp.billing_cycle, sp.free_trial_days,
+              COALESCE(ss.snapshot_max_students, sp.max_students) AS max_students,
               o.order_no, o.utr_number, o.bank_account_id,
               bam.bank_name AS company_bank_name, bam.account_title AS company_bank_title,
               bam.beneficiary_name AS company_bank_beneficiary, bam.account_number AS company_account_number,
@@ -1153,6 +1157,78 @@ class SaasAdminModel {
         notes: log.reason || log.notes || null,
       };
     });
+
+    // Fetch live school resource usage summary (storage quota + registered student count/capacity)
+    const [storageQuota, studentStatsResult] = await Promise.all([
+      StorageQuotaService.getSchoolStorageQuota(sub.school_id),
+      pool.query(
+        `SELECT
+           COUNT(DISTINCT COALESCE(NULLIF(LOWER(TRIM(admission_number)), ''), CAST(id AS CHAR))) AS registered_count,
+           COUNT(DISTINCT CASE WHEN status = 1 THEN COALESCE(NULLIF(LOWER(TRIM(admission_number)), ''), CAST(id AS CHAR)) END) AS active_count
+         FROM student_master
+         WHERE school_id = ? AND status IN (1, 2)`,
+        [sub.school_id]
+      ),
+    ]);
+
+    const studentStatsRow = studentStatsResult[0]?.[0] || {};
+    const registeredStudents = Number(studentStatsRow.registered_count || 0);
+    const activeStudents = Number(studentStatsRow.active_count || 0);
+    const maxStudents = Math.max(0, Number(sub.max_students || 0));
+
+    const planStorageGb = Math.max(0, parseInt(sub.included_storage_gb, 10) || 0);
+    const effectiveBaseStorageGb =
+      storageQuota.baseStorageGb > 0 ? storageQuota.baseStorageGb : planStorageGb;
+    const addonStorageMb = Number(storageQuota.addonStorageMb || 0);
+    const addonStorageGb = Number(storageQuota.addonStorageGb || 0);
+    const allocatedBytes =
+      effectiveBaseStorageGb * 1024 * 1024 * 1024 + addonStorageMb * 1024 * 1024;
+    const totalAllocatedGb = Number((effectiveBaseStorageGb + addonStorageGb).toFixed(2));
+    const usedBytes = Number(storageQuota.usedBytes || 0);
+    const remainingBytes = Math.max(0, allocatedBytes - usedBytes);
+    const rawStoragePercent = allocatedBytes > 0 ? (usedBytes / allocatedBytes) * 100 : 0;
+    const storageUsagePercent =
+      rawStoragePercent > 0 && rawStoragePercent < 0.1
+        ? Number(rawStoragePercent.toFixed(2))
+        : Math.min(100, Number(rawStoragePercent.toFixed(1)));
+
+    const studentUsagePercent =
+      maxStudents > 0
+        ? Math.min(100, Number(((registeredStudents / maxStudents) * 100).toFixed(1)))
+        : null;
+
+    sub.usage_summary = {
+      storage: {
+        base_storage_gb: effectiveBaseStorageGb,
+        addon_storage_gb: addonStorageGb,
+        allocated_gb: totalAllocatedGb,
+        allocated_bytes: allocatedBytes,
+        allocated_formatted:
+          allocatedBytes > 0 ? FileStorageLedgerModel.formatBytes(allocatedBytes) : '0 GB',
+        used_bytes: usedBytes,
+        used_formatted: usedBytes > 0 ? FileStorageLedgerModel.formatBytes(usedBytes) : '0 B',
+        used_mb_formatted: storageQuota.usedMBFormatted || FileStorageLedgerModel.formatMB(usedBytes),
+        remaining_bytes: remainingBytes,
+        remaining_formatted:
+          remainingBytes > 0
+            ? FileStorageLedgerModel.formatBytes(remainingBytes)
+            : allocatedBytes > 0
+              ? '0 B'
+              : '0 GB',
+        usage_percent: storageUsagePercent,
+        is_over_limit: allocatedBytes > 0 && usedBytes > allocatedBytes,
+        active_addons: Array.isArray(storageQuota.activeAddons) ? storageQuota.activeAddons : [],
+      },
+      students: {
+        registered_count: registeredStudents,
+        active_count: activeStudents,
+        max_limit: maxStudents,
+        is_unlimited: maxStudents <= 0,
+        remaining_slots: maxStudents > 0 ? Math.max(0, maxStudents - registeredStudents) : null,
+        usage_percent: studentUsagePercent,
+        is_over_limit: maxStudents > 0 && registeredStudents >= maxStudents,
+      },
+    };
 
     return sub;
   }
