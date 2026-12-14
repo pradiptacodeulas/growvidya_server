@@ -16,7 +16,9 @@ router.use(
   )
 );
 
-// ID Card PDF Endpoints
+// ID Card Students, Record History & PDF Endpoints
+router.get('/students', AdminIdCardController.getIdCardStudents);
+router.get('/history', AdminIdCardController.getIdCardHistory);
 router.get('/pdf', AdminIdCardController.downloadIdCardPdf);
 router.post('/pdf', AdminIdCardController.downloadIdCardPdf);
 router.get('/pdf/:type/:candidateId', AdminIdCardController.downloadIdCardPdf);
