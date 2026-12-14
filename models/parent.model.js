@@ -1193,6 +1193,8 @@ class ParentModel {
           er.id AS exam_result_id,
           er.exam_id,
           er.class_id,
+          er.branch_id,
+          er.result_status,
           cm.class_name,
           em.exam AS exam_name,
           ay.academic_year
@@ -1211,6 +1213,81 @@ class ParentModel {
 
       const examMarks = [];
       for (const res of results || []) {
+        // 1. Resolve the active exam subject configuration for this exam & class
+        const effectiveBranchId = res.branch_id || studentBranchId || null;
+        let esmSql = `
+          SELECT id
+          FROM exam_subject_master
+          WHERE exam_id = ?
+            AND class_id = ?
+            AND (school_id = ? OR ? IS NULL)
+            AND (status != 4 OR status IS NULL)
+        `;
+        const esmParams = [res.exam_id, res.class_id, schoolId, schoolId];
+        if (effectiveBranchId) {
+          esmSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`;
+          esmParams.push(effectiveBranchId, effectiveBranchId);
+        } else {
+          esmSql += ` ORDER BY id DESC LIMIT 1`;
+        }
+        const [esmRows] = await pool.query(esmSql, esmParams);
+        const examSubjectMasterId = esmRows[0]?.id || null;
+
+        // 2. Fetch configured full marks per subject & exam type from exam configuration
+        const configuredBySubjectAndType = new Map();
+        const configuredBySubject = new Map();
+        const configuredExamTypes = [];
+
+        if (examSubjectMasterId) {
+          const [cfgRows] = await pool.query(
+            `SELECT
+               esm_marks.subject_id,
+               esm_marks.exam_type_id,
+               esm_marks.mark,
+               etm.exam_type AS exam_type_name
+             FROM exam_subject_marks esm_marks
+             LEFT JOIN exam_type_master etm ON esm_marks.exam_type_id = etm.id
+             WHERE esm_marks.exam_subject_id = ?
+               AND (esm_marks.status != 4 OR esm_marks.status IS NULL)
+               AND (esm_marks.is_check = 1 OR esm_marks.is_check IS NULL)
+               AND esm_marks.mark > 0
+             ORDER BY etm.sort_order ASC, etm.id ASC`,
+            [examSubjectMasterId]
+          );
+
+          for (const cfg of cfgRows || []) {
+            const sId = Number(cfg.subject_id);
+            const etId = cfg.exam_type_id != null ? Number(cfg.exam_type_id) : null;
+            const markVal = parseFloat(cfg.mark);
+            if (Number.isNaN(markVal) || markVal <= 0) continue;
+
+            if (etId != null) {
+              configuredBySubjectAndType.set(`${sId}_${etId}`, markVal);
+            }
+
+            if (!configuredBySubject.has(sId)) {
+              configuredBySubject.set(sId, {
+                full_marks: 0,
+                by_type_name: {},
+                by_type_id: {},
+              });
+            }
+
+            const subCfg = configuredBySubject.get(sId);
+            subCfg.full_marks = Number((subCfg.full_marks + markVal).toFixed(2));
+            if (etId != null) {
+              subCfg.by_type_id[etId] = markVal;
+            }
+            if (cfg.exam_type_name) {
+              subCfg.by_type_name[cfg.exam_type_name] = markVal;
+              if (!configuredExamTypes.includes(cfg.exam_type_name)) {
+                configuredExamTypes.push(cfg.exam_type_name);
+              }
+            }
+          }
+        }
+
+        // 3. Fetch student's recorded marks cleanly without duplicating rows
         const [marks] = await pool.query(
           `SELECT 
             ers.id,
@@ -1221,52 +1298,74 @@ class ParentModel {
             ers.grade_id,
             sm.subject_name,
             etm.exam_type AS exam_type_name,
-            g.grade_name,
-            COALESCE(esm_marks.mark, 0) AS max_marks
+            g.grade_name
            FROM exam_result_subject ers
            LEFT JOIN subject_master sm ON ers.subject_id = sm.id
            LEFT JOIN exam_type_master etm ON ers.exam_type_id = etm.id
            LEFT JOIN grade_settings g ON ers.grade_id = g.id
-           LEFT JOIN exam_subject_master esm ON esm.exam_id = ? AND esm.class_id = ? AND (esm.school_id = ? OR ? IS NULL) AND esm.status != 4
-           LEFT JOIN exam_subject_marks esm_marks ON esm_marks.exam_subject_id = esm.id 
-             AND esm_marks.subject_id = ers.subject_id 
-             AND esm_marks.exam_type_id = ers.exam_type_id 
-             AND esm_marks.status != 4
            WHERE ers.exam_result_id = ? AND ers.status != 4
            ORDER BY sm.sort_order ASC, sm.subject_name ASC, etm.sort_order ASC, etm.id ASC`,
-          [res.exam_id, res.class_id, schoolId, schoolId, res.exam_result_id]
+          [res.exam_result_id]
         );
 
         const subjectsMap = {};
-        const examTypeNamesSet = new Set();
+        const markTypeNamesSet = new Set();
         let totalMarks = 0;
         let obtainedMarks = 0;
 
         for (const m of marks || []) {
-          const sId = m.subject_id;
+          const sId = Number(m.subject_id);
+          const etId = m.exam_type_id != null ? Number(m.exam_type_id) : null;
           const typeName = m.exam_type_name || '';
-          if (typeName) examTypeNamesSet.add(typeName);
+          if (typeName) markTypeNamesSet.add(typeName);
+
+          const compMax =
+            etId != null && configuredBySubjectAndType.has(`${sId}_${etId}`)
+              ? configuredBySubjectAndType.get(`${sId}_${etId}`)
+              : null;
+          m.max_marks = compMax;
+          m.full_marks = compMax;
 
           if (!subjectsMap[sId]) {
+            const subCfg = configuredBySubject.get(sId) || null;
+            const configuredFullMarks =
+              subCfg && subCfg.full_marks > 0 ? subCfg.full_marks : null;
+            const fullMarksByType = subCfg ? { ...subCfg.by_type_name } : {};
+
+            let practicalFull = null;
+            let assessmentFull = null;
+            let theoryFull = null;
+            Object.entries(fullMarksByType).forEach(([tName, tMax]) => {
+              const lower = String(tName).toLowerCase();
+              if (lower.includes('pract')) practicalFull = tMax;
+              else if (lower.includes('assess') || lower.includes('asses')) assessmentFull = tMax;
+              else if (lower.includes('theor') || lower.includes('written')) theoryFull = tMax;
+            });
+
             subjectsMap[sId] = {
               subject_id: sId,
               subject_name: m.subject_name || '',
               grade_name: m.grade_name || '',
               obtained: 0,
-              full_marks: 0,
+              full_marks: configuredFullMarks,
+              max_marks: configuredFullMarks,
               practical: null,
               assessment: null,
               theory: null,
+              practical_full_marks: practicalFull,
+              assessment_full_marks: assessmentFull,
+              theory_full_marks: theoryFull,
               marks_by_type: {},
+              full_marks_by_type: fullMarksByType,
             };
           }
 
           const markVal = parseFloat(m.marks || 0);
-          const maxVal = parseFloat(m.max_marks || 0);
 
-          subjectsMap[sId].marks_by_type[typeName] = markVal;
-          subjectsMap[sId].obtained += markVal;
-          subjectsMap[sId].full_marks += maxVal;
+          if (typeName) {
+            subjectsMap[sId].marks_by_type[typeName] = markVal;
+          }
+          subjectsMap[sId].obtained = Number((subjectsMap[sId].obtained + markVal).toFixed(2));
 
           const lowerType = typeName.toLowerCase();
           if (lowerType.includes('pract')) {
@@ -1281,30 +1380,43 @@ class ParentModel {
             subjectsMap[sId].grade_name = m.grade_name;
           }
 
-          obtainedMarks += markVal;
+          obtainedMarks = Number((obtainedMarks + markVal).toFixed(2));
         }
 
+        const subjectExamTypeNames = new Set(markTypeNamesSet);
         for (const sId in subjectsMap) {
-          const subPct = subjectsMap[sId].full_marks > 0
-            ? Math.round((subjectsMap[sId].obtained / subjectsMap[sId].full_marks) * 100)
-            : 0;
-          if (!subjectsMap[sId].grade_name || subjectsMap[sId].grade_name === '-') {
-            subjectsMap[sId].grade_name = subPct > 0 ? computeGrade(subPct) : '-';
+          const sub = subjectsMap[sId];
+          Object.keys(sub.full_marks_by_type || {}).forEach((tName) => subjectExamTypeNames.add(tName));
+
+          const subPct =
+            sub.full_marks != null && Number(sub.full_marks) > 0
+              ? (sub.obtained / Number(sub.full_marks)) * 100
+              : null;
+          if (!sub.grade_name || sub.grade_name === '-') {
+            sub.grade_name = subPct !== null ? computeGrade(subPct) : '-';
           }
-          if (subjectsMap[sId].theory === null && subjectsMap[sId].practical === null && subjectsMap[sId].assessment === null) {
-            subjectsMap[sId].theory = subjectsMap[sId].obtained;
+          if (sub.theory === null && sub.practical === null && sub.assessment === null) {
+            sub.theory = sub.obtained;
           }
-          totalMarks += subjectsMap[sId].full_marks;
+          if (sub.full_marks != null && Number(sub.full_marks) > 0) {
+            totalMarks = Number((totalMarks + Number(sub.full_marks)).toFixed(2));
+          }
         }
 
-        const percentage = totalMarks > 0 ? Math.round((obtainedMarks / totalMarks) * 100) : 0;
-        const overallGrade = computeGrade(percentage);
+        const orderedExamTypes = [
+          ...configuredExamTypes.filter((t) => subjectExamTypeNames.has(t)),
+          ...Array.from(subjectExamTypeNames).filter((t) => !configuredExamTypes.includes(t)),
+        ];
+
+        const percentage =
+          totalMarks > 0 ? Number(((obtainedMarks / totalMarks) * 100).toFixed(2)) : null;
+        const overallGrade = percentage !== null ? computeGrade(percentage) : '-';
 
         examMarks.push({
           ...res,
           marks: marks || [],
           subjects: Object.values(subjectsMap),
-          exam_types: Array.from(examTypeNamesSet),
+          exam_types: orderedExamTypes,
           totalMarks,
           obtainedMarks,
           percentage,
