@@ -1246,12 +1246,78 @@ class AdminExaminationController {
   }
 
   // =========================================================
-  // 8. A4 PORTRAIT ADMIT CARD PDF GENERATION
+  // 8. ADMIT CARD STUDENTS, RECORD HISTORY & A4 PORTRAIT PDF GENERATION
   // =========================================================
+
+  static async getAdmitCardStudents(req, res, next) {
+    try {
+      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const academicYearId =
+        req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
+      const examId = req.query.examId || req.query.exam_id || null;
+      const classId = req.query.classId || req.query.class_id || null;
+      const sectionId = req.query.sectionId || req.query.section_id || null;
+      const search = req.query.search || '';
+      const page = req.query.page || 1;
+      const limit = req.query.limit || 10;
+
+      const result = await AdminExaminationModel.getAdmitCardStudentsPaginated({
+        schoolId,
+        academicYearId: academicYearId ? parseInt(academicYearId, 10) : null,
+        examId: examId ? parseInt(examId, 10) : null,
+        classId: classId ? parseInt(classId, 10) : null,
+        sectionId: sectionId ? parseInt(sectionId, 10) : null,
+        search,
+        page,
+        limit,
+        branchId,
+      });
+
+      return ApiResponse.success(res, 'Admit card students retrieved successfully.', result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getAdmitCardHistory(req, res, next) {
+    try {
+      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const academicYearId =
+        req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
+      const examId = req.query.examId || req.query.exam_id || null;
+      const classId = req.query.classId || req.query.class_id || null;
+      const sectionId = req.query.sectionId || req.query.section_id || null;
+      const search = req.query.search || '';
+      const page = req.query.page || 1;
+      const limit = req.query.limit || 10;
+
+      const result = await AdminExaminationModel.getAdmitCardHistoryPaginated({
+        schoolId,
+        academicYearId:
+          academicYearId && String(academicYearId).toLowerCase() !== 'all'
+            ? parseInt(academicYearId, 10)
+            : null,
+        examId: examId ? parseInt(examId, 10) : null,
+        classId: classId ? parseInt(classId, 10) : null,
+        sectionId: sectionId ? parseInt(sectionId, 10) : null,
+        search,
+        page,
+        limit,
+        branchId,
+      });
+
+      return ApiResponse.success(res, 'Admit card record history retrieved successfully.', result);
+    } catch (error) {
+      next(error);
+    }
+  }
 
   static async downloadAdmitCardPdf(req, res, next) {
     try {
       const schoolId = req.user?.schoolId || req.user?.school_id;
+      const userId = req.user?.id || req.user?.userId || null;
       const params = { ...req.query, ...req.body, ...req.params };
       const {
         studentId,
@@ -1295,6 +1361,21 @@ class AdminExaminationController {
 
       if (!admitCardData || admitCardData.length === 0) {
         return ApiResponse.error(res, 'No student records found for the selected criteria to generate Admit Cards', null, 404);
+      }
+
+      // Persist generation history per (school_id, academic_year_id, exam_id, student_id)
+      // without removing or overwriting records from previous academic years
+      try {
+        await AdminExaminationModel.recordAdmitCardGeneration({
+          schoolId,
+          branchId,
+          academicYearId: finalYearId,
+          examId: finalExamId,
+          items: admitCardData,
+          generatedBy: userId,
+        });
+      } catch (recordErr) {
+        console.error('Failed to persist admit card record history:', recordErr);
       }
 
       const enriched = await Promise.all(

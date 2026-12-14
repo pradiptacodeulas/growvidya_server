@@ -1,11 +1,41 @@
 const { pool } = require('../config/db.config');
 
 class AdminExaminationModel {
+  static _admitCardTableReady = false;
+
+  static async ensureAdmitCardRecordsTable() {
+    if (AdminExaminationModel._admitCardTableReady) return;
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`admit_card_records\` (
+        \`id\` INT(11) NOT NULL AUTO_INCREMENT,
+        \`school_id\` INT(11) NOT NULL,
+        \`branch_id\` INT(11) DEFAULT NULL,
+        \`academic_year_id\` INT(11) NOT NULL,
+        \`exam_id\` INT(11) NOT NULL,
+        \`class_id\` INT(11) DEFAULT NULL,
+        \`section_id\` INT(11) DEFAULT NULL,
+        \`student_id\` INT(11) NOT NULL,
+        \`roll_number\` VARCHAR(50) DEFAULT NULL,
+        \`admission_number\` VARCHAR(100) DEFAULT NULL,
+        \`generated_by\` INT(11) DEFAULT NULL,
+        \`generated_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        \`status\` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1=Active, 4=Deleted',
+        PRIMARY KEY (\`id\`),
+        UNIQUE KEY \`uq_admit_card_school_year_exam_student\` (\`school_id\`, \`academic_year_id\`, \`exam_id\`, \`student_id\`),
+        KEY \`idx_admit_card_school_year\` (\`school_id\`, \`academic_year_id\`, \`status\`),
+        KEY \`idx_admit_card_exam_class\` (\`exam_id\`, \`class_id\`, \`section_id\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    AdminExaminationModel._admitCardTableReady = true;
+  }
+
   // =========================================================
   // 0. SCHEMA MIGRATION & BACKFILL FOR exam_result
   // =========================================================
   static async initTable() {
     try {
+      await AdminExaminationModel.ensureAdmitCardRecordsTable();
       const [cols] = await pool.query(`SHOW COLUMNS FROM exam_result`);
       const existingCols = new Set(cols.map((c) => c.Field));
       const resultStatusCol = cols.find((c) => c.Field === 'result_status');
@@ -412,9 +442,15 @@ class AdminExaminationModel {
       query += ` AND (e.status != 4 OR e.status IS NULL)`;
     }
 
-    if (academicYear) {
+    if (
+      academicYear !== undefined &&
+      academicYear !== null &&
+      String(academicYear).trim() !== '' &&
+      String(academicYear).trim().toLowerCase() !== 'all'
+    ) {
+      const parsedYear = Number(academicYear);
       query += ` AND e.academic_year = ?`;
-      params.push(academicYear);
+      params.push(!Number.isNaN(parsedYear) && parsedYear > 0 ? parsedYear : academicYear);
     }
 
     query += ` ORDER BY e.id DESC`;
@@ -3165,8 +3201,338 @@ class AdminExaminationModel {
   }
 
   // =========================================================
-  // 9. A4 PORTRAIT ADMIT CARD DATA
+  // 9. ADMIT CARD STUDENTS, RECORD HISTORY & A4 PORTRAIT PDF DATA
   // =========================================================
+  static formatAcademicYearSession(yr) {
+    if (!yr) return '';
+    if (yr.start_date && yr.end_date) {
+      const sYr = new Date(yr.start_date).getFullYear();
+      const eYr = new Date(yr.end_date).getFullYear();
+      if (!Number.isNaN(sYr) && !Number.isNaN(eYr)) {
+        return sYr === eYr ? `${sYr}-${sYr + 1}` : `${sYr}-${eYr}`;
+      }
+    }
+    if (yr.academic_year) {
+      const ayStr = String(yr.academic_year).trim();
+      const singleYear = ayStr.match(/^(\d{4})$/);
+      if (singleYear) {
+        const y = parseInt(singleYear[1], 10);
+        return `${y}-${y + 1}`;
+      }
+      return ayStr.replace(/\s+/g, '');
+    }
+    return '';
+  }
+
+  /**
+   * Fetch paginated students belonging to the selected academic year (including promoted/graduated historical rows)
+   * for Admit Card generation.
+   */
+  static async getAdmitCardStudentsPaginated({
+    schoolId,
+    academicYearId = null,
+    examId = null,
+    classId = null,
+    sectionId = null,
+    search = '',
+    page = 1,
+    limit = 10,
+    branchId = null,
+  }) {
+    await AdminExaminationModel.ensureAdmitCardRecordsTable();
+    const p = Math.max(1, parseInt(page, 10) || 1);
+    const l = Math.max(1, parseInt(limit, 10) || 10);
+    const offset = (p - 1) * l;
+
+    let whereClause = `WHERE s.school_id = ?`;
+    const params = [schoolId];
+
+    if (academicYearId) {
+      // Include active (1), inactive (2), promoted/archived (3), and graduated (5) students of that exact academic year
+      whereClause += ` AND s.status IN (1, 2, 3, 5) AND s.academic_year = ?`;
+      params.push(Number(academicYearId));
+    } else {
+      whereClause += ` AND s.status = 1`;
+    }
+
+    if (classId) {
+      whereClause += ` AND s.class = ?`;
+      params.push(Number(classId));
+    }
+    if (sectionId) {
+      whereClause += ` AND s.section = ?`;
+      params.push(Number(sectionId));
+    }
+    if (branchId) {
+      whereClause += ` AND s.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    if (search && search.trim()) {
+      whereClause += ` AND (
+        s.first_name LIKE ? OR
+        s.last_name LIKE ? OR
+        CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, '')) LIKE ? OR
+        s.admission_number LIKE ? OR
+        s.roll_number LIKE ? OR
+        s.primary_contact_number LIKE ? OR
+        s.email_address LIKE ?
+      )`;
+      const term = `%${search.trim()}%`;
+      params.push(term, term, term, term, term, term, term);
+    }
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(DISTINCT s.id) AS total FROM student_master s ${whereClause}`,
+      params
+    );
+    const total = Number(countRows[0]?.total || 0);
+
+    const joinParams = [
+      schoolId,
+      academicYearId ? Number(academicYearId) : 0,
+      examId ? Number(examId) : 0,
+    ];
+
+    const [rows] = await pool.query(
+      `SELECT
+        s.id,
+        s.first_name,
+        s.last_name,
+        s.admission_number,
+        s.roll_number,
+        s.date_of_birth,
+        COALESCE(g.gender, s.gender) AS gender,
+        s.picture,
+        s.primary_contact_number,
+        s.email_address,
+        s.status,
+        s.academic_year,
+        s.class,
+        s.section,
+        c.class_name,
+        sec.section_name,
+        ay.academic_year AS academic_year_name,
+        ay.start_date AS academic_year_start_date,
+        ay.end_date AS academic_year_end_date,
+        acr.id AS admit_card_record_id,
+        acr.generated_at AS admit_card_generated_at
+       FROM student_master s
+       LEFT JOIN class_master c ON c.id = s.class
+       LEFT JOIN section_master sec ON sec.id = s.section
+       LEFT JOIN gender_master g ON g.id = s.gender
+       LEFT JOIN academic_year_master ay ON ay.id = s.academic_year
+       LEFT JOIN admit_card_records acr
+         ON acr.school_id = ?
+        AND acr.academic_year_id = ?
+        AND acr.exam_id = ?
+        AND acr.student_id = s.id
+        AND acr.status = 1
+       ${whereClause}
+       GROUP BY s.id
+       ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC
+       LIMIT ? OFFSET ?`,
+      [...joinParams, ...params, l, offset]
+    );
+
+    return {
+      students: rows || [],
+      pagination: {
+        page: p,
+        limit: l,
+        total,
+        totalPages: Math.ceil(total / l) || 1,
+      },
+    };
+  }
+
+  /**
+   * Persist generated admit card records per (school_id, academic_year_id, exam_id, student_id).
+   * Previous academic years' records are preserved and never overwritten.
+   */
+  static async recordAdmitCardGeneration({
+    schoolId,
+    branchId = null,
+    academicYearId = null,
+    examId = null,
+    items = [],
+    generatedBy = null,
+  }) {
+    await AdminExaminationModel.ensureAdmitCardRecordsTable();
+    if (!schoolId || !Array.isArray(items) || items.length === 0) return 0;
+
+    let saved = 0;
+    for (const item of items) {
+      const student = item?.student;
+      const resolvedYearId = Number(
+        academicYearId || item?.academic_year_id || student?.academic_year || 0
+      );
+      const resolvedExamId = Number(examId || item?.exam?.id || 0);
+      const studentId = Number(student?.id || 0);
+      if (!resolvedYearId || !resolvedExamId || !studentId) continue;
+
+      const resolvedBranchId = branchId
+        ? Number(branchId)
+        : student?.branch_id
+          ? Number(student.branch_id)
+          : null;
+
+      await pool.query(
+        `INSERT INTO admit_card_records (
+           school_id, branch_id, academic_year_id, exam_id, class_id, section_id,
+           student_id, roll_number, admission_number, generated_by, generated_at, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), 1)
+         ON DUPLICATE KEY UPDATE
+           branch_id = COALESCE(VALUES(branch_id), branch_id),
+           class_id = COALESCE(VALUES(class_id), class_id),
+           section_id = COALESCE(VALUES(section_id), section_id),
+           roll_number = COALESCE(VALUES(roll_number), roll_number),
+           admission_number = COALESCE(VALUES(admission_number), admission_number),
+           generated_by = COALESCE(VALUES(generated_by), generated_by),
+           generated_at = NOW(),
+           status = 1`,
+        [
+          Number(schoolId),
+          resolvedBranchId,
+          resolvedYearId,
+          resolvedExamId,
+          student?.class_id ? Number(student.class_id) : null,
+          student?.section_id ? Number(student.section_id) : null,
+          studentId,
+          student?.roll_no || student?.roll_number || null,
+          student?.admission_no || student?.admission_number || null,
+          generatedBy ? Number(generatedBy) : null,
+        ]
+      );
+      saved += 1;
+    }
+
+    return saved;
+  }
+
+  /**
+   * Fetch paginated Admit Card Record History across all academic years (with academic-year-wise filtering).
+   * Preserves access to students from previous academic years even after promotion (status = 3) or graduation (status = 5).
+   */
+  static async getAdmitCardHistoryPaginated({
+    schoolId,
+    academicYearId = null,
+    examId = null,
+    classId = null,
+    sectionId = null,
+    search = '',
+    page = 1,
+    limit = 10,
+    branchId = null,
+  }) {
+    await AdminExaminationModel.ensureAdmitCardRecordsTable();
+    const p = Math.max(1, parseInt(page, 10) || 1);
+    const l = Math.max(1, parseInt(limit, 10) || 10);
+    const offset = (p - 1) * l;
+
+    let whereClause = `WHERE acr.school_id = ? AND acr.status = 1 AND (s.status IS NULL OR s.status != 4)`;
+    const params = [Number(schoolId)];
+
+    if (
+      academicYearId !== undefined &&
+      academicYearId !== null &&
+      String(academicYearId).trim() !== '' &&
+      String(academicYearId).trim().toLowerCase() !== 'all'
+    ) {
+      whereClause += ` AND acr.academic_year_id = ?`;
+      params.push(Number(academicYearId));
+    }
+
+    if (examId) {
+      whereClause += ` AND acr.exam_id = ?`;
+      params.push(Number(examId));
+    }
+
+    if (classId) {
+      whereClause += ` AND COALESCE(acr.class_id, s.class) = ?`;
+      params.push(Number(classId));
+    }
+
+    if (sectionId) {
+      whereClause += ` AND COALESCE(acr.section_id, s.section) = ?`;
+      params.push(Number(sectionId));
+    }
+
+    if (branchId) {
+      whereClause += ` AND (acr.branch_id = ? OR s.branch_id = ?)`;
+      params.push(Number(branchId), Number(branchId));
+    }
+
+    if (search && search.trim()) {
+      whereClause += ` AND (
+        s.first_name LIKE ? OR
+        s.last_name LIKE ? OR
+        CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, '')) LIKE ? OR
+        COALESCE(acr.admission_number, s.admission_number) LIKE ? OR
+        COALESCE(acr.roll_number, s.roll_number) LIKE ? OR
+        em.exam LIKE ?
+      )`;
+      const term = `%${search.trim()}%`;
+      params.push(term, term, term, term, term, term);
+    }
+
+    const fromJoin = `
+      FROM admit_card_records acr
+      LEFT JOIN student_master s ON s.id = acr.student_id
+      LEFT JOIN academic_year_master ay ON ay.id = acr.academic_year_id
+      LEFT JOIN exam_master em ON em.id = acr.exam_id
+      LEFT JOIN class_master c ON c.id = COALESCE(acr.class_id, s.class)
+      LEFT JOIN section_master sec ON sec.id = COALESCE(acr.section_id, s.section)
+      LEFT JOIN gender_master g ON g.id = s.gender
+    `;
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(DISTINCT acr.id) AS total ${fromJoin} ${whereClause}`,
+      params
+    );
+    const total = Number(countRows[0]?.total || 0);
+
+    const [rows] = await pool.query(
+      `SELECT
+        acr.id,
+        acr.academic_year_id,
+        acr.exam_id,
+        COALESCE(acr.class_id, s.class) AS class_id,
+        COALESCE(acr.section_id, s.section) AS section_id,
+        acr.student_id,
+        COALESCE(acr.roll_number, s.roll_number) AS roll_number,
+        COALESCE(acr.admission_number, s.admission_number) AS admission_number,
+        acr.generated_at,
+        s.first_name,
+        s.last_name,
+        s.picture,
+        s.primary_contact_number,
+        s.email_address,
+        s.status AS student_status,
+        COALESCE(g.gender, s.gender) AS gender,
+        ay.academic_year AS academic_year_name,
+        ay.start_date AS academic_year_start_date,
+        ay.end_date AS academic_year_end_date,
+        em.exam AS exam_name,
+        c.class_name,
+        sec.section_name
+       ${fromJoin}
+       ${whereClause}
+       ORDER BY acr.generated_at DESC, acr.id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, l, offset]
+    );
+
+    return {
+      records: rows || [],
+      pagination: {
+        page: p,
+        limit: l,
+        total,
+        totalPages: Math.ceil(total / l) || 1,
+      },
+    };
+  }
+
   static async getAdmitCardDataForPdf({
     schoolId,
     studentIds = [],
@@ -3186,90 +3552,42 @@ class AdminExaminationModel {
     );
     const school = schoolRows[0] || null;
 
-    // 2. Fetch Academic Year Info
-    let sessionLabel = '';
-    if (academicYearId) {
-      const [yearRows] = await pool.query(
-        `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`,
-        [academicYearId, schoolId]
-      );
-      if (yearRows.length > 0) {
-        const yr = yearRows[0];
-        if (yr.start_date && yr.end_date) {
-          const sYr = new Date(yr.start_date).getFullYear();
-          const eYr = new Date(yr.end_date).getFullYear();
-          sessionLabel = sYr === eYr ? `${sYr}-${sYr + 1}` : `${sYr}-${eYr}`;
-        } else if (yr.academic_year) {
-          const ayStr = String(yr.academic_year).trim();
-          const singleYear = ayStr.match(/^(\d{4})$/);
-          if (singleYear) {
-            const y = parseInt(singleYear[1], 10);
-            sessionLabel = `${y}-${y + 1}`;
-          } else {
-            sessionLabel = ayStr.replace(/\s+/g, '');
-          }
-        }
-      }
-    }
-    if (!sessionLabel) {
-      const [defaultYearRows] = await pool.query(
-        `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE school_id = ? ORDER BY id DESC LIMIT 1`,
-        [schoolId]
-      );
-      if (defaultYearRows.length > 0) {
-        const yr = defaultYearRows[0];
-        if (yr.start_date && yr.end_date) {
-          const sYr = new Date(yr.start_date).getFullYear();
-          const eYr = new Date(yr.end_date).getFullYear();
-          sessionLabel = sYr === eYr ? `${sYr}-${sYr + 1}` : `${sYr}-${eYr}`;
-        } else if (yr.academic_year) {
-          const ayStr = String(yr.academic_year).trim();
-          const singleYear = ayStr.match(/^(\d{4})$/);
-          if (singleYear) {
-            const y = parseInt(singleYear[1], 10);
-            sessionLabel = `${y}-${y + 1}`;
-          } else {
-            sessionLabel = ayStr.replace(/\s+/g, '');
-          }
-        }
-      }
-    }
+    // 2. Fetch Exam Info strictly from DB (no static/fallback exam name)
+    let examName = '';
+    let targetExamId = examId ? Number(examId) : null;
+    let examAcademicYearId = null;
 
-    // 3. Fetch Exam Info
-    let examName = 'Annual Examination';
-    let targetExamId = examId;
     if (targetExamId) {
       const [examRows] = await pool.query(
-        `SELECT id, exam AS exam_name FROM exam_master WHERE id = ? AND school_id = ?`,
+        `SELECT id, exam AS exam_name, academic_year
+         FROM exam_master
+         WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)
+         LIMIT 1`,
         [targetExamId, schoolId]
       );
       if (examRows.length > 0) {
-        examName = examRows[0].exam_name || examName;
-      }
-    } else {
-      const [latestExamRows] = await pool.query(
-        `SELECT id, exam AS exam_name FROM exam_master WHERE school_id = ? AND (status != 4 OR status IS NULL) ORDER BY id DESC LIMIT 1`,
-        [schoolId]
-      );
-      if (latestExamRows.length > 0) {
-        targetExamId = latestExamRows[0].id;
-        examName = latestExamRows[0].exam_name || examName;
+        examName = examRows[0].exam_name || '';
+        examAcademicYearId = examRows[0].academic_year ? Number(examRows[0].academic_year) : null;
       }
     }
 
-    // 4. Fetch Students
+    let resolvedAcademicYearId = academicYearId ? Number(academicYearId) : examAcademicYearId;
+
+    // 3. Fetch Students (supporting active + previous academic year promoted/graduated students)
     let studentList = [];
     if (Array.isArray(studentIds) && studentIds.length > 0) {
       const placeholders = studentIds.map(() => '?').join(',');
       const [sRows] = await pool.query(
         `SELECT 
           s.id,
+          s.branch_id,
+          s.academic_year,
           s.first_name,
           s.last_name,
           s.admission_number AS admission_no,
           s.roll_number AS roll_no,
           s.date_of_birth AS dob,
-          s.gender,
+          COALESCE(g.gender, s.gender) AS gender,
           s.picture,
           s.class AS class_id,
           s.section AS section_id,
@@ -3279,23 +3597,26 @@ class AdminExaminationModel {
          FROM student_master s
          LEFT JOIN class_master c ON c.id = s.class
          LEFT JOIN section_master sec ON sec.id = s.section
+         LEFT JOIN gender_master g ON g.id = s.gender
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
          LEFT JOIN parent_master pf ON pf.id = stp.father_id
-         WHERE s.id IN (${placeholders}) AND s.school_id = ?
+         WHERE s.id IN (${placeholders}) AND s.school_id = ? AND s.status IN (1, 2, 3, 5)
          GROUP BY s.id
-         ORDER BY s.roll_number ASC, s.first_name ASC`,
+         ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`,
         [...studentIds, schoolId]
       );
       studentList = sRows;
     } else if (classId) {
       let q = `SELECT 
           s.id,
+          s.branch_id,
+          s.academic_year,
           s.first_name,
           s.last_name,
           s.admission_number AS admission_no,
           s.roll_number AS roll_no,
           s.date_of_birth AS dob,
-          s.gender,
+          COALESCE(g.gender, s.gender) AS gender,
           s.picture,
           s.class AS class_id,
           s.section AS section_id,
@@ -3305,21 +3626,47 @@ class AdminExaminationModel {
          FROM student_master s
          LEFT JOIN class_master c ON c.id = s.class
          LEFT JOIN section_master sec ON sec.id = s.section
+         LEFT JOIN gender_master g ON g.id = s.gender
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
          LEFT JOIN parent_master pf ON pf.id = stp.father_id
-         WHERE s.class = ? AND s.school_id = ? AND (s.status = '1' OR s.status = 1)`;
-      const qParams = [classId, schoolId];
+         WHERE s.class = ? AND s.school_id = ?`;
+      const qParams = [Number(classId), schoolId];
+      if (resolvedAcademicYearId) {
+        q += ` AND s.status IN (1, 2, 3, 5) AND s.academic_year = ?`;
+        qParams.push(resolvedAcademicYearId);
+      } else {
+        q += ` AND s.status = 1`;
+      }
       if (sectionId) {
         q += ` AND s.section = ?`;
-        qParams.push(sectionId);
+        qParams.push(Number(sectionId));
       }
       if (branchId) {
         q += ` AND s.branch_id = ?`;
         qParams.push(Number(branchId));
       }
-      q += ` GROUP BY s.id ORDER BY s.roll_number ASC, s.first_name ASC`;
+      q += ` GROUP BY s.id ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`;
       const [sRows] = await pool.query(q, qParams);
       studentList = sRows;
+    }
+
+    if (!resolvedAcademicYearId && studentList.length > 0 && studentList[0].academic_year) {
+      resolvedAcademicYearId = Number(studentList[0].academic_year);
+    }
+
+    // 4. Fetch Academic Year Session Label strictly for resolvedAcademicYearId
+    let sessionLabel = '';
+    if (resolvedAcademicYearId) {
+      const [yearRows] = await pool.query(
+        `SELECT id, academic_year, start_date, end_date
+         FROM academic_year_master
+         WHERE id = ? AND school_id = ?
+         LIMIT 1`,
+        [resolvedAcademicYearId, schoolId]
+      );
+      if (yearRows.length > 0) {
+        sessionLabel = AdminExaminationModel.formatAcademicYearSession(yearRows[0]);
+      }
     }
 
     // 5. Build Admit Card item for each student
@@ -3327,7 +3674,6 @@ class AdminExaminationModel {
     for (const student of studentList) {
       const studentClassId = student.class_id || classId;
 
-      // Fetch Exam Schedules for this student's class and target exam
       let scheduleQuery = `
         SELECT es.id, es.date, es.start_time, es.end_time, sub.subject_name
         FROM exam_schedule es
@@ -3339,6 +3685,10 @@ class AdminExaminationModel {
         scheduleQuery += ` AND es.exam_id = ?`;
         sParams.push(targetExamId);
       }
+      if (resolvedAcademicYearId) {
+        scheduleQuery += ` AND (es.academic_year_id = ? OR es.academic_year_id IS NULL)`;
+        sParams.push(resolvedAcademicYearId);
+      }
       if (branchId) {
         scheduleQuery += ` AND es.branch_id = ?`;
         sParams.push(Number(branchId));
@@ -3349,6 +3699,8 @@ class AdminExaminationModel {
       resultList.push({
         student,
         school,
+        academic_year: sessionLabel,
+        academic_year_id: resolvedAcademicYearId,
         exam: {
           id: targetExamId,
           exam_name: examName,

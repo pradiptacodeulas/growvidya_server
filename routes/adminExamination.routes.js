@@ -320,7 +320,17 @@ router.get(
   AdminExaminationController.downloadMarksheetPdf
 );
 
-// 8. A4 Portrait Admit Card PDF Generation
+// 8. Admit Card Students, Record History & A4 Portrait PDF Generation
+router.get(
+  '/admitcard/students',
+  rbacMiddleware(['Admin', 'Super Admin', 'Teacher'], ['records/admitcard'], 'view'),
+  AdminExaminationController.getAdmitCardStudents
+);
+router.get(
+  '/admitcard/history',
+  rbacMiddleware(['Admin', 'Super Admin', 'Teacher'], ['records/admitcard'], 'view'),
+  AdminExaminationController.getAdmitCardHistory
+);
 router.get(
   '/admitcard/pdf',
   AdminExaminationController.downloadAdmitCardPdf
