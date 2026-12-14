@@ -406,7 +406,17 @@ class CertificateModel {
       LEFT JOIN academic_year_master aym ON COALESCE(scl.academic_year, s.academic_year) = aym.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+      LEFT JOIN student_address sa ON sa.id = (
+        SELECT sa2.id
+        FROM student_address sa2
+        WHERE sa2.student_id = s.id
+        ORDER BY (sa2.address_type = 1) DESC, sa2.id DESC
+        LIMIT 1
+      )
+      LEFT JOIN cities stu_city ON sa.city = stu_city.id
+      LEFT JOIN states stu_state ON sa.state = stu_state.id_state
+      LEFT JOIN countries stu_country ON sa.country = stu_country.id
       LEFT JOIN certificate_category cat ON sc.certificate_category_id = cat.id
       LEFT JOIN certificate_template ct ON sc.certificate_template_id = ct.id
     `;
@@ -422,11 +432,14 @@ class CertificateModel {
 
       let selectSql = `
         SELECT sc.*, 
-               s.first_name, s.last_name, s.admission_number, s.date_of_birth,
+               s.first_name, s.last_name, s.admission_number, s.admission_date, s.date_of_birth,
                g.gender AS gender,
-               CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, '')) AS guardian_name,
+               TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, ''))) AS guardian_name,
                COALESCE(s.primary_contact_number, p.phone) AS primary_contact_number,
                s.email_address, s.picture,
+               stu_city.name AS city,
+               stu_state.state AS state,
+               stu_country.name AS country,
                COALESCE(scl.roll_number, s.roll_number) AS roll_number,
                COALESCE(scl.class_id, s.class) AS class_id,
                COALESCE(scl.section_id, s.section) AS section_id,
@@ -434,7 +447,7 @@ class CertificateModel {
                aym.academic_year AS academic_year_name,
                cm.class_name, sec.section_name,
                cat.category_name,
-               ct.template_name, ct.certificate_heading, ct.certified_by, ct.border
+               ct.template_name, ct.certificate_heading, ct.short_description, ct.description AS template_description, ct.certified_by, ct.border
         ${joinClause}
         ${baseWhere}
         ORDER BY sc.id DESC
@@ -455,11 +468,14 @@ class CertificateModel {
 
     let sql = `
       SELECT sc.*, 
-             s.first_name, s.last_name, s.admission_number, s.date_of_birth,
+             s.first_name, s.last_name, s.admission_number, s.admission_date, s.date_of_birth,
              g.gender AS gender,
-             CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, '')) AS guardian_name,
+             TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, ''))) AS guardian_name,
              COALESCE(s.primary_contact_number, p.phone) AS primary_contact_number,
              s.email_address, s.picture,
+             stu_city.name AS city,
+             stu_state.state AS state,
+             stu_country.name AS country,
              COALESCE(scl.roll_number, s.roll_number) AS roll_number,
              COALESCE(scl.class_id, s.class) AS class_id,
              COALESCE(scl.section_id, s.section) AS section_id,
@@ -467,7 +483,7 @@ class CertificateModel {
              aym.academic_year AS academic_year_name,
              cm.class_name, sec.section_name,
              cat.category_name,
-             ct.template_name, ct.certificate_heading, ct.certified_by, ct.border
+             ct.template_name, ct.certificate_heading, ct.short_description, ct.description AS template_description, ct.certified_by, ct.border
       ${joinClause}
       ${baseWhere}
       ORDER BY sc.id DESC
@@ -479,11 +495,14 @@ class CertificateModel {
 
   static async getIssuedCertificateById(id, schoolId, branchId = null) {
     let sql = `SELECT sc.*, 
-             s.first_name, s.last_name, s.admission_number, s.date_of_birth,
+             s.first_name, s.last_name, s.admission_number, s.admission_date, s.date_of_birth,
              g.gender AS gender,
-             CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, '')) AS guardian_name,
+             TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, ''))) AS guardian_name,
              COALESCE(s.primary_contact_number, p.phone) AS primary_contact_number,
              s.email_address, s.picture,
+             stu_city.name AS city,
+             stu_state.state AS state,
+             stu_country.name AS country,
              COALESCE(scl.roll_number, s.roll_number) AS roll_number,
              COALESCE(scl.class_id, s.class) AS class_id,
              COALESCE(scl.section_id, s.section) AS section_id,
@@ -491,8 +510,9 @@ class CertificateModel {
              aym.academic_year AS academic_year_name,
              cm.class_name, sec.section_name,
              cat.category_name,
-             ct.template_name, ct.certificate_heading, ct.certified_by, ct.border,
-             sch.school_name, sch.school_code, sch.address as school_address, sch.email as school_email, sch.phone_number as school_phone, sch.school_logo, sch.affiliation_board
+             ct.template_name, ct.certificate_heading, ct.short_description, ct.description AS template_description, ct.certified_by, ct.border,
+             sch.school_name, sch.school_code, sch.address as school_address, sch.email as school_email, sch.phone_number as school_phone, sch.school_logo, sch.affiliation_board,
+             sch_city.name AS school_city
       FROM student_certificate sc
       LEFT JOIN student_master s ON sc.student_id = s.id
       LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
@@ -501,10 +521,21 @@ class CertificateModel {
       LEFT JOIN academic_year_master aym ON COALESCE(scl.academic_year, s.academic_year) = aym.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+      LEFT JOIN student_address sa ON sa.id = (
+        SELECT sa2.id
+        FROM student_address sa2
+        WHERE sa2.student_id = s.id
+        ORDER BY (sa2.address_type = 1) DESC, sa2.id DESC
+        LIMIT 1
+      )
+      LEFT JOIN cities stu_city ON sa.city = stu_city.id
+      LEFT JOIN states stu_state ON sa.state = stu_state.id_state
+      LEFT JOIN countries stu_country ON sa.country = stu_country.id
       LEFT JOIN certificate_category cat ON sc.certificate_category_id = cat.id
       LEFT JOIN certificate_template ct ON sc.certificate_template_id = ct.id
       LEFT JOIN school_master sch ON sc.school_id = sch.id
+      LEFT JOIN cities sch_city ON sch.city = sch_city.id
       WHERE sc.id = ? AND sc.school_id = ? AND sc.status != 4`;
     const params = [id, schoolId];
     if (branchId) {

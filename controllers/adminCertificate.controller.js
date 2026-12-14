@@ -753,51 +753,87 @@ const formatCertificateDate = (dateVal) => {
   return `${day}/${month}/${year}`;
 };
 
-// Helper to replace template placeholder tags
+// Helper to fetch full student details for certificate placeholder binding
+const fetchStudentForCertificateBinding = async (studentId, schoolId) => {
+  const [studentRows] = await pool.query(
+    `SELECT s.*,
+            COALESCE(scl.roll_number, s.roll_number) AS roll_number,
+            COALESCE(scl.class_id, s.class) AS class_id,
+            COALESCE(scl.section_id, s.section) AS section_id,
+            COALESCE(scl.academic_year, s.academic_year) AS academic_year,
+            cm.class_name,
+            sec.section_name,
+            ay.academic_year AS academic_year_name,
+            TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, ''))) AS guardian_name,
+            stu_city.name AS city,
+            stu_state.state AS state,
+            stu_country.name AS country,
+            sch_city.name AS school_city
+     FROM student_master s
+     LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
+     LEFT JOIN class_master cm ON COALESCE(scl.class_id, s.class) = cm.id
+     LEFT JOIN section_master sec ON COALESCE(scl.section_id, s.section) = sec.id
+     LEFT JOIN academic_year_master ay ON COALESCE(scl.academic_year, s.academic_year) = ay.id
+     LEFT JOIN student_to_parent stp ON s.id = stp.student_id
+     LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+     LEFT JOIN student_address sa ON sa.id = (
+       SELECT sa2.id
+       FROM student_address sa2
+       WHERE sa2.student_id = s.id
+       ORDER BY (sa2.address_type = 1) DESC, sa2.id DESC
+       LIMIT 1
+     )
+     LEFT JOIN cities stu_city ON sa.city = stu_city.id
+     LEFT JOIN states stu_state ON sa.state = stu_state.id_state
+     LEFT JOIN countries stu_country ON sa.country = stu_country.id
+     LEFT JOIN school_master sch ON s.school_id = sch.id
+     LEFT JOIN cities sch_city ON sch.city = sch_city.id
+     WHERE s.id = ? AND s.school_id = ?
+     LIMIT 1`,
+    [studentId, schoolId]
+  );
+  return studentRows[0] || {};
+};
+
+// Helper to replace template placeholder tags while preserving HTML & formatting
 const replaceCertificatePlaceholders = (templateText, student, extra = {}) => {
   if (!templateText) return '';
   const fullName = `${student.first_name || ''} ${student.last_name || ''}`.trim();
   const dob = formatCertificateDate(student.date_of_birth);
-  const guardian = student.guardian_name || student.father_name || '';
+  const guardian = (student.guardian_name || student.father_name || '').trim();
   const className = student.class_name || extra.className || '';
   const sectionName = student.section_name || extra.sectionName || '';
-  const rollNo = student.roll_number || extra.rollNumber || '';
+  const rollNo =
+    student.roll_number !== undefined && student.roll_number !== null
+      ? String(student.roll_number)
+      : extra.rollNumber || '';
   const admissionNo = student.admission_number || '';
   const admissionDate = formatCertificateDate(student.admission_date);
   const academicYear = student.academic_year_name || extra.academicYear || '';
-  const currentDate = formatCertificateDate(extra.date || new Date().toISOString().split('T')[0]);
+  const currentDate = formatCertificateDate(extra.date || '');
+  const leavingDate = formatCertificateDate(student.leaving_date || extra.leavingDate || extra.date || '');
+  const city = student.city || '';
+  const state = student.state || '';
+  const country = student.country || '';
+  const place = student.school_city || student.city || '';
 
-  // Normalize single line breaks within prose to spaces while preserving intentional paragraph breaks
-  let cleanText = templateText
+  return String(templateText)
     .replace(/\r\n/g, '\n')
-    .split(/\n\s*\n+/)
-    .map((para) => para.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
-    .join('\n\n');
-
-  let result = cleanText
-    .replace(/\{\{\s*name\s*\}\}/gi, fullName)
-    .replace(/\{\{\s*student_name\s*\}\}/gi, fullName)
-    .replace(/\{\{\s*guardian_name\s*\}\}/gi, guardian)
-    .replace(/\{\{\s*father_name\s*\}\}/gi, guardian)
-    .replace(/\{\{\s*date_of_birth\s*\}\}/gi, dob)
-    .replace(/\{\{\s*dob\s*\}\}/gi, dob)
-    .replace(/\{\{\s*class\s*\}\}/gi, className)
-    .replace(/\{\{\s*class_name\s*\}\}/gi, className)
-    .replace(/\{\{\s*section\s*\}\}/gi, sectionName)
-    .replace(/\{\{\s*roll_number\s*\}\}/gi, rollNo)
-    .replace(/\{\{\s*roll_no\s*\}\}/gi, rollNo)
-    .replace(/\{\{\s*admission_number\s*\}\}/gi, admissionNo)
-    .replace(/\{\{\s*admission_no\s*\}\}/gi, admissionNo)
+    .replace(/\{\{\s*(?:student_)?name\s*\}\}/gi, fullName)
+    .replace(/\{\{\s*(?:guardian|father)_name\s*\}\}/gi, guardian)
+    .replace(/\{\{\s*(?:date_of_birth|dob)\s*\}\}/gi, dob)
+    .replace(/\{\{\s*class(?:_name)?\s*\}\}/gi, className)
+    .replace(/\{\{\s*section(?:_name)?\s*\}\}/gi, sectionName)
+    .replace(/\{\{\s*roll_(?:number|no)\s*\}\}/gi, rollNo)
+    .replace(/\{\{\s*admission_(?:number|no)\s*\}\}/gi, admissionNo)
     .replace(/\{\{\s*admission_date\s*\}\}/gi, admissionDate)
+    .replace(/\{\{\s*leaving_date\s*\}\}/gi, leavingDate)
     .replace(/\{\{\s*academic_year\s*\}\}/gi, academicYear)
-    .replace(/\{\{\s*date\s*\}\}/gi, currentDate)
-    .replace(/\{\{\s*issue_date\s*\}\}/gi, currentDate);
-
-  // Format any raw ISO or SQL datetime strings like "2010-02-06 00:00:00" or "2026-09-10" to DD/MM/YYYY
-  result = result.replace(/(\d{4})-(\d{2})-(\d{2})(?:\s+\d{2}:\d{2}:\d{2})?/g, (match, y, m, d) => `${d}/${m}/${y}`);
-
-  return result;
+    .replace(/\{\{\s*(?:issue_)?date\s*\}\}/gi, currentDate)
+    .replace(/\{\{\s*city\s*\}\}/gi, city)
+    .replace(/\{\{\s*state\s*\}\}/gi, state)
+    .replace(/\{\{\s*country\s*\}\}/gi, country)
+    .replace(/\{\{\s*place\s*\}\}/gi, place);
 };
 
 exports.populateTemplate = async (req, res) => {
@@ -814,19 +850,7 @@ exports.populateTemplate = async (req, res) => {
       return ApiResponse.error(res, 'Template not found', null, 404);
     }
 
-    const [studentRows] = await pool.query(
-      `SELECT s.*, scl.roll_number, scl.class_id, scl.section_id, scl.academic_year,
-              cm.class_name, sec.section_name, ay.academic_year as academic_year_name
-       FROM student_master s
-       LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-       LEFT JOIN class_master cm ON scl.class_id = cm.id
-       LEFT JOIN section_master sec ON scl.section_id = sec.id
-       LEFT JOIN academic_year_master ay ON scl.academic_year = ay.id
-       WHERE s.id = ? AND s.school_id = ?`,
-      [studentId, schoolId]
-    );
-
-    const student = studentRows[0] || {};
+    const student = await fetchStudentForCertificateBinding(studentId, schoolId);
     const populated = replaceCertificatePlaceholders(template.description, student, { date });
 
     return ApiResponse.success(res, 'Template populated successfully', {
@@ -936,18 +960,8 @@ exports.createIssuedCertificate = async (req, res) => {
     if (!finalDesc || !finalDesc.trim()) {
       // Auto populate from template if description not passed
       const template = await CertificateModel.getTemplateById(certificate_template_id, schoolId);
-      const [studentRows] = await pool.query(
-        `SELECT s.*, scl.roll_number, scl.class_id, scl.section_id, scl.academic_year,
-                cm.class_name, sec.section_name, ay.academic_year as academic_year_name
-         FROM student_master s
-         LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-         LEFT JOIN class_master cm ON scl.class_id = cm.id
-         LEFT JOIN section_master sec ON scl.section_id = sec.id
-         LEFT JOIN academic_year_master ay ON scl.academic_year = ay.id
-         WHERE s.id = ? AND s.school_id = ?`,
-        [student_id, schoolId]
-      );
-      finalDesc = replaceCertificatePlaceholders(template?.description || '', studentRows[0] || {}, {
+      const student = await fetchStudentForCertificateBinding(student_id, schoolId);
+      finalDesc = replaceCertificatePlaceholders(template?.description || '', student, {
         date: certificate_date,
       });
     }
@@ -1056,9 +1070,12 @@ exports.downloadBulkIssuedCertificates = async (req, res) => {
 
     // Fetch school information if not already joined
     const [schoolRows] = await pool.query(
-      `SELECT school_name, school_code, address as school_address, email as school_email, 
-              phone_number as school_phone, school_logo, affiliation_board 
-       FROM school_master WHERE id = ?`,
+      `SELECT sch.school_name, sch.school_code, sch.address as school_address, sch.email as school_email, 
+              sch.phone_number as school_phone, sch.school_logo, sch.affiliation_board,
+              sch_city.name AS school_city
+       FROM school_master sch
+       LEFT JOIN cities sch_city ON sch.city = sch_city.id
+       WHERE sch.id = ?`,
       [schoolId]
     );
     const schoolInfo = schoolRows[0] || {};
