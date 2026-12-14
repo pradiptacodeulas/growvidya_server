@@ -2549,7 +2549,7 @@ class AdminExaminationModel {
     const params = [schoolId];
 
     if (academicYearId) {
-      whereClause += ` AND s.status IN (1, 2) AND (s.academic_year = ? OR s.academic_year IS NULL)`;
+      whereClause += ` AND s.status IN (1, 2, 3, 5) AND (s.academic_year = ? OR s.academic_year IS NULL)`;
       params.push(academicYearId);
     } else {
       whereClause += ` AND s.status = 1`;
@@ -2853,7 +2853,7 @@ class AdminExaminationModel {
          WHERE s.class = ? AND s.school_id = ?`;
       const p = [classId, schoolId];
       if (academicYearId) {
-        q += ` AND s.status IN (1, 2) AND (s.academic_year = ? OR s.academic_year IS NULL)`;
+        q += ` AND s.status IN (1, 2, 3, 5) AND (s.academic_year = ? OR s.academic_year IS NULL)`;
         p.push(academicYearId);
       } else {
         q += ` AND s.status = 1`;
