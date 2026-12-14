@@ -222,8 +222,8 @@ class StudentModel {
       LEFT JOIN section_master sec ON s.section = sec.id
       LEFT JOIN academic_year_master aym ON (s.academic_year = aym.id OR s.academic_year = aym.academic_year)
       LEFT JOIN gender_master g ON g.id = s.gender
-      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
+      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
       LEFT JOIN (
         SELECT
           er.student_id,
@@ -269,8 +269,8 @@ class StudentModel {
     const countSql = `
       SELECT COUNT(DISTINCT s.id) AS total
       FROM student_master s
-      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
+      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
       ${whereString}
     `;
 
@@ -378,6 +378,9 @@ class StudentModel {
   }
 
   static async getById(id, schoolId, branchId = null) {
+    const ParentModel = require('./parent.model');
+    await ParentModel.repairCorruptedStudentParentLinks();
+
     const sql = `
       SELECT 
         s.*,
@@ -424,7 +427,7 @@ class StudentModel {
         f.id AS father_id,
         f.first_name AS father_first_name,
         f.last_name AS father_last_name,
-        CONCAT(IFNULL(f.first_name, ''), ' ', IFNULL(f.last_name, '')) AS father_name,
+        TRIM(CONCAT(IFNULL(f.first_name, ''), ' ', IFNULL(f.last_name, ''))) AS father_name,
         f.phone AS father_phone,
         f.email AS father_email,
         f.occupation AS father_occupation,
@@ -451,7 +454,7 @@ class StudentModel {
         m.id AS mother_id,
         m.first_name AS mother_first_name,
         m.last_name AS mother_last_name,
-        CONCAT(IFNULL(m.first_name, ''), ' ', IFNULL(m.last_name, '')) AS mother_name,
+        TRIM(CONCAT(IFNULL(m.first_name, ''), ' ', IFNULL(m.last_name, ''))) AS mother_name,
         m.phone AS mother_phone,
         m.email AS mother_email,
         m.occupation AS mother_occupation,
@@ -474,17 +477,26 @@ class StudentModel {
           ), ''),
           ''
         ) AS mother_address,
-        stp.guardian_id,
+        COALESCE(
+          og.id,
+          CASE
+            WHEN stp.guardian_id IS NOT NULL AND f.id IS NOT NULL AND stp.guardian_id = f.id THEN f.id
+            WHEN stp.guardian_id IS NOT NULL AND m.id IS NOT NULL AND stp.guardian_id = m.id THEN m.id
+            ELSE COALESCE(f.id, m.id)
+          END
+        ) AS guardian_id,
         CASE 
-          WHEN stp.guardian_id IS NOT NULL AND stp.guardian_id = stp.mother_id THEN '2'
-          WHEN stp.guardian_id IS NOT NULL AND stp.guardian_id = stp.father_id THEN '1'
-          WHEN stp.guardian_id IS NOT NULL AND og.id IS NOT NULL THEN '3'
+          WHEN stp.guardian_id IS NOT NULL AND m.id IS NOT NULL AND stp.guardian_id = m.id THEN '2'
+          WHEN stp.guardian_id IS NOT NULL AND f.id IS NOT NULL AND stp.guardian_id = f.id THEN '1'
+          WHEN og.id IS NOT NULL THEN '3'
+          WHEN f.id IS NOT NULL THEN '1'
+          WHEN m.id IS NOT NULL THEN '2'
           ELSE '1'
         END AS guardian_relation,
         og.id AS other_guardian_id,
         og.first_name AS other_guardian_first_name,
         og.last_name AS other_guardian_last_name,
-        CONCAT(IFNULL(og.first_name, ''), ' ', IFNULL(og.last_name, '')) AS other_guardian_name,
+        TRIM(CONCAT(IFNULL(og.first_name, ''), ' ', IFNULL(og.last_name, ''))) AS other_guardian_name,
         og.phone AS other_guardian_phone,
         og.email AS other_guardian_email,
         og.occupation AS other_guardian_occupation,
@@ -509,7 +521,7 @@ class StudentModel {
           ''
         ) AS other_guardian_address,
         p.id AS parent_id,
-        CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, '')) AS parent_name,
+        TRIM(CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, ''))) AS parent_name,
         p.email AS parent_email,
         p.phone AS parent_phone,
         p.relation AS parent_relation,
@@ -536,23 +548,23 @@ class StudentModel {
       LEFT JOIN religion_master rm ON (s.religion = rm.id OR s.religion = rm.religion)
       LEFT JOIN student_category_master scm ON (s.category = scm.id OR s.category = scm.category)
       LEFT JOIN mother_tongue_master mtm ON (s.mother_tongue = mtm.id OR s.mother_tongue = mtm.mother_tongue)
-      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master f ON stp.father_id = f.id
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
+      LEFT JOIN parent_master f ON stp.father_id = f.id AND f.status != 4
       LEFT JOIN parent_master_address fa ON (f.id = fa.parent_id AND (fa.parent_type = 1 OR fa.parent_type IS NULL))
       LEFT JOIN cities fcit ON fa.city = fcit.id
       LEFT JOIN states fst ON fa.state = fst.id_state
       LEFT JOIN countries fco ON fa.country = fco.id
-      LEFT JOIN parent_master m ON stp.mother_id = m.id
+      LEFT JOIN parent_master m ON stp.mother_id = m.id AND m.status != 4
       LEFT JOIN parent_master_address ma ON (m.id = ma.parent_id AND (ma.parent_type = 2 OR ma.parent_type IS NULL))
       LEFT JOIN cities mcit ON ma.city = mcit.id
       LEFT JOIN states mst ON ma.state = mst.id_state
       LEFT JOIN countries mco ON ma.country = mco.id
-      LEFT JOIN parent_master og ON (stp.guardian_id = og.id AND (stp.guardian_id != stp.father_id OR stp.father_id IS NULL) AND (stp.guardian_id != stp.mother_id OR stp.mother_id IS NULL))
+      LEFT JOIN parent_master og ON (stp.guardian_id = og.id AND og.status != 4 AND (stp.guardian_id != f.id OR f.id IS NULL) AND (stp.guardian_id != m.id OR m.id IS NULL))
       LEFT JOIN parent_master_address oga ON (og.id = oga.parent_id AND (oga.parent_type = 3 OR oga.parent_type IS NULL))
       LEFT JOIN cities ogcit ON oga.city = ogcit.id
       LEFT JOIN states ogst ON oga.state = ogst.id_state
       LEFT JOIN countries ogco ON oga.country = ogco.id
-      LEFT JOIN parent_master p ON (stp.guardian_id = p.id OR stp.father_id = p.id OR stp.mother_id = p.id)
+      LEFT JOIN parent_master p ON ((stp.guardian_id = p.id OR stp.father_id = p.id OR stp.mother_id = p.id) AND p.status != 4)
       LEFT JOIN student_transport st ON (s.id = st.student_id AND st.status != 0)
       LEFT JOIN trans_route_master trm ON st.route = trm.id
       LEFT JOIN bus_master bm ON trm.bus_id = bm.id
@@ -2400,12 +2412,31 @@ class StudentModel {
         } catch (e) {}
       }
 
-      // Check existing student_to_parent record
+      // Check existing student_to_parent record and ignore any soft-deleted (status = 4) parent references
       const [stpRows] = await pool.execute(
-        `SELECT * FROM student_to_parent WHERE student_id = ? AND school_id = ?`,
+        `SELECT stp.id, stp.status,
+                pf.id AS active_father_id,
+                pm.id AS active_mother_id,
+                pg.id AS active_guardian_id
+         FROM student_to_parent stp
+         LEFT JOIN parent_master pf ON pf.id = stp.father_id AND pf.status != 4
+         LEFT JOIN parent_master pm ON pm.id = stp.mother_id AND pm.status != 4
+         LEFT JOIN parent_master pg ON pg.id = stp.guardian_id AND pg.status != 4
+         WHERE stp.student_id = ? AND stp.school_id = ?
+         ORDER BY (stp.status != 4) DESC, stp.id DESC
+         LIMIT 1`,
         [studentId, schoolId]
       );
-      const existingStp = stpRows[0] || null;
+      const rawStp = stpRows[0] || null;
+      const existingStp = rawStp
+        ? {
+            id: rawStp.id,
+            status: rawStp.status,
+            father_id: rawStp.active_father_id || null,
+            mother_id: rawStp.active_mother_id || null,
+            guardian_id: rawStp.active_guardian_id || null,
+          }
+        : null;
 
       // 1. Father
       const fInfo = data.father_info || {};
@@ -2746,6 +2777,11 @@ class StudentModel {
             [schoolId, studentBranchId ? Number(studentBranchId) : null, studentId, fatherId, motherId, guardianId]
           );
         }
+      } else if (existingStp) {
+        await pool.execute(
+          `UPDATE student_to_parent SET father_id = NULL, mother_id = NULL, guardian_id = NULL, status = 4 WHERE id = ?`,
+          [existingStp.id]
+        );
       }
     } catch (parentErr) {
       console.error('[StudentModel.syncParents] Error syncing parent records:', parentErr.message);

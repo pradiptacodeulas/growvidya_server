@@ -3,7 +3,46 @@ const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
 const { hashPassword } = require('../utils/password.util');
 
 class ParentModel {
+  static _linksRepaired = false;
+
+  /**
+   * One-time idempotent repair for any student_to_parent rows previously marked status=4
+   * when only one parent (e.g. Mother) was deleted while the other parent (e.g. Father) remained active.
+   */
+  static async repairCorruptedStudentParentLinks() {
+    if (ParentModel._linksRepaired) return;
+    try {
+      await pool.query(`
+        UPDATE student_to_parent stp
+        LEFT JOIN parent_master pf ON pf.id = stp.father_id AND pf.status != 4
+        LEFT JOIN parent_master pm ON pm.id = stp.mother_id AND pm.status != 4
+        LEFT JOIN parent_master pg ON pg.id = stp.guardian_id AND pg.status != 4
+        JOIN student_master s ON s.id = stp.student_id
+        SET
+          stp.father_id = CASE WHEN stp.father_id IS NOT NULL AND pf.id IS NULL THEN NULL ELSE stp.father_id END,
+          stp.mother_id = CASE WHEN stp.mother_id IS NOT NULL AND pm.id IS NULL THEN NULL ELSE stp.mother_id END,
+          stp.guardian_id = CASE
+            WHEN stp.guardian_id IS NOT NULL AND pg.id IS NULL THEN COALESCE(pf.id, pm.id)
+            ELSE stp.guardian_id
+          END,
+          stp.status = CASE
+            WHEN s.status != 4 AND (pf.id IS NOT NULL OR pm.id IS NOT NULL OR pg.id IS NOT NULL) THEN 1
+            WHEN pf.id IS NULL AND pm.id IS NULL AND pg.id IS NULL THEN 4
+            ELSE stp.status
+          END
+        WHERE
+          (stp.father_id IS NOT NULL AND pf.id IS NULL)
+          OR (stp.mother_id IS NOT NULL AND pm.id IS NULL)
+          OR (stp.guardian_id IS NOT NULL AND pg.id IS NULL)
+      `);
+      ParentModel._linksRepaired = true;
+    } catch (e) {
+      console.error('Error repairing student_to_parent links:', e.message);
+    }
+  }
+
   static async getAll(schoolId, { search = '', name = '', email = '', classId = '', sectionId = '', status = '', branchId = null, limit = 12, offset = 0 } = {}) {
+    await ParentModel.repairCorruptedStudentParentLinks();
     let sql = `
       SELECT 
         p.id,
@@ -128,6 +167,7 @@ class ParentModel {
   }
 
   static async getById(id, schoolId, branchId = null) {
+    await ParentModel.repairCorruptedStudentParentLinks();
     let sql = `
       SELECT 
         p.*,
@@ -508,17 +548,43 @@ class ParentModel {
       await hardDeleteFile(oldParentPic, { schoolId: Number(schoolId) || null }).catch(() => {});
     }
 
-    // Also soft-delete parent-child associations
+    // Detach ONLY the deleted parent's reference from student_to_parent so the other parent's
+    // link to the student remains intact. Soft-delete the mapping row only if zero parents remain.
     try {
-      let stpSql = `UPDATE student_to_parent SET status = 4 WHERE (father_id = ? OR mother_id = ? OR guardian_id = ?) AND (school_id = ? OR ? IS NULL)`;
-      const stpParams = [id, id, id, schoolId, schoolId];
+      const deletedId = Number(id);
+      let stpSelectSql = `SELECT id, father_id, mother_id, guardian_id, status
+                          FROM student_to_parent
+                          WHERE (father_id = ? OR mother_id = ? OR guardian_id = ?)
+                            AND (school_id = ? OR ? IS NULL)
+                            AND status != 4`;
+      const stpSelectParams = [deletedId, deletedId, deletedId, schoolId, schoolId];
       if (branchId) {
-        stpSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        stpParams.push(Number(branchId));
+        stpSelectSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        stpSelectParams.push(Number(branchId));
       }
-      await pool.query(stpSql, stpParams);
+      const [linkedRows] = await pool.query(stpSelectSql, stpSelectParams);
+
+      for (const row of linkedRows || []) {
+        const nextFatherId = Number(row.father_id) === deletedId ? null : row.father_id;
+        const nextMotherId = Number(row.mother_id) === deletedId ? null : row.mother_id;
+        let nextGuardianId = Number(row.guardian_id) === deletedId ? null : row.guardian_id;
+
+        if (!nextGuardianId) {
+          nextGuardianId = nextFatherId || nextMotherId || null;
+        }
+
+        const hasRemainingParent = Boolean(nextFatherId || nextMotherId || nextGuardianId);
+        const nextStatus = hasRemainingParent ? row.status : 4;
+
+        await pool.query(
+          `UPDATE student_to_parent
+           SET father_id = ?, mother_id = ?, guardian_id = ?, status = ?
+           WHERE id = ?`,
+          [nextFatherId, nextMotherId, nextGuardianId, nextStatus, row.id]
+        );
+      }
     } catch (e) {
-      console.error('Error soft-deleting student_to_parent links:', e.message);
+      console.error('Error updating student_to_parent links on parent delete:', e.message);
     }
 
     return result.affectedRows > 0;
@@ -537,9 +603,10 @@ class ParentModel {
     );
 
     if (existing.length > 0) {
+      const nextStatus = father_id || mother_id || guardian_id ? 1 : 4;
       const [result] = await pool.query(
-        `UPDATE student_to_parent SET father_id = ?, mother_id = ?, guardian_id = ?, branch_id = COALESCE(branch_id, ?) WHERE student_id = ? AND (school_id = ? OR ? IS NULL)`,
-        [father_id, mother_id, guardian_id, finalBranchId ? Number(finalBranchId) : null, student_id, schoolId, schoolId]
+        `UPDATE student_to_parent SET father_id = ?, mother_id = ?, guardian_id = ?, branch_id = COALESCE(branch_id, ?), status = ? WHERE student_id = ? AND (school_id = ? OR ? IS NULL)`,
+        [father_id, mother_id, guardian_id, finalBranchId ? Number(finalBranchId) : null, nextStatus, student_id, schoolId, schoolId]
       );
       return result.affectedRows > 0;
     } else {
@@ -649,6 +716,7 @@ class ParentModel {
   }
 
   static async getChildrenByParentId(parentId, schoolId) {
+    await ParentModel.repairCorruptedStudentParentLinks();
     const childrenSql = `
       SELECT 
         s.id AS student_id,

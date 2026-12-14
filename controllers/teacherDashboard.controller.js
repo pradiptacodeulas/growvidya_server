@@ -140,31 +140,34 @@ class TeacherDashboardController {
       const academicYearRange = currentYearObj ? AttendanceModel.formatAcademicYearRange(currentYearObj) : null;
       const academicYearId = currentYearObj ? currentYearObj.id : null;
 
-      // 3. Get Student Counts
+      // 3. Get Student Counts across all assigned classes (merging class_assignments + homeroom teacher.class)
+      const assignedClasses = [
+        ...new Set(
+          (teacher.class_assignments || [])
+            .map((c) => Number(c.class_id))
+            .filter(Boolean)
+        ),
+      ];
+      if (teacher.class && !assignedClasses.includes(Number(teacher.class))) {
+        assignedClasses.push(Number(teacher.class));
+      }
+
       let totalStudentsInClass = 0;
       let totalStudentsInSchool = 0;
 
-      if (teacher.class && teacher.section) {
-        let csSql = `SELECT COUNT(*) AS count FROM student_master WHERE school_id = ? AND class = ? AND section = ? AND status = 1`;
-        const csParams = [schoolId, teacher.class, teacher.section];
+      if (assignedClasses.length > 0) {
+        let csSql = `SELECT COUNT(DISTINCT id) AS count FROM student_master WHERE school_id = ? AND class IN (?) AND status = 1`;
+        const csParams = [schoolId, assignedClasses];
+        if (teacher.class && teacher.section && assignedClasses.length === 1) {
+          csSql += ` AND section = ?`;
+          csParams.push(teacher.section);
+        }
         if (branchId) {
           csSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
           csParams.push(Number(branchId));
         }
         const [classStudents] = await pool.query(csSql, csParams);
         totalStudentsInClass = classStudents[0]?.count || 0;
-      } else if (teacher.class_assignments && teacher.class_assignments.length > 0) {
-        const classIds = [...new Set(teacher.class_assignments.map((c) => Number(c.class_id)).filter(Boolean))];
-        if (classIds.length > 0) {
-          let csSql = `SELECT COUNT(DISTINCT id) AS count FROM student_master WHERE school_id = ? AND class IN (?) AND status = 1`;
-          const csParams = [schoolId, classIds];
-          if (branchId) {
-            csSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-            csParams.push(Number(branchId));
-          }
-          const [classStudents] = await pool.query(csSql, csParams);
-          totalStudentsInClass = classStudents[0]?.count || 0;
-        }
       }
 
       let ssSql = `SELECT COUNT(*) AS count FROM student_master WHERE school_id = ? AND status = 1`;
@@ -194,17 +197,6 @@ class TeacherDashboardController {
         halfday: 0,
         marked: false,
       };
-
-      const assignedClasses = [
-        ...new Set(
-          (teacher.class_assignments || [])
-            .map((c) => Number(c.class_id))
-            .filter(Boolean)
-        ),
-      ];
-      if (teacher.class && !assignedClasses.includes(Number(teacher.class))) {
-        assignedClasses.push(Number(teacher.class));
-      }
 
       if (assignedClasses.length > 0) {
         let attSql = `SELECT sa.attendance, COUNT(*) AS count 
@@ -283,6 +275,10 @@ class TeacherDashboardController {
       let todayClasses = [];
       try {
         const dayNum = now.getDay() === 0 ? 7 : now.getDay();
+        const hasHomeroomClassSection = Boolean(Number(teacher.class) && Number(teacher.section));
+        const teacherMatchClause = hasHomeroomClassSection
+          ? `(r.teacher_id = ? OR r.teacher_id = ? OR (r.class_id = ? AND r.section_id = ?))`
+          : `(r.teacher_id = ? OR r.teacher_id = ?)`;
         let rSql = `SELECT 
             r.id,
             r.period_id,
@@ -299,10 +295,12 @@ class TeacherDashboardController {
           LEFT JOIN section_master sec ON r.section_id = sec.id
           LEFT JOIN subject_master sub ON r.subject_id = sub.id
           WHERE r.school_id = ?
-            AND (r.teacher_id = ? OR r.teacher_id = ? OR r.class_id = ? OR r.section_id = ?)
+            AND ${teacherMatchClause}
             AND (LOWER(d.day_name) = LOWER(?) OR d.id = ? OR r.day = ?)
             AND (r.status != 4 OR r.status IS NULL)`;
-        const rParams = [schoolId, teacherId, teacher.teacher_id || '', teacher.class || 0, teacher.section || 0, todayDayName, dayNum, dayNum];
+        const rParams = hasHomeroomClassSection
+          ? [schoolId, teacherId, teacher.teacher_id || '', Number(teacher.class), Number(teacher.section), todayDayName, dayNum, dayNum]
+          : [schoolId, teacherId, teacher.teacher_id || '', todayDayName, dayNum, dayNum];
         if (branchId) {
           rSql += ` AND (r.branch_id = ? OR r.branch_id IS NULL)`;
           rParams.push(Number(branchId));
