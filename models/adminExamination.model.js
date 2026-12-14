@@ -927,7 +927,7 @@ class AdminExaminationModel {
 
     // 3. Get exam types for this exam
     let examTypeQuery = `
-      SELECT id AS exam_type_id, exam_type, sort_order 
+      SELECT id AS exam_type_id, exam_type, sort_order, status 
       FROM exam_type_master 
       WHERE school_id = ? 
         AND status != 4
@@ -944,6 +944,26 @@ class AdminExaminationModel {
     examTypeQuery += ` ORDER BY sort_order ASC, id ASC`;
     let [examTypes] = await pool.query(examTypeQuery, examTypeParams);
     examTypes = examTypes || [];
+
+    const configuredTypeIds = new Set(
+      (configuredMarks || [])
+        .filter(
+          (cm) =>
+            (Number(cm.is_check) === 1 || cm.is_check === true || cm.is_check === '1') &&
+            Number(cm.mark) > 0
+        )
+        .map((cm) => Number(cm.exam_type_id))
+    );
+
+    if (configuredOnly && configuredTypeIds.size > 0) {
+      // Return only exam types actually configured for this exam & class
+      examTypes = examTypes.filter((et) => configuredTypeIds.has(Number(et.exam_type_id)));
+    } else if (!configuredOnly) {
+      // For Add / Edit configuration screen, show active exam types (plus any already configured)
+      examTypes = examTypes.filter(
+        (et) => Number(et.status) === 1 || configuredTypeIds.has(Number(et.exam_type_id))
+      );
+    }
 
     // Attach full mark for each exam type from configuredMarks
     const examTypesWithMarks = examTypes.map((et) => {
@@ -2990,9 +3010,32 @@ class AdminExaminationModel {
       }
       const [fmRows] = await pool.query(fmSql, fmParams);
 
-      // Filter to ONLY terms where data is available for this student
+      // Filter to ONLY terms where data is available for this student,
+      // and include ONLY exam types configured in exam_subject_marks or recorded in results
       const availableTermIds = [...new Set(resultRows.map((r) => r.exam_id))];
-      const availableTerms = termDefinitions.filter((t) => availableTermIds.includes(t.id));
+      const availableTerms = termDefinitions
+        .filter((t) => availableTermIds.includes(t.id))
+        .map((t) => {
+          const configuredTypeNames = new Set(
+            fmRows
+              .filter((f) => Number(f.exam_id) === Number(t.id) && Number(f.mark) > 0 && f.exam_type)
+              .map((f) => f.exam_type)
+          );
+          const recordedTypeNames = new Set(
+            resultRows
+              .filter((r) => Number(r.exam_id) === Number(t.id) && r.exam_type)
+              .map((r) => r.exam_type)
+          );
+          const activeTypeNames = new Set([...configuredTypeNames, ...recordedTypeNames]);
+          const orderedTypes = [
+            ...(t.exam_types || []).filter((etName) => activeTypeNames.has(etName)),
+            ...Array.from(activeTypeNames).filter((etName) => !(t.exam_types || []).includes(etName)),
+          ];
+          return {
+            ...t,
+            exam_types: orderedTypes,
+          };
+        });
 
       const subMap = {};
       classSubs.forEach((cs) => {
