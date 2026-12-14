@@ -959,10 +959,15 @@ class AdminExaminationModel {
       // Return only exam types actually configured for this exam & class
       examTypes = examTypes.filter((et) => configuredTypeIds.has(Number(et.exam_type_id)));
     } else if (!configuredOnly) {
-      // For Add / Edit configuration screen, show active exam types (plus any already configured)
-      examTypes = examTypes.filter(
-        (et) => Number(et.status) === 1 || configuredTypeIds.has(Number(et.exam_type_id))
-      );
+      // For locked (read-only) historical configs, preserve already-configured types;
+      // otherwise on Add / Edit Exam Subject, show ONLY active (status = 1) exam types.
+      if (lockStatus.isLocked) {
+        examTypes = examTypes.filter(
+          (et) => Number(et.status) === 1 || configuredTypeIds.has(Number(et.exam_type_id))
+        );
+      } else {
+        examTypes = examTypes.filter((et) => Number(et.status) === 1);
+      }
     }
 
     // Attach full mark for each exam type from configuredMarks
@@ -1022,6 +1027,28 @@ class AdminExaminationModel {
       const err = new Error('Cannot configure exam subjects without marks. Please specify marks greater than 0 for at least one subject.');
       err.statusCode = 400;
       throw err;
+    }
+
+    // Reject inactive or deleted exam types
+    const submittedTypeIds = [
+      ...new Set(
+        validItems
+          .map((it) => Number(it.examTypeId || it.exam_type_id))
+          .filter((id) => !Number.isNaN(id) && id > 0)
+      ),
+    ];
+    if (submittedTypeIds.length > 0) {
+      const [activeTypeRows] = await pool.query(
+        `SELECT id FROM exam_type_master WHERE id IN (?) AND school_id = ? AND status = 1`,
+        [submittedTypeIds, schoolId]
+      );
+      const activeTypeIdSet = new Set((activeTypeRows || []).map((r) => Number(r.id)));
+      const hasInactiveType = submittedTypeIds.some((id) => !activeTypeIdSet.has(id));
+      if (hasInactiveType) {
+        const err = new Error('Inactive exam types cannot be selected for exam subject configuration.');
+        err.statusCode = 400;
+        throw err;
+      }
     }
 
     const connection = await pool.getConnection();
