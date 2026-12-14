@@ -590,8 +590,20 @@ class TeacherModel {
         teacher.class_assignments = uniqueAssignRows;
       }
       teacher.class_subject_assignments = TeacherModel.groupClassAssignments(teacher.class_assignments);
-      const distinctClasses = [...new Set((teacher.class_assignments || []).map((a) => a.class_name).filter(Boolean))];
-      const distinctSubjects = [...new Set((teacher.class_assignments || []).map((a) => a.subject_name).filter(Boolean))];
+      const distinctClasses = [];
+      const addUniqueClass = (name) => {
+        const trimmed = name ? String(name).trim() : '';
+        if (trimmed && !distinctClasses.includes(trimmed)) distinctClasses.push(trimmed);
+      };
+      if (teacher.class && teacher.class_name) addUniqueClass(teacher.class_name);
+      for (const a of teacher.class_assignments || []) addUniqueClass(a.class_name);
+      const distinctSubjects = [];
+      const addUniqueSubject = (name) => {
+        const trimmed = name ? String(name).trim() : '';
+        if (trimmed && !distinctSubjects.includes(trimmed)) distinctSubjects.push(trimmed);
+      };
+      if (teacher.subject && teacher.subject_name) addUniqueSubject(teacher.subject_name);
+      for (const a of teacher.class_assignments || []) addUniqueSubject(a.subject_name);
       teacher.assigned_classes = distinctClasses.length > 0 ? distinctClasses.join(', ') : (teacher.class_name || '');
       teacher.assigned_classes_list = distinctClasses.length > 0 ? distinctClasses : (teacher.class_name ? [teacher.class_name] : []);
       teacher.assigned_subjects = distinctSubjects.length > 0 ? distinctSubjects.join(', ') : (teacher.subject_name || '');
@@ -1973,19 +1985,27 @@ class TeacherModel {
         t.*,
         bm.branch_name,
         bm.branch_code,
-        COALESCE(c.class_name, (
-          SELECT cm.class_name FROM teacher_class_assign tca 
-          JOIN class_master cm ON tca.class_id = cm.id 
-          WHERE tca.teacher_id = t.id AND tca.status != 4 AND cm.status != 4
-          ORDER BY tca.id ASC LIMIT 1
-        )) AS class_name,
+        NULLIF(CONCAT_WS(', ',
+          NULLIF(TRIM(c.class_name), ''),
+          (
+            SELECT GROUP_CONCAT(DISTINCT cm.class_name ORDER BY tca.id ASC SEPARATOR ', ')
+            FROM teacher_class_assign tca
+            JOIN class_master cm ON tca.class_id = cm.id
+            WHERE tca.teacher_id = t.id AND tca.status = 1 AND cm.status != 4
+              AND (c.class_name IS NULL OR TRIM(cm.class_name) != TRIM(c.class_name))
+          )
+        ), '') AS class_name,
         sec.section_name,
-        COALESCE(sub.subject_name, (
-          SELECT sm.subject_name FROM teacher_class_assign tca 
-          JOIN subject_master sm ON tca.subject_id = sm.id 
-          WHERE tca.teacher_id = t.id AND tca.status != 4 AND sm.status != 4
-          ORDER BY tca.id ASC LIMIT 1
-        )) AS subject_name,
+        NULLIF(CONCAT_WS(', ',
+          NULLIF(TRIM(sub.subject_name), ''),
+          (
+            SELECT GROUP_CONCAT(DISTINCT sm.subject_name ORDER BY tca.id ASC SEPARATOR ', ')
+            FROM teacher_class_assign tca
+            JOIN subject_master sm ON tca.subject_id = sm.id
+            WHERE tca.teacher_id = t.id AND tca.status = 1 AND sm.status != 4
+              AND (sub.subject_name IS NULL OR TRIM(sm.subject_name) != TRIM(sub.subject_name))
+          )
+        ), '') AS subject_name,
         COALESCE(bg.blood_group, t.blood_group) AS blood_group_name,
         COALESCE(mm.marital_status, IF(t.marital_status = '1' OR t.marital_status = 1, 'Single', IF(t.marital_status = '2' OR t.marital_status = 2, 'Married', t.marital_status))) AS marital_status_name,
         sch.school_name,
@@ -2041,19 +2061,9 @@ class TeacherModel {
         t.*,
         bm.branch_name,
         bm.branch_code,
-        COALESCE(c.class_name, (
-          SELECT cm.class_name FROM teacher_class_assign tca 
-          JOIN class_master cm ON tca.class_id = cm.id 
-          WHERE tca.teacher_id = t.id AND tca.status != 4 AND cm.status != 4
-          ORDER BY tca.id ASC LIMIT 1
-        )) AS class_name,
+        c.class_name AS class_name,
         sec.section_name,
-        COALESCE(sub.subject_name, (
-          SELECT sm.subject_name FROM teacher_class_assign tca 
-          JOIN subject_master sm ON tca.subject_id = sm.id 
-          WHERE tca.teacher_id = t.id AND tca.status != 4 AND sm.status != 4
-          ORDER BY tca.id ASC LIMIT 1
-        )) AS subject_name,
+        sub.subject_name AS subject_name,
         COALESCE(bg.blood_group, t.blood_group) AS blood_group_name,
         COALESCE(mm.marital_status, IF(t.marital_status = '1' OR t.marital_status = 1, 'Single', IF(t.marital_status = '2' OR t.marital_status = 2, 'Married', t.marital_status))) AS marital_status_name,
         sch.school_name,
@@ -2144,6 +2154,20 @@ class TeacherModel {
 
       teacher.class_assignments = [];
       teacher.class_subject_assignments = [];
+      const allClasses = [];
+      const allSubjects = [];
+      const pushUnique = (arr, val) => {
+        const trimmed = val ? String(val).trim() : '';
+        if (trimmed && !arr.includes(trimmed)) arr.push(trimmed);
+      };
+
+      if (teacher.class && teacher.class_name) {
+        pushUnique(allClasses, teacher.class_name);
+      }
+      if (teacher.subject && teacher.subject_name) {
+        pushUnique(allSubjects, teacher.subject_name);
+      }
+
       if (tcaRows && tcaRows.length > 0) {
         const uniqueTca = [];
         const seenTca = new Set();
@@ -2157,22 +2181,26 @@ class TeacherModel {
         teacher.class_assignments = uniqueTca;
         teacher.class_subject_assignments = TeacherModel.groupClassAssignments(uniqueTca);
 
-        const uniqueClasses = uniqueTca.map((r) => r.class_name).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
-        if (uniqueClasses.length > 0) {
-          teacher.assigned_classes = uniqueClasses.join(', ');
-          if (!teacher.class_name) {
-            teacher.class_name = uniqueClasses.join(', ');
-          }
+        for (const row of uniqueTca) {
+          pushUnique(allClasses, row.class_name);
+          pushUnique(allSubjects, row.subject_name);
         }
-        const uniqueSubjects = uniqueTca.map((r) => r.subject_name).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i);
-        if (uniqueSubjects.length > 0) {
-          teacher.subject_name = uniqueSubjects.join(', ');
-        }
+      }
+
+      teacher.assigned_classes_list = allClasses;
+      teacher.assigned_classes = allClasses.join(', ');
+      if (allClasses.length > 0) {
+        teacher.class_name = allClasses.join(', ');
+      }
+      if (allSubjects.length > 0) {
+        teacher.subject_name = allSubjects.join(', ');
       }
     } catch (e) {
       console.error('Error fetching teacher class assignments in findAuthProfileById:', e.message);
       teacher.class_assignments = [];
       teacher.class_subject_assignments = [];
+      teacher.assigned_classes_list = teacher.class_name ? [teacher.class_name] : [];
+      teacher.assigned_classes = teacher.class_name || '';
     }
 
     return teacher;

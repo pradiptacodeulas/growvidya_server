@@ -42,6 +42,13 @@ class AdminStudentController {
       const limit = paramsSrc.limit || 12;
       const offset = (Number(page) - 1) * Number(limit);
 
+      const isTeacher =
+        req.user?.portalType === 'TeacherPortal' ||
+        String(req.user?.roleName || '').toLowerCase() === 'teacher';
+      const teacherId = isTeacher
+        ? (req.user?.teacherId || req.user?.userId || req.user?.id || null)
+        : null;
+
       const { students, total } = await StudentModel.getAll(schoolId, {
         search: String(search).trim(),
         academicYear,
@@ -51,6 +58,7 @@ class AdminStudentController {
         admissionDate,
         sortBy,
         branchId,
+        teacherId,
         limit: Number(limit),
         offset,
       });
@@ -773,8 +781,16 @@ class AdminStudentController {
         limit = 20,
       } = req.query;
 
+      const isTeacher =
+        req.user?.portalType === 'TeacherPortal' ||
+        String(req.user?.roleName || '').toLowerCase() === 'teacher';
+      const teacherId = isTeacher
+        ? (req.user?.teacherId || req.user?.userId || req.user?.id || null)
+        : null;
+
       const result = await StudentModel.getActivitiesList(schoolId, {
         branchId,
+        teacherId,
         classId: classId || class_id,
         sectionId: sectionId || section_id,
         search,

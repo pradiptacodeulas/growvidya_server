@@ -353,16 +353,29 @@ class MessageModel {
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
-          COALESCE(cm.class_name, '') AS class_name,
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(cm.class_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT cm2.class_name ORDER BY cm2.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN class_master cm2 ON tca.class_id = cm2.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND cm2.status != 4
+                AND (cm.class_name IS NULL OR TRIM(cm2.class_name) != TRIM(cm.class_name))
+            )
+          ), ''), '') AS class_name,
           COALESCE(sec.section_name, '') AS section_name,
-          COALESCE(sub.subject_name, (
-            SELECT sm.subject_name
-            FROM teacher_class_assign tca
-            JOIN subject_master sm ON tca.subject_id = sm.id
-            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
-              AND tca.status != 4 AND sm.status != 4
-            ORDER BY tca.id ASC LIMIT 1
-          )) AS subject_name
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(sub.subject_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT sm.subject_name ORDER BY sm.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN subject_master sm ON tca.subject_id = sm.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND sm.status != 4
+                AND (sub.subject_name IS NULL OR TRIM(sm.subject_name) != TRIM(sub.subject_name))
+            )
+          ), ''), '') AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
@@ -483,16 +496,29 @@ class MessageModel {
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
-          COALESCE(cm.class_name, '') AS class_name,
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(cm.class_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT cm2.class_name ORDER BY cm2.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN class_master cm2 ON tca.class_id = cm2.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND cm2.status != 4
+                AND (cm.class_name IS NULL OR TRIM(cm2.class_name) != TRIM(cm.class_name))
+            )
+          ), ''), '') AS class_name,
           COALESCE(sec.section_name, '') AS section_name,
-          COALESCE(sub.subject_name, (
-            SELECT sm.subject_name
-            FROM teacher_class_assign tca
-            JOIN subject_master sm ON tca.subject_id = sm.id
-            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
-              AND tca.status != 4 AND sm.status != 4
-            ORDER BY tca.id ASC LIMIT 1
-          )) AS subject_name
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(sub.subject_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT sm.subject_name ORDER BY sm.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN subject_master sm ON tca.subject_id = sm.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND sm.status != 4
+                AND (sub.subject_name IS NULL OR TRIM(sm.subject_name) != TRIM(sub.subject_name))
+            )
+          ), ''), '') AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
@@ -577,16 +603,29 @@ class MessageModel {
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
-          COALESCE(cm.class_name, '') AS class_name,
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(cm.class_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT cm2.class_name ORDER BY cm2.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN class_master cm2 ON tca.class_id = cm2.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND cm2.status != 4
+                AND (cm.class_name IS NULL OR TRIM(cm2.class_name) != TRIM(cm.class_name))
+            )
+          ), ''), '') AS class_name,
           COALESCE(sec.section_name, '') AS section_name,
-          COALESCE(sub.subject_name, (
-            SELECT sm.subject_name
-            FROM teacher_class_assign tca
-            JOIN subject_master sm ON tca.subject_id = sm.id
-            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
-              AND tca.status != 4 AND sm.status != 4
-            ORDER BY tca.id ASC LIMIT 1
-          )) AS subject_name
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(sub.subject_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT sm.subject_name ORDER BY sm.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN subject_master sm ON tca.subject_id = sm.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND sm.status != 4
+                AND (sub.subject_name IS NULL OR TRIM(sm.subject_name) != TRIM(sub.subject_name))
+            )
+          ), ''), '') AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id
@@ -650,16 +689,29 @@ class MessageModel {
           t.email_address AS email,
           t.primary_contact_number AS phone,
           t.teacher_id AS code,
-          COALESCE(cm.class_name, '') AS class_name,
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(cm.class_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT cm2.class_name ORDER BY cm2.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN class_master cm2 ON tca.class_id = cm2.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND cm2.status != 4
+                AND (cm.class_name IS NULL OR TRIM(cm2.class_name) != TRIM(cm.class_name))
+            )
+          ), ''), '') AS class_name,
           COALESCE(sec.section_name, '') AS section_name,
-          COALESCE(sub.subject_name, (
-            SELECT sm.subject_name
-            FROM teacher_class_assign tca
-            JOIN subject_master sm ON tca.subject_id = sm.id
-            WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
-              AND tca.status != 4 AND sm.status != 4
-            ORDER BY tca.id ASC LIMIT 1
-          )) AS subject_name
+          COALESCE(NULLIF(CONCAT_WS(', ',
+            NULLIF(TRIM(sub.subject_name), ''),
+            (
+              SELECT GROUP_CONCAT(DISTINCT sm.subject_name ORDER BY sm.id ASC SEPARATOR ', ')
+              FROM teacher_class_assign tca
+              JOIN subject_master sm ON tca.subject_id = sm.id
+              WHERE tca.teacher_id = t.id AND tca.school_id = t.school_id
+                AND tca.status = 1 AND sm.status != 4
+                AND (sub.subject_name IS NULL OR TRIM(sm.subject_name) != TRIM(sub.subject_name))
+            )
+          ), ''), '') AS subject_name
         FROM teacher_master t
         LEFT JOIN class_master cm ON t.class = cm.id
         LEFT JOIN section_master sec ON t.section = sec.id

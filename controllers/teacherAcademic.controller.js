@@ -208,8 +208,9 @@ class TeacherAcademicController {
   static async getSyllabus(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
+      const teacherId = TeacherAcademicController.getTeacherId(req);
       const { class_id, classId, subject_id, subjectId, academic_year, academic_year_id, status, search, page, limit } = req.query;
-      const branchId = req.branchId || req.user?.branch_id || null;
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const data = await AcademicModel.getSyllabusList(schoolId, {
         class_id: class_id || classId,
         subject_id: subject_id || subjectId,
@@ -218,6 +219,7 @@ class TeacherAcademicController {
         status,
         search,
         branchId,
+        teacherId,
         page,
         limit,
       });

@@ -142,8 +142,11 @@ class AttendanceModel {
       classParams.push(cleanBranch);
     }
     if (teacherId) {
-      classSql += ` AND EXISTS (SELECT 1 FROM teacher_class_assign tca WHERE tca.teacher_id = ? AND tca.class_id = c.id AND tca.status = 1)`;
-      classParams.push(teacherId);
+      classSql += ` AND (
+        EXISTS (SELECT 1 FROM teacher_class_assign tca WHERE tca.teacher_id = ? AND tca.class_id = c.id AND tca.school_id = c.school_id AND tca.status = 1)
+        OR EXISTS (SELECT 1 FROM teacher_master tm WHERE tm.id = ? AND tm.class = c.id AND tm.school_id = c.school_id AND tm.status = 1)
+      )`;
+      classParams.push(teacherId, teacherId);
     }
     classSql += ` ORDER BY c.sort_order ASC, c.id ASC`;
 

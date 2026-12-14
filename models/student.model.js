@@ -19,7 +19,7 @@ class StudentModel {
     return StudentModel._examTableInitPromise;
   }
 
-  static async getAll(schoolId, { search = '', classId = '', sectionId = '', academicYear = '', academic_year = '', academicYearId = '', status = '', admissionDate = '', sortBy = '', branchId = null, limit = 12, offset = 0 } = {}) {
+  static async getAll(schoolId, { search = '', classId = '', sectionId = '', academicYear = '', academic_year = '', academicYearId = '', status = '', admissionDate = '', sortBy = '', branchId = null, teacherId = null, limit = 12, offset = 0 } = {}) {
     await StudentModel._ensureExamResultColumns();
 
     let whereClauses = ['s.school_id = ?', 's.status != 4'];
@@ -28,6 +28,20 @@ class StudentModel {
     if (branchId) {
       whereClauses.push('s.branch_id = ?');
       params.push(Number(branchId));
+    }
+
+    if (teacherId) {
+      whereClauses.push(`(
+        EXISTS (
+          SELECT 1 FROM teacher_class_assign tca
+          WHERE tca.teacher_id = ? AND tca.school_id = s.school_id AND tca.class_id = s.class AND tca.status = 1
+        )
+        OR EXISTS (
+          SELECT 1 FROM teacher_master tm
+          WHERE tm.id = ? AND tm.school_id = s.school_id AND tm.class = s.class AND tm.status = 1
+        )
+      )`);
+      params.push(Number(teacherId), Number(teacherId));
     }
 
     const targetAcademicYear = academicYear || academic_year || academicYearId;
@@ -1071,6 +1085,7 @@ class StudentModel {
     schoolId,
     {
       branchId = null,
+      teacherId = null,
       classId = '',
       sectionId = '',
       search = '',
@@ -1092,6 +1107,20 @@ class StudentModel {
     if (branchId && branchId !== 'all') {
       whereClauses.push('(sa.branch_id = ? OR s.branch_id = ?)');
       params.push(Number(branchId), Number(branchId));
+    }
+
+    if (teacherId) {
+      whereClauses.push(`(
+        EXISTS (
+          SELECT 1 FROM teacher_class_assign tca
+          WHERE tca.teacher_id = ? AND tca.school_id = s.school_id AND tca.class_id = s.class AND tca.status = 1
+        )
+        OR EXISTS (
+          SELECT 1 FROM teacher_master tm
+          WHERE tm.id = ? AND tm.school_id = s.school_id AND tm.class = s.class AND tm.status = 1
+        )
+      )`);
+      params.push(Number(teacherId), Number(teacherId));
     }
 
     if (studentId) {

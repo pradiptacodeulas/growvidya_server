@@ -2639,7 +2639,7 @@ class AcademicModel {
   }
 
   // ==================== LESSONS / SYLLABUS ====================
-  static async getSyllabusList(schoolId, { academic_year, academic_year_id, class_id, classId, subject_id, subjectId, status, search, page = 1, limit = 10, branchId = null } = {}) {
+  static async getSyllabusList(schoolId, { academic_year, academic_year_id, class_id, classId, subject_id, subjectId, status, search, page = 1, limit = 10, branchId = null, teacherId = null } = {}) {
     try {
       let baseSql = `
         FROM syllabus s
@@ -2654,6 +2654,22 @@ class AcademicModel {
       if (branchId) {
         baseSql += ` AND (s.branch_id = ? OR cm.branch_id = ?)`;
         params.push(Number(branchId), Number(branchId));
+      }
+
+      if (teacherId) {
+        baseSql += ` AND (
+          EXISTS (
+            SELECT 1 FROM teacher_class_assign tca
+            WHERE tca.teacher_id = ? AND tca.school_id = s.school_id AND tca.class_id = s.class_id AND tca.status = 1
+              AND (tca.subject_id IS NULL OR tca.subject_id = 0 OR s.subject_id IS NULL OR s.subject_id = 0 OR tca.subject_id = s.subject_id)
+          )
+          OR EXISTS (
+            SELECT 1 FROM teacher_master tm
+            WHERE tm.id = ? AND tm.school_id = s.school_id AND tm.class = s.class_id AND tm.status = 1
+              AND (tm.subject IS NULL OR tm.subject = 0 OR s.subject_id IS NULL OR s.subject_id = 0 OR tm.subject = s.subject_id)
+          )
+        )`;
+        params.push(Number(teacherId), Number(teacherId));
       }
 
       const effectiveYear = academic_year || academic_year_id;
