@@ -139,14 +139,28 @@ class ReportModel {
     } = {}
   ) {
     const normalizedStatus = String(status || '').trim().toLowerCase();
-    let statusCondition = `s.status IN (1, 2)`;
+    const hasSpecificScope = Boolean(
+      (academicYearId && String(academicYearId).trim() && String(academicYearId).trim().toLowerCase() !== 'all') ||
+        (classId && String(classId).trim() && String(classId).trim().toLowerCase() !== 'all') ||
+        (sectionId && String(sectionId).trim() && String(sectionId).trim().toLowerCase() !== 'all')
+    );
+
+    let statusCondition = hasSpecificScope
+      ? `s.status IN (1, 2, 3, 5)`
+      : `s.status IN (1, 2, 5)`;
     let statusLabel = 'All';
     if (normalizedStatus === '1' || normalizedStatus === 'active') {
       statusCondition = `s.status = 1`;
       statusLabel = 'Active';
     } else if (normalizedStatus === '2' || normalizedStatus === '0' || normalizedStatus === 'inactive') {
-      statusCondition = `s.status != 1 AND s.status IN (0, 2)`;
+      statusCondition = `s.status IN (0, 2)`;
       statusLabel = 'Inactive';
+    } else if (normalizedStatus === '3' || normalizedStatus === 'promoted') {
+      statusCondition = `s.status = 3`;
+      statusLabel = 'Promoted';
+    } else if (normalizedStatus === '5' || normalizedStatus === 'graduated') {
+      statusCondition = `s.status = 5`;
+      statusLabel = 'Graduated';
     }
 
     const whereConditions = [`s.school_id = ?`, statusCondition];
