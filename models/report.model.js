@@ -121,14 +121,36 @@ class ReportModel {
   }
 
   /**
-   * Fetches Class Report data for students enrolled in specified academic year, shift, class, and section
+   * Fetches unified Academic Report data (class roster + student profile + parent info)
+   * with optional dynamic filters (academicYearId, shiftId, classId, sectionId, status, branchId, search).
    */
-  static async getClassReport(
+  static async getAcademicReport(
     schoolId,
-    { academicYearId = '', shiftId = '', classId = '', sectionId = '', search = '', branchId = null, limit = 10, offset = 0 }
+    {
+      academicYearId = '',
+      shiftId = '',
+      classId = '',
+      sectionId = '',
+      status = '',
+      search = '',
+      branchId = null,
+      limit = 10,
+      offset = 0,
+    } = {}
   ) {
-    let whereConditions = [`s.school_id = ?`, academicYearId ? `s.status IN (1, 2)` : `s.status = 1`];
-    let queryParams = [schoolId];
+    const normalizedStatus = String(status || '').trim().toLowerCase();
+    let statusCondition = `s.status IN (1, 2)`;
+    let statusLabel = 'All';
+    if (normalizedStatus === '1' || normalizedStatus === 'active') {
+      statusCondition = `s.status = 1`;
+      statusLabel = 'Active';
+    } else if (normalizedStatus === '2' || normalizedStatus === '0' || normalizedStatus === 'inactive') {
+      statusCondition = `s.status != 1 AND s.status IN (0, 2)`;
+      statusLabel = 'Inactive';
+    }
+
+    const whereConditions = [`s.school_id = ?`, statusCondition];
+    const queryParams = [schoolId];
 
     if (branchId) {
       whereConditions.push(`(s.branch_id = ? OR s.branch_id IS NULL)`);
@@ -155,41 +177,28 @@ class ReportModel {
       queryParams.push(sectionId, sectionId);
     }
 
-    if (search) {
+    if (search && String(search).trim()) {
       const searchParam = `%${String(search).trim()}%`;
       whereConditions.push(
-        `(s.first_name LIKE ? OR s.last_name LIKE ? OR CONCAT(s.first_name, ' ', s.last_name) LIKE ? OR s.admission_number LIKE ? OR COALESCE(scl.roll_number, s.roll_number) LIKE ? OR s.primary_contact_number LIKE ? OR s.email_address LIKE ?)`
+        `(s.first_name LIKE ? OR s.last_name LIKE ? OR CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, '')) LIKE ? OR s.admission_number LIKE ? OR COALESCE(scl.roll_number, s.roll_number) LIKE ? OR s.primary_contact_number LIKE ? OR s.email_address LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ? OR CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, '')) LIKE ? OR p.phone LIKE ?)`
       );
-      queryParams.push(searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam);
+      queryParams.push(
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam,
+        searchParam
+      );
     }
 
-    const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
-
-    // Main student records query
-    const sql = `
-      SELECT 
-        s.id AS student_id,
-        s.admission_number,
-        s.first_name,
-        s.last_name,
-        CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, '')) AS full_name,
-        s.picture,
-        COALESCE(s.primary_contact_number, '') AS phone,
-        COALESCE(s.email_address, '') AS email,
-        g.gender AS gender,
-        s.status,
-        COALESCE(scl.roll_number, s.roll_number, '') AS roll_number,
-        COALESCE(scl.academic_year, s.academic_year) AS academic_year_id,
-        COALESCE(scl.class_id, cm.id, s.class) AS class_id,
-        COALESCE(scl.section_id, sec.id, s.section) AS section_id,
-        cm.class_name,
-        cm.shift_id,
-        sh.shift_name,
-        sec.section_name,
-        ay.academic_year,
-        ay.start_date,
-        ay.end_date,
-        '' AS marks
+    const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+    const joinsClause = `
       FROM student_master s
       LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
       LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
@@ -197,143 +206,22 @@ class ReportModel {
       LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
       LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
       LEFT JOIN gender_master g ON g.id = s.gender
-      ${whereClause}
-      GROUP BY s.id
-      ORDER BY COALESCE(scl.roll_number, s.roll_number) ASC, s.first_name ASC
-      LIMIT ? OFFSET ?
+      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
+      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
     `;
 
-    const countSql = `
-      SELECT COUNT(DISTINCT s.id) AS total
-      FROM student_master s
-      LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-      LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
-      LEFT JOIN shift_master sh ON cm.shift_id = sh.id
-      LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-      LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
-      ${whereClause}
-    `;
-
-    const [students] = await pool.query(sql, [...queryParams, Number(limit), Number(offset)]);
-    const [countResult] = await pool.query(countSql, queryParams);
-    const total = countResult[0]?.total || 0;
-
-    // Fetch summary labels for the selected filters
-    let summary = {
-      academicYear: '—',
-      shift: '—',
-      className: '—',
-      sectionName: '—',
-      totalStudents: total,
-    };
-
-    if (academicYearId) {
-      const [yRow] = await pool.query(
-        `SELECT academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`,
-        [academicYearId, schoolId]
-      );
-      if (yRow.length > 0) {
-        if (yRow[0].start_date && yRow[0].end_date) {
-          const s = new Date(yRow[0].start_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-          const e = new Date(yRow[0].end_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-          summary.academicYear = `${s} - ${e}`;
-        } else {
-          summary.academicYear = yRow[0].academic_year;
-        }
-      }
-    }
-
-    if (shiftId) {
-      const [shRow] = await pool.query(
-        `SELECT shift_name FROM shift_master WHERE id = ? AND school_id = ?`,
-        [shiftId, schoolId]
-      );
-      if (shRow.length > 0) {
-        summary.shift = shRow[0].shift_name.trim();
-      }
-    }
-
-    if (classId) {
-      const [cRow] = await pool.query(
-        `SELECT class_name FROM class_master WHERE id = ? AND school_id = ?`,
-        [classId, schoolId]
-      );
-      if (cRow.length > 0) {
-        summary.className = cRow[0].class_name;
-      }
-    }
-
-    if (sectionId) {
-      const [secRow] = await pool.query(
-        `SELECT section_name FROM section_master WHERE id = ? AND school_id = ?`,
-        [sectionId, schoolId]
-      );
-      if (secRow.length > 0) {
-        summary.sectionName = secRow[0].section_name;
-      }
-    }
-
-    return {
-      students,
-      total,
-      summary,
-    };
-  }
-
-  /**
-   * Fetches Student Report data with parent info, dates, and contacts
-   */
-  static async getStudentReport(
-    schoolId,
-    { academicYearId = '', shiftId = '', classId = '', sectionId = '', search = '', branchId = null, limit = 10, offset = 0 }
-  ) {
-    let whereConditions = [`s.school_id = ?`, academicYearId ? `s.status IN (1, 2)` : `s.status = 1`];
-    let queryParams = [schoolId];
-
-    if (branchId) {
-      whereConditions.push(`(s.branch_id = ? OR s.branch_id IS NULL)`);
-      queryParams.push(Number(branchId));
-    }
-
-    if (academicYearId) {
-      whereConditions.push(`(COALESCE(scl.academic_year, s.academic_year) = ? OR ay.academic_year = ?)`);
-      queryParams.push(academicYearId, academicYearId);
-    }
-
-    if (shiftId) {
-      whereConditions.push(`cm.shift_id = ?`);
-      queryParams.push(shiftId);
-    }
-
-    if (classId) {
-      whereConditions.push(`(COALESCE(scl.class_id, s.class) = ? OR cm.class_name = ?)`);
-      queryParams.push(classId, classId);
-    }
-
-    if (sectionId) {
-      whereConditions.push(`(COALESCE(scl.section_id, s.section) = ? OR sec.section_name = ?)`);
-      queryParams.push(sectionId, sectionId);
-    }
-
-    if (search) {
-      const searchParam = `%${String(search).trim()}%`;
-      whereConditions.push(
-        `(s.first_name LIKE ? OR s.last_name LIKE ? OR CONCAT(s.first_name, ' ', s.last_name) LIKE ? OR s.admission_number LIKE ? OR COALESCE(scl.roll_number, s.roll_number) LIKE ? OR s.primary_contact_number LIKE ? OR s.email_address LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)`
-      );
-      queryParams.push(searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam);
-    }
-
-    const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
+    const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 10));
+    const safeOffset = Math.max(0, Number(offset) || 0);
 
     const sql = `
-      SELECT 
+      SELECT
         s.id AS student_id,
         s.admission_number,
         s.admission_date,
         s.date_of_birth,
         s.first_name,
         s.last_name,
-        CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, '')) AS full_name,
+        TRIM(CONCAT(COALESCE(s.first_name, ''), ' ', COALESCE(s.last_name, ''))) AS full_name,
         s.picture,
         COALESCE(s.primary_contact_number, '') AS phone,
         COALESCE(s.email_address, '') AS email,
@@ -350,45 +238,31 @@ class ReportModel {
         ay.academic_year,
         ay.start_date,
         ay.end_date,
-        CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, '')) AS parent_name,
+        TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.last_name, ''))) AS parent_name,
         COALESCE(p.phone, '') AS parent_phone
-      FROM student_master s
-      LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-      LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
-      LEFT JOIN shift_master sh ON cm.shift_id = sh.id
-      LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-      LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
-      LEFT JOIN gender_master g ON g.id = s.gender
-      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      ${joinsClause}
       ${whereClause}
       GROUP BY s.id
-      ORDER BY COALESCE(scl.roll_number, s.roll_number) ASC, s.first_name ASC
+      ORDER BY cm.sort_order ASC, sec.sort_order ASC, COALESCE(scl.roll_number, s.roll_number) ASC, s.first_name ASC
       LIMIT ? OFFSET ?
     `;
 
     const countSql = `
       SELECT COUNT(DISTINCT s.id) AS total
-      FROM student_master s
-      LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-      LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
-      LEFT JOIN shift_master sh ON cm.shift_id = sh.id
-      LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-      LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
-      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      ${joinsClause}
       ${whereClause}
     `;
 
-    const [students] = await pool.query(sql, [...queryParams, Number(limit), Number(offset)]);
+    const [students] = await pool.query(sql, [...queryParams, safeLimit, safeOffset]);
     const [countResult] = await pool.query(countSql, queryParams);
-    const total = countResult[0]?.total || 0;
+    const total = Number(countResult[0]?.total || 0);
 
-    let summary = {
-      academicYear: '—',
-      shift: '—',
-      className: '—',
-      sectionName: '—',
+    const summary = {
+      academicYear: 'All',
+      shift: 'All',
+      className: 'All',
+      sectionName: 'All',
+      status: statusLabel,
       totalStudents: total,
     };
 

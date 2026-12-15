@@ -32,89 +32,61 @@ class AdminReportController {
   }
 
   /**
-   * GET/POST /api/v1/admin/reports/class-report
-   * Returns filtered students and summary metadata for Class Report
+   * GET/POST /api/v1/admin/reports/academic-report
+   * Returns unified dynamically-filtered Academic Report students and summary metadata
    */
-  static async getClassReport(req, res, next) {
+  static async getAcademicReport(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
       const paramsSrc = { ...req.query, ...req.body };
 
       const academicYearId = paramsSrc.academicYearId || paramsSrc.academic_year || '';
       const shiftId = paramsSrc.shiftId || paramsSrc.shift || '';
       const classId = paramsSrc.classId || paramsSrc.class || '';
       const sectionId = paramsSrc.sectionId || paramsSrc.section || '';
+      const status = paramsSrc.status || '';
       const search = paramsSrc.search || '';
-      const rawBranch = req.branchId !== undefined ? req.branchId : (paramsSrc.branch_id || paramsSrc.branchId || null);
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
-      const page = Number(paramsSrc.page) || 1;
-      const limit = Number(paramsSrc.limit) || 10;
+
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (paramsSrc.branch_id || paramsSrc.branchId || null);
+      const branchId =
+        rawBranch !== null &&
+        rawBranch !== undefined &&
+        rawBranch !== '' &&
+        String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
       const offset = (page - 1) * limit;
 
-      const { students, total, summary } = await ReportModel.getClassReport(schoolId, {
+      const { students, total, summary } = await ReportModel.getAcademicReport(schoolId, {
         academicYearId,
         shiftId,
         classId,
         sectionId,
+        status,
         search,
         branchId,
         limit,
         offset,
       });
 
-      return ApiResponse.success(res, 'Class report fetched successfully.', {
+      return ApiResponse.success(res, 'Academic report fetched successfully.', {
         students,
         summary,
         pagination: {
           total,
           page,
           limit,
-          totalPages: Math.ceil(total / limit) || 1,
-        },
-      });
-    } catch (error) {
-      next(error);
-    }
-  }
-
-  /**
-   * GET/POST /api/v1/admin/reports/student-report
-   * Returns filtered students and summary metadata for Student Report
-   */
-  static async getStudentReport(req, res, next) {
-    try {
-      const schoolId = req.user.schoolId;
-      const paramsSrc = { ...req.query, ...req.body };
-
-      const academicYearId = paramsSrc.academicYearId || paramsSrc.academic_year || '';
-      const shiftId = paramsSrc.shiftId || paramsSrc.shift || '';
-      const classId = paramsSrc.classId || paramsSrc.class || '';
-      const sectionId = paramsSrc.sectionId || paramsSrc.section || '';
-      const search = paramsSrc.search || '';
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
-      const page = Number(paramsSrc.page) || 1;
-      const limit = Number(paramsSrc.limit) || 10;
-      const offset = (page - 1) * limit;
-
-      const { students, total, summary } = await ReportModel.getStudentReport(schoolId, {
-        academicYearId,
-        shiftId,
-        classId,
-        sectionId,
-        search,
-        branchId,
-        limit,
-        offset,
-      });
-
-      return ApiResponse.success(res, 'Student report fetched successfully.', {
-        students,
-        summary,
-        pagination: {
-          total,
-          page,
-          limit,
-          totalPages: Math.ceil(total / limit) || 1,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
         },
       });
     } catch (error) {
