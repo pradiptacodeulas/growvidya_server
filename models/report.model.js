@@ -1187,6 +1187,747 @@ class ReportModel {
       summary,
     };
   }
+
+  /**
+   * Fetches Fee Collection & Dues Report (views: 'invoices' | 'payments' | 'defaulters')
+   */
+  static async getFeeReport(
+    schoolId,
+    {
+      view = 'invoices',
+      academicYearId = '',
+      classId = '',
+      sectionId = '',
+      status = '',
+      paymentMethod = '',
+      fromDate = '',
+      toDate = '',
+      search = '',
+      branchId = null,
+      limit = 10,
+      offset = 0,
+    } = {}
+  ) {
+    const numSchoolId = Number(schoolId);
+    const numBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+    const normalizedView = ['invoices', 'payments', 'defaulters'].includes(String(view || '').toLowerCase())
+      ? String(view).toLowerCase()
+      : 'invoices';
+
+    const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 10));
+    const safeOffset = Math.max(0, Number(offset) || 0);
+
+    // Common invoice-scope WHERE conditions (used for KPI summary + invoices/defaulters views)
+    const invWhere = [`fi.school_id = ?`, `COALESCE(fi.status, '') != 'Cancelled'`];
+    const invParams = [numSchoolId];
+
+    if (numBranchId) {
+      invWhere.push(`(fi.branch_id = ? OR fi.branch_id IS NULL)`);
+      invParams.push(numBranchId);
+    }
+    if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
+      invWhere.push(`fi.academic_year_id = ?`);
+      invParams.push(Number(academicYearId));
+    }
+    if (classId && String(classId).toLowerCase() !== 'all') {
+      invWhere.push(`COALESCE(fi.class_id, sm.class) = ?`);
+      invParams.push(Number(classId));
+    }
+    if (sectionId && String(sectionId).toLowerCase() !== 'all') {
+      invWhere.push(`COALESCE(fi.section_id, sm.section) = ?`);
+      invParams.push(Number(sectionId));
+    }
+    if (fromDate) {
+      invWhere.push(`fi.issue_date >= ?`);
+      invParams.push(fromDate);
+    }
+    if (toDate) {
+      invWhere.push(`fi.issue_date <= ?`);
+      invParams.push(toDate);
+    }
+
+    const cleanSearch = String(search || '').trim();
+    if (cleanSearch && normalizedView !== 'payments') {
+      const sp = `%${cleanSearch}%`;
+      invWhere.push(
+        `(fi.invoice_no LIKE ? OR fi.title LIKE ? OR sm.first_name LIKE ? OR sm.last_name LIKE ? OR CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, '')) LIKE ? OR sm.admission_number LIKE ? OR sm.primary_contact_number LIKE ?)`
+      );
+      invParams.push(sp, sp, sp, sp, sp, sp, sp);
+    }
+
+    const invBaseJoins = `
+      FROM fee_invoices fi
+      LEFT JOIN student_master sm ON fi.student_id = sm.id
+      LEFT JOIN class_master cm ON COALESCE(fi.class_id, sm.class) = cm.id
+      LEFT JOIN section_master sec ON COALESCE(fi.section_id, sm.section) = sec.id
+      LEFT JOIN academic_year_master ay ON fi.academic_year_id = ay.id
+    `;
+
+    // Invoice summary KPIs (always computed across the active academic/class/section/date/branch scope)
+    const [kpiRows] = await pool.query(
+      `SELECT
+         COUNT(DISTINCT fi.id) AS invoice_count,
+         COALESCE(SUM(fi.total_amount), 0) AS total_invoiced,
+         COALESCE(SUM(fi.paid_amount), 0) AS total_collected,
+         COALESCE(SUM(fi.due_amount), 0) AS total_due,
+         COALESCE(SUM(fi.concession_amount), 0) AS total_concession,
+         COALESCE(SUM(fi.late_fee_amount), 0) AS total_late_fee,
+         SUM(CASE WHEN LOWER(COALESCE(fi.status, '')) = 'paid' THEN 1 ELSE 0 END) AS paid_count,
+         SUM(CASE WHEN COALESCE(fi.due_amount, 0) > 0 AND LOWER(COALESCE(fi.status, '')) != 'paid' THEN 1 ELSE 0 END) AS unpaid_count,
+         SUM(CASE WHEN COALESCE(fi.due_amount, 0) > 0 AND LOWER(COALESCE(fi.status, '')) != 'paid' AND fi.due_date IS NOT NULL AND fi.due_date < CURDATE() THEN 1 ELSE 0 END) AS overdue_count
+       ${invBaseJoins}
+       WHERE ${invWhere.join(' AND ')}`,
+      invParams
+    );
+
+    const kpi = kpiRows[0] || {};
+    const totalInvoiced = Number(kpi.total_invoiced || 0);
+    const totalCollected = Number(kpi.total_collected || 0);
+    const totalDue = Number(kpi.total_due || 0);
+    const collectionRatePct =
+      totalInvoiced > 0 ? Number(((totalCollected / totalInvoiced) * 100).toFixed(1)) : 0;
+
+    // Available payment methods for filter dropdown
+    const [methodRows] = await pool.query(
+      `SELECT DISTINCT TRIM(payment_method) AS method
+       FROM fee_payments
+       WHERE school_id = ? AND payment_method IS NOT NULL AND TRIM(payment_method) != ''
+       ORDER BY method ASC`,
+      [numSchoolId]
+    );
+    const paymentMethods = (methodRows || []).map((r) => r.method);
+
+    let records = [];
+    let total = 0;
+
+    if (normalizedView === 'payments') {
+      const payWhere = [`fp.school_id = ?`];
+      const payParams = [numSchoolId];
+
+      if (numBranchId) {
+        payWhere.push(`(fp.branch_id = ? OR fp.branch_id IS NULL OR fi.branch_id = ?)`);
+        payParams.push(numBranchId, numBranchId);
+      }
+      if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
+        payWhere.push(`fi.academic_year_id = ?`);
+        payParams.push(Number(academicYearId));
+      }
+      if (classId && String(classId).toLowerCase() !== 'all') {
+        payWhere.push(`COALESCE(fi.class_id, sm.class) = ?`);
+        payParams.push(Number(classId));
+      }
+      if (sectionId && String(sectionId).toLowerCase() !== 'all') {
+        payWhere.push(`COALESCE(fi.section_id, sm.section) = ?`);
+        payParams.push(Number(sectionId));
+      }
+      if (paymentMethod && String(paymentMethod).toLowerCase() !== 'all') {
+        payWhere.push(`LOWER(TRIM(fp.payment_method)) = LOWER(TRIM(?))`);
+        payParams.push(paymentMethod);
+      }
+      if (status && String(status).toLowerCase() !== 'all') {
+        payWhere.push(`LOWER(TRIM(fp.status)) = LOWER(TRIM(?))`);
+        payParams.push(status);
+      }
+      if (fromDate) {
+        payWhere.push(`fp.payment_date >= ?`);
+        payParams.push(fromDate);
+      }
+      if (toDate) {
+        payWhere.push(`fp.payment_date <= ?`);
+        payParams.push(toDate);
+      }
+      if (cleanSearch) {
+        const sp = `%${cleanSearch}%`;
+        payWhere.push(
+          `(fp.receipt_no LIKE ? OR fp.txn_no LIKE ? OR fp.reference_no LIKE ? OR fi.invoice_no LIKE ? OR sm.first_name LIKE ? OR sm.last_name LIKE ? OR CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, '')) LIKE ? OR sm.admission_number LIKE ?)`
+        );
+        payParams.push(sp, sp, sp, sp, sp, sp, sp, sp);
+      }
+
+      const payJoins = `
+        FROM fee_payments fp
+        LEFT JOIN fee_invoices fi ON fp.invoice_id = fi.id
+        LEFT JOIN student_master sm ON fp.student_id = sm.id
+        LEFT JOIN class_master cm ON COALESCE(fi.class_id, sm.class) = cm.id
+        LEFT JOIN section_master sec ON COALESCE(fi.section_id, sm.section) = sec.id
+      `;
+      const payWhereSql = `WHERE ${payWhere.join(' AND ')}`;
+
+      const [payCountRows] = await pool.query(
+        `SELECT COUNT(DISTINCT fp.id) AS total, COALESCE(SUM(fp.amount_paid), 0) AS payment_total ${payJoins} ${payWhereSql}`,
+        payParams
+      );
+      total = Number(payCountRows[0]?.total || 0);
+
+      const [payRows] = await pool.query(
+        `SELECT
+           fp.id,
+           fp.txn_no,
+           fp.receipt_no,
+           fp.invoice_id,
+           fi.invoice_no,
+           fi.title AS invoice_title,
+           fp.student_id,
+           sm.admission_number,
+           TRIM(CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))) AS student_name,
+           sm.picture AS student_picture,
+           cm.class_name,
+           sec.section_name,
+           fp.amount_paid,
+           fp.late_fee_paid,
+           fp.payment_method,
+           fp.reference_no,
+           fp.payment_date,
+           fp.status
+         ${payJoins}
+         ${payWhereSql}
+         ORDER BY fp.payment_date DESC, fp.id DESC
+         LIMIT ? OFFSET ?`,
+        [...payParams, safeLimit, safeOffset]
+      );
+
+      records = (payRows || []).map((r) => ({
+        id: r.id,
+        txn_no: r.txn_no || '',
+        receipt_no: r.receipt_no || '',
+        invoice_id: r.invoice_id,
+        invoice_no: r.invoice_no || '',
+        invoice_title: r.invoice_title || '',
+        student_id: r.student_id,
+        admission_number: r.admission_number || '',
+        student_name: r.student_name || 'Unknown Student',
+        student_picture: r.student_picture || null,
+        class_name: r.class_name || '',
+        section_name: r.section_name || '',
+        amount_paid: Number(r.amount_paid || 0),
+        late_fee_paid: Number(r.late_fee_paid || 0),
+        payment_method: r.payment_method || '—',
+        reference_no: r.reference_no || '',
+        payment_date: r.payment_date,
+        status: r.status || 'Success',
+      }));
+    } else {
+      const listWhere = [...invWhere];
+      const listParams = [...invParams];
+
+      if (normalizedView === 'defaulters') {
+        listWhere.push(`COALESCE(fi.due_amount, 0) > 0 AND LOWER(COALESCE(fi.status, '')) != 'paid'`);
+      }
+
+      const normStatus = String(status || '').trim().toLowerCase();
+      if (normStatus && normStatus !== 'all') {
+        if (normStatus === 'overdue') {
+          listWhere.push(
+            `COALESCE(fi.due_amount, 0) > 0 AND LOWER(COALESCE(fi.status, '')) != 'paid' AND fi.due_date IS NOT NULL AND fi.due_date < CURDATE()`
+          );
+        } else {
+          listWhere.push(`LOWER(TRIM(fi.status)) = ?`);
+          listParams.push(normStatus);
+        }
+      }
+
+      const listJoins = `
+        ${invBaseJoins}
+        LEFT JOIN student_to_parent stp ON sm.id = stp.student_id AND stp.status != 4
+        LEFT JOIN parent_master pm ON (stp.father_id = pm.id OR stp.guardian_id = pm.id)
+      `;
+      const listWhereSql = `WHERE ${listWhere.join(' AND ')}`;
+
+      const [countRows] = await pool.query(
+        `SELECT COUNT(DISTINCT fi.id) AS total ${listJoins} ${listWhereSql}`,
+        listParams
+      );
+      total = Number(countRows[0]?.total || 0);
+
+      const [invRows] = await pool.query(
+        `SELECT
+           fi.id,
+           fi.invoice_no,
+           fi.title,
+           fi.student_id,
+           sm.admission_number,
+           TRIM(CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))) AS student_name,
+           sm.picture AS student_picture,
+           COALESCE(sm.primary_contact_number, '') AS student_phone,
+           TRIM(CONCAT(COALESCE(pm.first_name, ''), ' ', COALESCE(pm.last_name, ''))) AS parent_name,
+           COALESCE(pm.phone, '') AS parent_phone,
+           cm.class_name,
+           sec.section_name,
+           ay.academic_year,
+           fi.total_amount,
+           fi.concession_amount,
+           fi.late_fee_amount,
+           fi.paid_amount,
+           fi.due_amount,
+           fi.issue_date,
+           fi.due_date,
+           fi.status,
+           CASE
+             WHEN COALESCE(fi.due_amount, 0) > 0 AND LOWER(COALESCE(fi.status, '')) != 'paid' AND fi.due_date IS NOT NULL AND fi.due_date < CURDATE()
+             THEN 1 ELSE 0
+           END AS is_overdue
+         ${listJoins}
+         ${listWhereSql}
+         GROUP BY fi.id
+         ORDER BY ${normalizedView === 'defaulters' ? 'fi.due_amount DESC, fi.due_date ASC' : 'fi.issue_date DESC, fi.id DESC'}
+         LIMIT ? OFFSET ?`,
+        [...listParams, safeLimit, safeOffset]
+      );
+
+      records = (invRows || []).map((r) => ({
+        id: r.id,
+        invoice_no: r.invoice_no || '',
+        title: r.title || '',
+        student_id: r.student_id,
+        admission_number: r.admission_number || '',
+        student_name: r.student_name || 'Unknown Student',
+        student_picture: r.student_picture || null,
+        student_phone: r.student_phone || '',
+        parent_name: r.parent_name || '',
+        parent_phone: r.parent_phone || '',
+        class_name: r.class_name || '',
+        section_name: r.section_name || '',
+        academic_year: r.academic_year || '',
+        total_amount: Number(r.total_amount || 0),
+        concession_amount: Number(r.concession_amount || 0),
+        late_fee_amount: Number(r.late_fee_amount || 0),
+        paid_amount: Number(r.paid_amount || 0),
+        due_amount: Number(r.due_amount || 0),
+        issue_date: r.issue_date,
+        due_date: r.due_date,
+        status: Number(r.is_overdue) === 1 ? 'Overdue' : r.status || 'Unpaid',
+        is_overdue: Number(r.is_overdue) === 1,
+      }));
+    }
+
+    return {
+      view: normalizedView,
+      records,
+      total,
+      paymentMethods,
+      summary: {
+        totalInvoiced,
+        totalCollected,
+        totalDue,
+        totalConcession: Number(kpi.total_concession || 0),
+        totalLateFee: Number(kpi.total_late_fee || 0),
+        collectionRatePct,
+        invoiceCount: Number(kpi.invoice_count || 0),
+        paidCount: Number(kpi.paid_count || 0),
+        unpaidCount: Number(kpi.unpaid_count || 0),
+        overdueCount: Number(kpi.overdue_count || 0),
+      },
+    };
+  }
+
+  /**
+   * Fetches filter options for Exam Result Report (academic years, exams, classes, sections)
+   */
+  static async getExamReportOptions(schoolId, branchId = null) {
+    const baseOptions = await ReportModel.getFilterOptions(schoolId, branchId);
+    const numSchoolId = Number(schoolId);
+    const numBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+
+    let examSql = `
+      SELECT id, exam, academic_year, branch_id
+      FROM exam_master
+      WHERE school_id = ? AND status = 1
+    `;
+    const examParams = [numSchoolId];
+    if (numBranchId) {
+      examSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      examParams.push(numBranchId);
+    }
+    examSql += ` ORDER BY id DESC`;
+
+    const [examRows] = await pool.query(examSql, examParams);
+
+    return {
+      ...baseOptions,
+      exams: (examRows || []).map((e) => ({
+        id: e.id,
+        exam_name: e.exam,
+        academic_year_id: e.academic_year,
+        branch_id: e.branch_id,
+      })),
+    };
+  }
+
+  /**
+   * Fetches Exam Result & Analytics Report across current and historical (promoted/graduated) students
+   */
+  static async getExamReport(
+    schoolId,
+    {
+      academicYearId = '',
+      examId = '',
+      classId = '',
+      sectionId = '',
+      resultStatus = '',
+      search = '',
+      branchId = null,
+      limit = 10,
+      offset = 0,
+    } = {}
+  ) {
+    const numSchoolId = Number(schoolId);
+    const numBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+
+    const whereConditions = [`er.school_id = ?`, `er.status = 1`, `sm.status != 4`];
+    const queryParams = [numSchoolId];
+
+    if (numBranchId) {
+      whereConditions.push(`(er.branch_id = ? OR er.branch_id IS NULL)`);
+      queryParams.push(numBranchId);
+    }
+    if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
+      whereConditions.push(`COALESCE(er.academic_year_id, em.academic_year, sm.academic_year) = ?`);
+      queryParams.push(Number(academicYearId));
+    }
+    if (examId && String(examId).toLowerCase() !== 'all') {
+      whereConditions.push(`er.exam_id = ?`);
+      queryParams.push(Number(examId));
+    }
+    if (classId && String(classId).toLowerCase() !== 'all') {
+      whereConditions.push(`COALESCE(er.class_id, sm.class) = ?`);
+      queryParams.push(Number(classId));
+    }
+    if (sectionId && String(sectionId).toLowerCase() !== 'all') {
+      whereConditions.push(`sm.section = ?`);
+      queryParams.push(Number(sectionId));
+    }
+
+    const normResStatus = String(resultStatus ?? '').trim().toLowerCase();
+    let resultStatusLabel = 'All';
+    if (normResStatus === '1' || normResStatus === 'pass') {
+      whereConditions.push(`er.result_status = 1`);
+      resultStatusLabel = 'Pass';
+    } else if (normResStatus === '2' || normResStatus === 'fail') {
+      whereConditions.push(`er.result_status = 2`);
+      resultStatusLabel = 'Fail';
+    } else if (normResStatus === '0' || normResStatus === 'pending') {
+      whereConditions.push(`er.result_status = 0`);
+      resultStatusLabel = 'Pending';
+    }
+
+    const cleanSearch = String(search || '').trim();
+    if (cleanSearch) {
+      const sp = `%${cleanSearch}%`;
+      whereConditions.push(
+        `(sm.first_name LIKE ? OR sm.last_name LIKE ? OR CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, '')) LIKE ? OR sm.admission_number LIKE ? OR sm.roll_number LIKE ? OR em.exam LIKE ? OR er.grade_name LIKE ?)`
+      );
+      queryParams.push(sp, sp, sp, sp, sp, sp, sp);
+    }
+
+    const joinsClause = `
+      FROM exam_result er
+      INNER JOIN student_master sm ON er.student_id = sm.id
+      LEFT JOIN exam_master em ON er.exam_id = em.id
+      LEFT JOIN class_master cm ON COALESCE(er.class_id, sm.class) = cm.id
+      LEFT JOIN section_master sec ON sm.section = sec.id
+      LEFT JOIN academic_year_master ay ON COALESCE(er.academic_year_id, em.academic_year, sm.academic_year) = ay.id
+    `;
+    const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+
+    const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 10));
+    const safeOffset = Math.max(0, Number(offset) || 0);
+
+    const [statsRows] = await pool.query(
+      `SELECT
+         COUNT(DISTINCT er.id) AS total_appeared,
+         SUM(CASE WHEN er.result_status = 1 THEN 1 ELSE 0 END) AS passed_count,
+         SUM(CASE WHEN er.result_status = 2 THEN 1 ELSE 0 END) AS failed_count,
+         SUM(CASE WHEN er.result_status = 0 OR er.result_status IS NULL THEN 1 ELSE 0 END) AS pending_count,
+         COALESCE(AVG(er.percentage), 0) AS avg_percentage,
+         COALESCE(MAX(er.percentage), 0) AS highest_percentage,
+         COALESCE(MIN(er.percentage), 0) AS lowest_percentage
+       ${joinsClause}
+       ${whereClause}`,
+      queryParams
+    );
+
+    const st = statsRows[0] || {};
+    const total = Number(st.total_appeared || 0);
+    const passedCount = Number(st.passed_count || 0);
+    const failedCount = Number(st.failed_count || 0);
+    const pendingCount = Number(st.pending_count || 0);
+    const evaluatedCount = passedCount + failedCount;
+    const passPercentage =
+      evaluatedCount > 0 ? Number(((passedCount / evaluatedCount) * 100).toFixed(1)) : 0;
+
+    const [rows] = await pool.query(
+      `SELECT
+         er.id,
+         er.student_id,
+         er.exam_id,
+         em.exam AS exam_name,
+         er.academic_year_id,
+         ay.academic_year,
+         sm.admission_number,
+         sm.roll_number,
+         TRIM(CONCAT(COALESCE(sm.first_name, ''), ' ', COALESCE(sm.last_name, ''))) AS student_name,
+         sm.picture AS student_picture,
+         sm.status AS student_status,
+         cm.class_name,
+         sec.section_name,
+         er.total_marks,
+         er.max_marks,
+         er.percentage,
+         er.grade_name,
+         er.result_status,
+         er.is_marksheet_generated,
+         er.created_on
+       ${joinsClause}
+       ${whereClause}
+       ORDER BY er.percentage DESC, er.total_marks DESC, sm.first_name ASC
+       LIMIT ? OFFSET ?`,
+      [...queryParams, safeLimit, safeOffset]
+    );
+
+    const records = (rows || []).map((r, idx) => {
+      const code = Number(r.result_status);
+      const resultLabel = code === 1 ? 'Pass' : code === 2 ? 'Fail' : 'Pending';
+      return {
+        id: r.id,
+        rank: safeOffset + idx + 1,
+        student_id: r.student_id,
+        exam_id: r.exam_id,
+        exam_name: r.exam_name || '—',
+        academic_year: r.academic_year || '—',
+        admission_number: r.admission_number || '',
+        roll_number: r.roll_number || '',
+        student_name: r.student_name || 'Unknown Student',
+        student_picture: r.student_picture || null,
+        student_status: Number(r.student_status),
+        class_name: r.class_name || '',
+        section_name: r.section_name || '',
+        total_marks: Number(r.total_marks || 0),
+        max_marks: Number(r.max_marks || 0),
+        percentage: Number(r.percentage || 0),
+        grade_name: r.grade_name || '—',
+        result_status: code,
+        result_label: resultLabel,
+        is_marksheet_generated: Number(r.is_marksheet_generated) === 1,
+      };
+    });
+
+    return {
+      records,
+      total,
+      summary: {
+        totalAppeared: total,
+        passedCount,
+        failedCount,
+        pendingCount,
+        passPercentage,
+        averagePercentage: Number(Number(st.avg_percentage || 0).toFixed(2)),
+        highestPercentage: Number(Number(st.highest_percentage || 0).toFixed(2)),
+        lowestPercentage: Number(Number(st.lowest_percentage || 0).toFixed(2)),
+        resultStatusLabel,
+      },
+    };
+  }
+
+  /**
+   * Fetches Payroll & Salary Payout Report across Staff (1), Teachers (2), and Drivers (3)
+   */
+  static async getPayrollReport(
+    schoolId,
+    {
+      salaryMonth = '',
+      fromDate = '',
+      toDate = '',
+      userType = '',
+      paymentStatus = '',
+      search = '',
+      branchId = null,
+      limit = 10,
+      offset = 0,
+    } = {}
+  ) {
+    const numSchoolId = Number(schoolId);
+    const numBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+
+    const whereConditions = [`es.school_id = ?`];
+    const queryParams = [numSchoolId];
+
+    if (numBranchId) {
+      whereConditions.push(
+        `(COALESCE(es.branch_id, CASE WHEN es.user_type = 2 THEN t.branch_id WHEN es.user_type = 3 THEN op.branch_id ELSE u.branch_id END) = ?)`
+      );
+      queryParams.push(numBranchId);
+    }
+
+    const cleanMonth = String(salaryMonth || '').trim();
+    if (/^\d{4}-\d{2}$/.test(cleanMonth)) {
+      whereConditions.push(`LEFT(es.payment_date, 7) = ?`);
+      queryParams.push(cleanMonth);
+    }
+    if (fromDate) {
+      whereConditions.push(`es.payment_date >= ?`);
+      queryParams.push(fromDate);
+    }
+    if (toDate) {
+      whereConditions.push(`es.payment_date <= ?`);
+      queryParams.push(toDate);
+    }
+
+    const normUserType = String(userType ?? '').trim().toLowerCase();
+    if (normUserType === '1' || normUserType === 'staff') {
+      whereConditions.push(`es.user_type = 1`);
+    } else if (normUserType === '2' || normUserType === 'teacher') {
+      whereConditions.push(`es.user_type = 2`);
+    } else if (normUserType === '3' || normUserType === 'driver') {
+      whereConditions.push(`es.user_type = 3`);
+    }
+
+    const normPayStatus = String(paymentStatus ?? '').trim().toLowerCase();
+    if (normPayStatus === '1' || normPayStatus === 'paid') {
+      whereConditions.push(`es.payment_status = 1`);
+    } else if (normPayStatus === '2' || normPayStatus === 'pending') {
+      whereConditions.push(`es.payment_status = 2`);
+    } else if (normPayStatus === '3' || normPayStatus === 'failed') {
+      whereConditions.push(`es.payment_status = 3`);
+    }
+
+    const cleanSearch = String(search || '').trim();
+    if (cleanSearch) {
+      const sp = `%${cleanSearch}%`;
+      whereConditions.push(
+        `(es.transaction_id LIKE ? OR u.first_name LIKE ? OR u.last_name LIKE ? OR CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, '')) LIKE ? OR t.first_name LIKE ? OR t.last_name LIKE ? OR CONCAT(COALESCE(t.first_name, ''), ' ', COALESCE(t.last_name, '')) LIKE ? OR t.teacher_id LIKE ? OR op.first_name LIKE ? OR op.last_name LIKE ? OR CONCAT(COALESCE(op.first_name, ''), ' ', COALESCE(op.last_name, '')) LIKE ?)`
+      );
+      queryParams.push(sp, sp, sp, sp, sp, sp, sp, sp, sp, sp, sp);
+    }
+
+    const joinsClause = `
+      FROM employee_salary es
+      LEFT JOIN user_master u ON es.user_type = 1 AND es.employee_id = u.id
+      LEFT JOIN role_master r ON u.role = r.id
+      LEFT JOIN teacher_master t ON es.user_type = 2 AND es.employee_id = t.id
+      LEFT JOIN operator_master op ON es.user_type = 3 AND es.employee_id = op.id
+      LEFT JOIN branch_master br ON COALESCE(es.branch_id, CASE WHEN es.user_type = 2 THEN t.branch_id WHEN es.user_type = 3 THEN op.branch_id ELSE u.branch_id END) = br.id
+    `;
+    const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+
+    const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 10));
+    const safeOffset = Math.max(0, Number(offset) || 0);
+
+    const [statsRows] = await pool.query(
+      `SELECT
+         COUNT(DISTINCT es.id) AS total_records,
+         COALESCE(SUM(es.basic_salary), 0) AS total_basic_salary,
+         COALESCE(SUM(es.total_deductions), 0) AS total_deductions,
+         COALESCE(SUM(es.net_salary), 0) AS total_net_salary,
+         SUM(CASE WHEN es.payment_status = 1 THEN 1 ELSE 0 END) AS paid_count,
+         SUM(CASE WHEN es.payment_status = 2 THEN 1 ELSE 0 END) AS pending_count,
+         SUM(CASE WHEN es.payment_status = 3 THEN 1 ELSE 0 END) AS failed_count
+       ${joinsClause}
+       ${whereClause}`,
+      queryParams
+    );
+
+    const st = statsRows[0] || {};
+    const total = Number(st.total_records || 0);
+
+    const [rows] = await pool.query(
+      `SELECT
+         es.id,
+         es.user_type,
+         es.employee_id,
+         CASE
+           WHEN es.user_type = 2 THEN 'Teacher'
+           WHEN es.user_type = 3 THEN 'Driver'
+           ELSE 'Staff'
+         END AS employee_type,
+         CASE
+           WHEN es.user_type = 2 THEN 'Teacher'
+           WHEN es.user_type = 3 THEN 'Transport Operator'
+           ELSE COALESCE(r.role_name, 'Staff')
+         END AS role_name,
+         CASE
+           WHEN es.user_type = 2 THEN COALESCE(NULLIF(t.teacher_id, ''), CAST(t.id AS CHAR))
+           WHEN es.user_type = 3 THEN CAST(op.id AS CHAR)
+           ELSE CAST(u.id AS CHAR)
+         END AS employee_code,
+         CASE
+           WHEN es.user_type = 2 THEN TRIM(CONCAT(COALESCE(t.first_name, ''), ' ', COALESCE(t.last_name, '')))
+           WHEN es.user_type = 3 THEN TRIM(CONCAT(COALESCE(op.first_name, ''), ' ', COALESCE(op.last_name, '')))
+           ELSE TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, '')))
+         END AS employee_name,
+         CASE
+           WHEN es.user_type = 2 THEN COALESCE(t.primary_contact_number, '')
+           WHEN es.user_type = 3 THEN COALESCE(op.phone, '')
+           ELSE COALESCE(u.phone, '')
+         END AS phone,
+         CASE
+           WHEN es.user_type = 2 THEN COALESCE(t.email_address, '')
+           WHEN es.user_type = 3 THEN COALESCE(op.email, '')
+           ELSE COALESCE(u.email, '')
+         END AS email,
+         br.branch_name,
+         es.basic_salary,
+         es.total_deductions,
+         es.net_salary,
+         es.payment_date,
+         es.transaction_id,
+         es.payment_status
+       ${joinsClause}
+       ${whereClause}
+       ORDER BY es.payment_date DESC, es.id DESC
+       LIMIT ? OFFSET ?`,
+      [...queryParams, safeLimit, safeOffset]
+    );
+
+    const records = (rows || []).map((r) => {
+      const code = Number(r.payment_status);
+      const statusLabel = code === 1 ? 'Paid' : code === 2 ? 'Pending' : 'Failed';
+      return {
+        id: r.id,
+        user_type: Number(r.user_type),
+        employee_id: r.employee_id,
+        employee_type: r.employee_type,
+        role_name: r.role_name || r.employee_type,
+        employee_code: r.employee_code || String(r.employee_id || ''),
+        employee_name: r.employee_name || `Employee #${r.employee_id}`,
+        phone: r.phone || '',
+        email: r.email || '',
+        branch_name: r.branch_name || '',
+        basic_salary: Number(r.basic_salary || 0),
+        total_deductions: Number(r.total_deductions || 0),
+        net_salary: Number(r.net_salary || 0),
+        payment_date: r.payment_date || '',
+        transaction_id: r.transaction_id || '',
+        payment_status: code,
+        payment_status_label: statusLabel,
+      };
+    });
+
+    return {
+      records,
+      total,
+      summary: {
+        totalRecords: total,
+        totalBasicSalary: Number(st.total_basic_salary || 0),
+        totalDeductions: Number(st.total_deductions || 0),
+        totalNetSalary: Number(st.total_net_salary || 0),
+        paidCount: Number(st.paid_count || 0),
+        pendingCount: Number(st.pending_count || 0),
+        failedCount: Number(st.failed_count || 0),
+      },
+    };
+  }
 }
 
 module.exports = ReportModel;

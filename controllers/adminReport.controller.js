@@ -245,6 +245,194 @@ class AdminReportController {
       next(error);
     }
   }
+
+  /**
+   * GET/POST /api/v1/admin/reports/fee-report
+   * Returns Fee Collection, Invoices & Defaulters Report with summary KPIs
+   */
+  static async getFeeReport(req, res, next) {
+    try {
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const paramsSrc = { ...req.query, ...req.body };
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (paramsSrc.branch_id || paramsSrc.branchId || null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
+      const offset = (page - 1) * limit;
+
+      const result = await ReportModel.getFeeReport(schoolId, {
+        view: paramsSrc.view || 'invoices',
+        academicYearId: paramsSrc.academicYearId || paramsSrc.academic_year_id || '',
+        classId: paramsSrc.classId || paramsSrc.class_id || '',
+        sectionId: paramsSrc.sectionId || paramsSrc.section_id || '',
+        status: paramsSrc.status || '',
+        paymentMethod: paramsSrc.paymentMethod || paramsSrc.payment_method || '',
+        fromDate: paramsSrc.fromDate || paramsSrc.from_date || '',
+        toDate: paramsSrc.toDate || paramsSrc.to_date || '',
+        search: paramsSrc.search || '',
+        branchId,
+        limit,
+        offset,
+      });
+
+      return ApiResponse.success(res, 'Fee report fetched successfully.', {
+        view: result.view,
+        records: result.records,
+        paymentMethods: result.paymentMethods,
+        summary: result.summary,
+        pagination: {
+          total: result.total,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(result.total / limit)),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET /api/v1/admin/reports/exam-report/options
+   * Returns dropdown options (academic years, exams, classes, sections) for Exam Report
+   */
+  static async getExamReportOptions(req, res, next) {
+    try {
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (req.query.branch_id || req.query.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const options = await ReportModel.getExamReportOptions(schoolId, branchId);
+      return ApiResponse.success(res, 'Exam report filter options fetched successfully.', options);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET/POST /api/v1/admin/reports/exam-report
+   * Returns Exam Result & Analytics Report with summary KPIs
+   */
+  static async getExamReport(req, res, next) {
+    try {
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const paramsSrc = { ...req.query, ...req.body };
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (paramsSrc.branch_id || paramsSrc.branchId || null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
+      const offset = (page - 1) * limit;
+
+      const result = await ReportModel.getExamReport(schoolId, {
+        academicYearId: paramsSrc.academicYearId || paramsSrc.academic_year_id || '',
+        examId: paramsSrc.examId || paramsSrc.exam_id || '',
+        classId: paramsSrc.classId || paramsSrc.class_id || '',
+        sectionId: paramsSrc.sectionId || paramsSrc.section_id || '',
+        resultStatus: paramsSrc.resultStatus ?? paramsSrc.result_status ?? '',
+        search: paramsSrc.search || '',
+        branchId,
+        limit,
+        offset,
+      });
+
+      return ApiResponse.success(res, 'Exam report fetched successfully.', {
+        records: result.records,
+        summary: result.summary,
+        pagination: {
+          total: result.total,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(result.total / limit)),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * GET/POST /api/v1/admin/reports/payroll-report
+   * Returns Payroll & Salary Payout Report with summary KPIs
+   */
+  static async getPayrollReport(req, res, next) {
+    try {
+      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const paramsSrc = { ...req.query, ...req.body };
+      const rawBranch =
+        req.branchId !== undefined
+          ? req.branchId
+          : (paramsSrc.branch_id || paramsSrc.branchId || null);
+      const branchId =
+        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
+          ? Number(rawBranch) || null
+          : null;
+
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
+      const offset = (page - 1) * limit;
+
+      const result = await ReportModel.getPayrollReport(schoolId, {
+        salaryMonth: paramsSrc.salaryMonth || paramsSrc.salary_month || '',
+        fromDate: paramsSrc.fromDate || paramsSrc.from_date || '',
+        toDate: paramsSrc.toDate || paramsSrc.to_date || '',
+        userType: paramsSrc.userType ?? paramsSrc.user_type ?? '',
+        paymentStatus: paramsSrc.paymentStatus ?? paramsSrc.payment_status ?? '',
+        search: paramsSrc.search || '',
+        branchId,
+        limit,
+        offset,
+      });
+
+      return ApiResponse.success(res, 'Payroll report fetched successfully.', {
+        records: result.records,
+        summary: result.summary,
+        pagination: {
+          total: result.total,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(result.total / limit)),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
 }
 
 module.exports = AdminReportController;
