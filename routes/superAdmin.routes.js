@@ -17,6 +17,9 @@ router.get('/branches', SuperAdminController.getBranches);
 // GET /v1/admin/super-admin/branches/:id (branch drill-down details)
 router.get('/branches/:id', SuperAdminController.getBranchById);
 
+// GET /v1/admin/super-admin/branches/:id/teachers (paginated assigned faculty list)
+router.get('/branches/:id/teachers', SuperAdminController.getBranchTeachers);
+
 // GET /v1/admin/super-admin/storage (storage analysis)
 router.get('/storage', SuperAdminController.getStorage);
 

@@ -56,16 +56,51 @@ class SuperAdminController {
       }
 
       const branchId = req.params.id;
-      if (!branchId) {
-        return ApiResponse.error(res, 'Branch ID parameter is required.', null, 400);
+      if (!branchId || !Number.isInteger(Number(branchId)) || Number(branchId) <= 0) {
+        return ApiResponse.error(res, 'Valid Branch ID parameter is required.', null, 400);
       }
 
-      const details = await SuperAdminModel.getBranchDetails(schoolId, branchId);
+      const teachersPage = req.query.teachersPage ?? req.query.page ?? 1;
+      const teachersLimit = req.query.teachersLimit ?? req.query.limit ?? 10;
+
+      const details = await SuperAdminModel.getBranchDetails(schoolId, branchId, {
+        teachersPage,
+        teachersLimit,
+      });
       if (!details) {
         return ApiResponse.error(res, 'Branch not found or access denied.', null, 404);
       }
 
       return ApiResponse.success(res, 'Branch details retrieved successfully.', details);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Get Paginated Faculty Members Assigned to a Branch
+   */
+  static async getBranchTeachers(req, res, next) {
+    try {
+      const schoolId = req.user?.schoolId || req.user?.school_id;
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const branchId = req.params.id;
+      if (!branchId || !Number.isInteger(Number(branchId)) || Number(branchId) <= 0) {
+        return ApiResponse.error(res, 'Valid Branch ID parameter is required.', null, 400);
+      }
+
+      const page = req.query.page ?? 1;
+      const limit = req.query.limit ?? 10;
+
+      const result = await SuperAdminModel.getBranchTeachers(schoolId, branchId, { page, limit });
+      if (!result) {
+        return ApiResponse.error(res, 'Branch not found or access denied.', null, 404);
+      }
+
+      return ApiResponse.success(res, 'Branch faculty members retrieved successfully.', result);
     } catch (error) {
       next(error);
     }

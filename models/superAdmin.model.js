@@ -591,9 +591,76 @@ class SuperAdminModel {
   }
 
   /**
+   * Get paginated faculty (teachers) assigned to a specific branch
+   */
+  static async getBranchTeachers(schoolId, branchId, { page = 1, limit = 10, skipBranchCheck = false } = {}) {
+    const parsedSchoolId = Number(schoolId);
+    const parsedBranchId = Number(branchId);
+
+    if (!parsedSchoolId || !parsedBranchId) {
+      throw new Error('Valid schoolId and branchId are required.');
+    }
+
+    if (!skipBranchCheck) {
+      const [branches] = await pool.query(
+        `SELECT id
+         FROM branch_master
+         WHERE id = ? AND school_id = ? AND status IN (1, 2)
+         LIMIT 1`,
+        [parsedBranchId, parsedSchoolId]
+      );
+
+      if (branches.length === 0) {
+        return null;
+      }
+    }
+
+    const requestedPage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(*) AS total
+       FROM teacher_master
+       WHERE school_id = ? AND branch_id = ? AND status != 4`,
+      [parsedSchoolId, parsedBranchId]
+    );
+
+    const total = Number(countRows[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const offset = (safePage - 1) * safeLimit;
+
+    const [teachers] = await pool.query(
+      `SELECT id, first_name, last_name, email_address AS email, primary_contact_number AS phone, picture, status, qualification
+       FROM teacher_master
+       WHERE school_id = ? AND branch_id = ? AND status != 4
+       ORDER BY id ASC
+       LIMIT ? OFFSET ?`,
+      [parsedSchoolId, parsedBranchId, safeLimit, offset]
+    );
+
+    return {
+      teachers: teachers.map((t) => ({
+        id: t.id,
+        name: `${t.first_name} ${t.last_name || ''}`.trim(),
+        email: t.email,
+        phone: t.phone,
+        qualification: t.qualification,
+        status: t.status === 1 ? 'Active' : 'Inactive',
+      })),
+      pagination: {
+        page: safePage,
+        limit: safeLimit,
+        total,
+        totalPages,
+      },
+    };
+  }
+
+  /**
    * Get Single Branch Drill-Down Details
    */
-  static async getBranchDetails(schoolId, branchId) {
+  static async getBranchDetails(schoolId, branchId, { teachersPage = 1, teachersLimit = 10 } = {}) {
     const parsedSchoolId = Number(schoolId);
     const parsedBranchId = Number(branchId);
 
@@ -725,13 +792,11 @@ class SuperAdminModel {
       [parsedSchoolId, parsedBranchId]
     );
 
-    const [teachers] = await pool.query(
-      `SELECT id, first_name, last_name, email_address AS email, primary_contact_number AS phone, picture, status, qualification 
-       FROM teacher_master 
-       WHERE school_id = ? AND branch_id = ? AND status != 4 
-       ORDER BY id ASC LIMIT 10`,
-      [parsedSchoolId, parsedBranchId]
-    );
+    const teachersResult = await SuperAdminModel.getBranchTeachers(parsedSchoolId, parsedBranchId, {
+      page: teachersPage,
+      limit: teachersLimit,
+      skipBranchCheck: true,
+    });
 
     return {
       overview: {
@@ -799,14 +864,8 @@ class SuperAdminModel {
         documentsCount: storageInfo.documentsCount,
       },
       staff: {
-        teachers: teachers.map((t) => ({
-          id: t.id,
-          name: `${t.first_name} ${t.last_name || ''}`.trim(),
-          email: t.email,
-          phone: t.phone,
-          qualification: t.qualification,
-          status: t.status === 1 ? 'Active' : 'Inactive',
-        })),
+        teachers: teachersResult.teachers,
+        teachersPagination: teachersResult.pagination,
         users: staffUsers.map((u) => ({
           id: u.id,
           name: `${u.first_name} ${u.last_name || ''}`.trim(),
