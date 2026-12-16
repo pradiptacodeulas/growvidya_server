@@ -586,7 +586,7 @@ class AdminFeesModel {
   }
 
   static async togglePublishStructure(id, schoolId, targetStatus = null, branchId = null) {
-    let checkQuery = `SELECT id, name, is_published, class_id, academic_year_id, branch_id, allow_partial_payment 
+    let checkQuery = `SELECT id, name, is_published, class_id, section_id, academic_year_id, branch_id, allow_partial_payment 
        FROM fee_structures 
        WHERE id = ? AND school_id = ? AND status != 4`;
     const checkParams = [id, schoolId];
@@ -660,6 +660,26 @@ class AdminFeesModel {
           if (current.branch_id) {
             studentQuery += ` AND sm.branch_id = ?`;
             studentQueryParams.push(Number(current.branch_id));
+          }
+
+          if (current.section_id && String(current.section_id).trim()) {
+            const sectionTokens = String(current.section_id)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const numericSectionIds = sectionTokens.filter((s) => /^\d+$/.test(s)).map(Number);
+            if (numericSectionIds.length > 0) {
+              studentQuery += ` AND sm.section IN (?)`;
+              studentQueryParams.push(numericSectionIds);
+            } else if (sectionTokens.length > 0) {
+              studentQuery += ` AND sm.section IN (SELECT id FROM section_master WHERE school_id = ? AND section_name IN (?) AND status != 4)`;
+              studentQueryParams.push(schoolId, sectionTokens);
+            }
+          }
+
+          if (effectiveAcademicYearId) {
+            studentQuery += ` AND (sm.academic_year = ? OR sm.academic_year IS NULL)`;
+            studentQueryParams.push(Number(effectiveAcademicYearId));
           }
 
           const [students] = await pool.query(studentQuery, studentQueryParams);
@@ -911,6 +931,178 @@ class AdminFeesModel {
     return result.affectedRows > 0;
   }
 
+  /**
+   * Automatically allocates all matching active, published fee structures to a single student
+   * (used on student creation, class/section/academic-year update, and student promotion).
+   * Idempotent: skips already-allocated structures and respects explicit removals (status = 4).
+   */
+  static async autoAllocateStructuresForStudent({
+    schoolId,
+    branchId = null,
+    studentId,
+    classId,
+    sectionId = null,
+    academicYearId = null,
+    connection = null,
+  }) {
+    const sId = Number(schoolId);
+    const stId = Number(studentId);
+    const cleanClassId = classId !== null && classId !== undefined ? String(classId).trim() : '';
+    if (!sId || !stId || !cleanClassId) {
+      return { allocatedCount: 0 };
+    }
+
+    const db = connection || pool;
+    const resolvedBranchId =
+      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
+        ? Number(branchId) || null
+        : null;
+
+    let effectiveAcademicYearId =
+      academicYearId !== null && academicYearId !== undefined && academicYearId !== ''
+        ? Number(academicYearId) || null
+        : null;
+
+    if (!effectiveAcademicYearId) {
+      const [yearRows] = await db.query(
+        `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 ORDER BY id DESC LIMIT 1`,
+        [sId]
+      );
+      effectiveAcademicYearId = yearRows?.[0]?.id ? Number(yearRows[0].id) : null;
+    }
+
+    // Look up class & section names for legacy name-based matching fallback
+    let classNameLower = '';
+    if (/^\d+$/.test(cleanClassId)) {
+      const [clsRows] = await db.query(
+        `SELECT class_name FROM class_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        [Number(cleanClassId), sId]
+      );
+      classNameLower = String(clsRows?.[0]?.class_name || '').trim().toLowerCase();
+    } else {
+      classNameLower = cleanClassId.toLowerCase();
+    }
+
+    const cleanSectionId = sectionId !== null && sectionId !== undefined ? String(sectionId).trim() : '';
+    let sectionNameLower = '';
+    if (cleanSectionId && /^\d+$/.test(cleanSectionId)) {
+      const [secRows] = await db.query(
+        `SELECT section_name FROM section_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        [Number(cleanSectionId), sId]
+      );
+      sectionNameLower = String(secRows?.[0]?.section_name || '').trim().toLowerCase();
+    } else if (cleanSectionId) {
+      sectionNameLower = cleanSectionId.toLowerCase();
+    }
+
+    let structSql = `
+      SELECT id, branch_id, class_id, section_id, academic_year_id, allow_partial_payment
+      FROM fee_structures
+      WHERE school_id = ?
+        AND status = 1
+        AND is_published = 1
+    `;
+    const structParams = [sId];
+
+    if (resolvedBranchId) {
+      structSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      structParams.push(resolvedBranchId);
+    }
+
+    if (effectiveAcademicYearId) {
+      structSql += ` AND (academic_year_id = ? OR academic_year_id IS NULL)`;
+      structParams.push(effectiveAcademicYearId);
+    }
+
+    const [structures] = await db.query(structSql, structParams);
+    if (!structures || structures.length === 0) {
+      return { allocatedCount: 0 };
+    }
+
+    const matchingStructures = structures.filter((fs) => {
+      const classTokens = String(fs.class_id || '')
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (classTokens.length === 0) return false;
+
+      const classMatches = classTokens.some((tok) => {
+        if (tok === cleanClassId) return true;
+        if (classNameLower && tok.toLowerCase() === classNameLower) return true;
+        return false;
+      });
+      if (!classMatches) return false;
+
+      const sectionTokens = String(fs.section_id || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (sectionTokens.length > 0) {
+        if (!cleanSectionId) return false;
+        const sectionMatches = sectionTokens.some((tok) => {
+          if (tok === cleanSectionId) return true;
+          if (sectionNameLower && tok.toLowerCase() === sectionNameLower) return true;
+          return false;
+        });
+        if (!sectionMatches) return false;
+      }
+
+      return true;
+    });
+
+    if (matchingStructures.length === 0) {
+      return { allocatedCount: 0 };
+    }
+
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+    let allocatedCount = 0;
+
+    for (const fs of matchingStructures) {
+      const targetYearId = fs.academic_year_id ? Number(fs.academic_year_id) : effectiveAcademicYearId;
+
+      let existsSql = `
+        SELECT id
+        FROM student_fee_allocations
+        WHERE school_id = ?
+          AND student_id = ?
+          AND fee_structure_id = ?
+      `;
+      const existsParams = [sId, stId, fs.id];
+      if (targetYearId) {
+        existsSql += ` AND (academic_year_id = ? OR academic_year_id IS NULL)`;
+        existsParams.push(targetYearId);
+      }
+      existsSql += ` LIMIT 1`;
+
+      const [existing] = await db.query(existsSql, existsParams);
+      if (existing && existing.length > 0) {
+        continue;
+      }
+
+      const allocBranchId = resolvedBranchId || (fs.branch_id ? Number(fs.branch_id) : null);
+      await db.query(
+        `INSERT INTO student_fee_allocations (
+           school_id, branch_id, student_id, fee_structure_id, academic_year_id,
+           assigned_date, status, allow_partial_payment, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        [
+          sId,
+          allocBranchId,
+          stId,
+          fs.id,
+          targetYearId,
+          todayStr,
+          this.isPartialPaymentAllowed(fs.allow_partial_payment),
+          now,
+        ]
+      );
+      allocatedCount += 1;
+    }
+
+    return { allocatedCount };
+  }
+
   // =========================================================
   // 4. FEE INVOICES & GENERATION
   // =========================================================
@@ -953,9 +1145,9 @@ class AdminFeesModel {
       whereClause += ` AND fi.fee_structure_id = ?`;
       params.push(structureId);
     }
-    if (academicYearId) {
-      whereClause += ` AND fi.academic_year_id = ?`;
-      params.push(academicYearId);
+    if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
+      whereClause += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      params.push(Number(academicYearId));
     }
     if (studentId) {
       whereClause += ` AND (
@@ -1523,11 +1715,43 @@ class AdminFeesModel {
 
       const [rawTargetStudents] = await connection.query(studentQuery, studentParams);
       const seenStudentIds = new Set();
-      const targetStudents = rawTargetStudents.filter((st) => {
+      let targetStudents = rawTargetStudents.filter((st) => {
         if (!st?.id || seenStudentIds.has(st.id)) return false;
         seenStudentIds.add(st.id);
         return true;
       });
+
+      // Respect explicit exemptions: exclude students whose allocation for this structure was removed (status = 4)
+      // unless they also have an active (status = 1) allocation row for the same structure/year.
+      if (targetStudents.length > 0) {
+        const candidateIds = targetStudents.map((st) => st.id);
+        let exemptSql = `
+          SELECT student_id,
+                 MAX(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS has_active,
+                 MAX(CASE WHEN status = 4 THEN 1 ELSE 0 END) AS has_removed
+          FROM student_fee_allocations
+          WHERE school_id = ?
+            AND fee_structure_id = ?
+            AND student_id IN (?)
+        `;
+        const exemptParams = [schoolId, feeStructureId, candidateIds];
+        if (targetYear && /^\d+$/.test(String(targetYear).trim())) {
+          exemptSql += ` AND (academic_year_id = ? OR academic_year_id IS NULL)`;
+          exemptParams.push(Number(targetYear));
+        }
+        exemptSql += ` GROUP BY student_id`;
+
+        const [allocStatusRows] = await connection.query(exemptSql, exemptParams);
+        const exemptedIds = new Set(
+          (allocStatusRows || [])
+            .filter((r) => Number(r.has_removed) === 1 && Number(r.has_active) === 0)
+            .map((r) => Number(r.student_id))
+        );
+        if (exemptedIds.size > 0) {
+          targetStudents = targetStudents.filter((st) => !exemptedIds.has(Number(st.id)));
+        }
+      }
+
       if (targetStudents.length === 0) {
         throw new Error('No eligible students found in the selected class to generate invoices.');
       }
@@ -1677,12 +1901,21 @@ class AdminFeesModel {
   // 5. FEE PAYMENTS & COLLECTION STATS
   // =========================================================
 
-  static async getCollectionStats(schoolId, branchId = null) {
+  static async getCollectionStats(schoolId, branchId = null, academicYearId = null) {
+    const normalizedBranchId =
+      branchId && String(branchId).toLowerCase() !== 'all' ? Number(branchId) : null;
+    const normalizedAcademicYearId =
+      academicYearId && String(academicYearId).toLowerCase() !== 'all' ? Number(academicYearId) : null;
+
     let paymentWhere = `WHERE fp.school_id = ?`;
     const payParams = [schoolId];
-    if (branchId) {
+    if (normalizedBranchId) {
       paymentWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      payParams.push(Number(branchId), Number(branchId));
+      payParams.push(normalizedBranchId, normalizedBranchId);
+    }
+    if (normalizedAcademicYearId) {
+      paymentWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      payParams.push(normalizedAcademicYearId);
     }
 
     // Total collected
@@ -1690,15 +1923,20 @@ class AdminFeesModel {
       `SELECT COALESCE(SUM(fp.amount_paid), 0) AS total_collected 
        FROM fee_payments fp 
        LEFT JOIN student_master sm ON sm.id = fp.student_id 
+       LEFT JOIN fee_invoices fi ON fi.id = fp.invoice_id 
        ${paymentWhere}`,
       payParams
     );
 
-    let invWhere = `WHERE fi.school_id = ?`;
+    let invWhere = `WHERE fi.school_id = ? AND fi.status != '4'`;
     const invParams = [schoolId];
-    if (branchId) {
+    if (normalizedBranchId) {
       invWhere += ` AND (fi.branch_id = ? OR sm.branch_id = ?)`;
-      invParams.push(Number(branchId), Number(branchId));
+      invParams.push(normalizedBranchId, normalizedBranchId);
+    }
+    if (normalizedAcademicYearId) {
+      invWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      invParams.push(normalizedAcademicYearId);
     }
 
     // Total invoiced & pending dues
@@ -1720,14 +1958,19 @@ class AdminFeesModel {
     // Today's collection
     const todayParams = [schoolId];
     let todayWhere = `WHERE fp.school_id = ? AND DATE(fp.payment_date) = CURDATE()`;
-    if (branchId) {
+    if (normalizedBranchId) {
       todayWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      todayParams.push(Number(branchId), Number(branchId));
+      todayParams.push(normalizedBranchId, normalizedBranchId);
+    }
+    if (normalizedAcademicYearId) {
+      todayWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      todayParams.push(normalizedAcademicYearId);
     }
     const [todayRes] = await pool.query(
       `SELECT COALESCE(SUM(fp.amount_paid), 0) AS today_collected 
        FROM fee_payments fp 
        LEFT JOIN student_master sm ON sm.id = fp.student_id 
+       LEFT JOIN fee_invoices fi ON fi.id = fp.invoice_id 
        ${todayWhere}`,
       todayParams
     );
@@ -1737,14 +1980,19 @@ class AdminFeesModel {
     let monthWhere = `WHERE fp.school_id = ? 
        AND MONTH(fp.payment_date) = MONTH(CURDATE()) 
        AND YEAR(fp.payment_date) = YEAR(CURDATE())`;
-    if (branchId) {
+    if (normalizedBranchId) {
       monthWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      monthParams.push(Number(branchId), Number(branchId));
+      monthParams.push(normalizedBranchId, normalizedBranchId);
+    }
+    if (normalizedAcademicYearId) {
+      monthWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      monthParams.push(normalizedAcademicYearId);
     }
     const [monthRes] = await pool.query(
       `SELECT COALESCE(SUM(fp.amount_paid), 0) AS month_collected 
        FROM fee_payments fp 
        LEFT JOIN student_master sm ON sm.id = fp.student_id 
+       LEFT JOIN fee_invoices fi ON fi.id = fp.invoice_id 
        ${monthWhere}`,
       monthParams
     );
@@ -1759,7 +2007,12 @@ class AdminFeesModel {
     };
   }
 
-  static async getAllPayments({ schoolId, branchId = null, studentId, invoiceId, paymentMethod, status, dateFrom, dateTo, search }) {
+  static async getAllPayments({ schoolId, branchId = null, academicYearId = null, studentId, invoiceId, paymentMethod, status, dateFrom, dateTo, search }) {
+    const normalizedBranchId =
+      branchId && String(branchId).toLowerCase() !== 'all' ? Number(branchId) : null;
+    const normalizedAcademicYearId =
+      academicYearId && String(academicYearId).toLowerCase() !== 'all' ? Number(academicYearId) : null;
+
     let query = `
       SELECT 
         fp.id,
@@ -1767,6 +2020,7 @@ class AdminFeesModel {
         fp.receipt_no,
         fp.school_id,
         COALESCE(fp.branch_id, sm.branch_id) AS branch_id,
+        COALESCE(fi.academic_year_id, sm.academic_year) AS academic_year_id,
         brm.branch_name,
         brm.branch_code,
         fp.student_id,
@@ -1804,9 +2058,13 @@ class AdminFeesModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    if (normalizedBranchId) {
       query += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+      params.push(normalizedBranchId, normalizedBranchId);
+    }
+    if (normalizedAcademicYearId) {
+      query += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
+      params.push(normalizedAcademicYearId);
     }
     if (studentId) {
       query += ` AND fp.student_id = ?`;

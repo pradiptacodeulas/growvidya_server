@@ -533,12 +533,14 @@ class AdminFeesController {
   static async getAllInvoices(req, res, next) {
     try {
       const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
       const {
         class_id,
         section_id,
         structure_id,
         academic_year_id,
+        academicYearId,
         status,
         student_id,
         search,
@@ -546,13 +548,19 @@ class AdminFeesController {
         limit,
       } = req.query;
 
+      const rawAcademicYearId = academic_year_id || academicYearId || null;
+      const resolvedAcademicYearId =
+        rawAcademicYearId && String(rawAcademicYearId).toLowerCase() !== 'all'
+          ? rawAcademicYearId
+          : null;
+
       const result = await AdminFeesModel.getAllInvoices({
         schoolId,
         branchId,
         classId: class_id,
         sectionId: section_id,
         structureId: structure_id,
-        academicYearId: academic_year_id,
+        academicYearId: resolvedAcademicYearId,
         status,
         studentId: student_id,
         search,
@@ -772,8 +780,14 @@ class AdminFeesController {
   static async getCollectionStats(req, res, next) {
     try {
       const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
-      const stats = await AdminFeesModel.getCollectionStats(schoolId, branchId);
+      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
+      const rawAcademicYearId = req.query.academic_year_id || req.query.academicYearId || null;
+      const academicYearId =
+        rawAcademicYearId && String(rawAcademicYearId).toLowerCase() !== 'all'
+          ? rawAcademicYearId
+          : null;
+      const stats = await AdminFeesModel.getCollectionStats(schoolId, branchId, academicYearId);
       return ApiResponse.success(res, 'Collection statistics retrieved successfully.', stats);
     } catch (error) {
       next(error);
@@ -783,12 +797,29 @@ class AdminFeesController {
   static async getAllPayments(req, res, next) {
     try {
       const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
-      const { student_id, invoice_id, payment_method, status, date_from, date_to, search } = req.query;
+      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
+      const {
+        academic_year_id,
+        academicYearId,
+        student_id,
+        invoice_id,
+        payment_method,
+        status,
+        date_from,
+        date_to,
+        search,
+      } = req.query;
+      const rawAcademicYearId = academic_year_id || academicYearId || null;
+      const resolvedAcademicYearId =
+        rawAcademicYearId && String(rawAcademicYearId).toLowerCase() !== 'all'
+          ? rawAcademicYearId
+          : null;
 
       const payments = await AdminFeesModel.getAllPayments({
         schoolId,
         branchId,
+        academicYearId: resolvedAcademicYearId,
         studentId: student_id,
         invoiceId: invoice_id,
         paymentMethod: payment_method,

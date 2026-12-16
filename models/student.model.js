@@ -1903,6 +1903,23 @@ class StudentModel {
     // Sync student addresses
     await StudentModel.syncAddresses(studentId, data.school_id, data, branchId);
 
+    // Auto-allocate matching active published fee structures for newly enrolled active students
+    if (Number(data.status) !== 2 && data.class_id) {
+      try {
+        const AdminFeesModel = require('./adminFees.model');
+        await AdminFeesModel.autoAllocateStructuresForStudent({
+          schoolId: data.school_id,
+          branchId,
+          studentId,
+          classId: data.class_id,
+          sectionId: data.section_id || null,
+          academicYearId: data.academic_year || null,
+        });
+      } catch (feeAllocErr) {
+        console.warn('[StudentModel.create] Auto fee allocation warning:', feeAllocErr.message);
+      }
+    }
+
     return studentId;
   }
 
@@ -1912,11 +1929,12 @@ class StudentModel {
     let oldStudentStatus = null;
     let existingAdmissionDate = null;
     let existingAcademicYear = null;
+    let existingClassId = null;
     let existingSectionId = null;
     let existingAdmissionNumber = null;
     try {
       const [stRow] = await pool.query(
-        'SELECT branch_id, picture, status, admission_date, academic_year, section, admission_number FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
+        'SELECT branch_id, picture, status, admission_date, academic_year, class, section, admission_number FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
         [id, schoolId]
       );
       if (stRow && stRow.length > 0) {
@@ -1927,6 +1945,7 @@ class StudentModel {
         oldStudentStatus = Number(stRow[0].status);
         existingAdmissionDate = stRow[0].admission_date ? String(stRow[0].admission_date).slice(0, 10) : null;
         existingAcademicYear = stRow[0].academic_year || null;
+        existingClassId = stRow[0].class || null;
         existingSectionId = stRow[0].section || null;
         existingAdmissionNumber = stRow[0].admission_number ? String(stRow[0].admission_number).trim() : null;
       }
@@ -2423,6 +2442,28 @@ class StudentModel {
 
     // Update student addresses
     await StudentModel.syncAddresses(id, schoolId, data, studentBranchId);
+
+    // Auto-allocate matching active published fee structures when class, section, academic year, or active status changes
+    const enrollmentChanged =
+      String(existingClassId || '') !== String(data.class_id || '') ||
+      String(existingSectionId || '') !== String(data.section_id || '') ||
+      String(existingAcademicYear || '') !== String(data.academic_year || '') ||
+      oldStudentStatus !== 1;
+    if (targetStatus === 1 && data.class_id && enrollmentChanged) {
+      try {
+        const AdminFeesModel = require('./adminFees.model');
+        await AdminFeesModel.autoAllocateStructuresForStudent({
+          schoolId,
+          branchId: studentBranchId,
+          studentId: id,
+          classId: data.class_id,
+          sectionId: data.section_id || null,
+          academicYearId: data.academic_year || null,
+        });
+      } catch (feeAllocErr) {
+        console.warn('[StudentModel.update] Auto fee allocation warning:', feeAllocErr.message);
+      }
+    }
 
     return true;
   }
@@ -3816,51 +3857,22 @@ class StudentModel {
               console.warn('[Student Promotion lib_members migration warning]:', libPromErr.message);
             }
 
-            // Auto-allocate active fee structures for the target class, academic year, and validated branch_id
+            // Auto-allocate active published fee structures for the target class, section, academic year, and branch
             if (nextClassId && nextAcademicYear) {
               try {
-                let feeStructSql = `
-                  SELECT id, total_amount, branch_id
-                  FROM fee_structures
-                  WHERE school_id = ? AND academic_year_id = ? AND class_id = ? AND status = 1
-                `;
-                const feeStructParams = [schoolId, nextAcademicYear, nextClassId];
-                if (effectiveBranchId) {
-                  feeStructSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-                  feeStructParams.push(effectiveBranchId);
-                }
-                const [structures] = await connection.query(feeStructSql, feeStructParams);
-                for (const fs of structures || []) {
-                  const [existingAlloc] = await connection.query(
-                    `SELECT id FROM student_fee_allocations
-                     WHERE school_id = ? AND student_id = ? AND fee_structure_id = ? AND status != 4
-                     LIMIT 1`,
-                    [schoolId, newStudentId, fs.id]
-                  );
-                  if (!existingAlloc || existingAlloc.length === 0) {
-                    const allocBranchId =
-                      effectiveBranchId ||
-                      (fs.branch_id && validBranchIdSet.has(Number(fs.branch_id))
-                        ? Number(fs.branch_id)
-                        : null);
-                    await connection.query(
-                      `INSERT INTO student_fee_allocations (
-                         school_id, branch_id, student_id, fee_structure_id, academic_year_id,
-                         total_amount, discount_amount, net_payable, status
-                       ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1)`,
-                      [
-                        schoolId,
-                        allocBranchId,
-                        newStudentId,
-                        fs.id,
-                        nextAcademicYear,
-                        Number(fs.total_amount || 0),
-                        Number(fs.total_amount || 0),
-                      ]
-                    );
-                  }
-                }
-              } catch (_) {}
+                const AdminFeesModel = require('./adminFees.model');
+                await AdminFeesModel.autoAllocateStructuresForStudent({
+                  schoolId,
+                  branchId: effectiveBranchId,
+                  studentId: newStudentId,
+                  classId: nextClassId,
+                  sectionId: nextSectionId,
+                  academicYearId: nextAcademicYear,
+                  connection,
+                });
+              } catch (feePromErr) {
+                console.warn('[Student Promotion fee auto-allocation warning]:', feePromErr.message);
+              }
             }
           }
         }
