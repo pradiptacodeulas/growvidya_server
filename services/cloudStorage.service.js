@@ -8,6 +8,7 @@ const {
 } = require('@aws-sdk/client-s3');
 const FileStorageLedgerModel = require('../models/fileStorageLedger.model');
 const StorageQuotaService = require('./storageQuota.service');
+const { compressImageBuffer, isUnsafeExecutable } = require('../utils/imageCompression.util');
 
 class CloudStorageService {
   static _s3Client = null;
@@ -284,7 +285,12 @@ class CloudStorageService {
       throw err;
     }
 
-    const actualSize = Number(sizeBytes) > 0 ? Number(sizeBytes) : buffer.length;
+    if (isUnsafeExecutable({ originalName, mimeType })) {
+      const err = new Error('Unsafe executable or script files are not allowed.');
+      err.statusCode = 400;
+      throw err;
+    }
+
     const cleanFolder = CloudStorageService.sanitizeFolder(folder);
     const lowerFolder = cleanFolder.toLowerCase();
 
@@ -309,7 +315,19 @@ class CloudStorageService {
         : CloudStorageService.classifyCategory(cleanFolder);
     const isCompanyScoped = Boolean(allowPlatformScope || allowSupportTicketScope);
 
-    // Enforce school cloud storage quota before uploading to Backblaze B2
+    // Server-side raster image compression BEFORE storage quota check & B2 upload.
+    // Non-image documents (PDF, DOCX, XLSX, CSV, TXT, etc.) pass through untouched.
+    const processed = await compressImageBuffer({
+      buffer,
+      mimeType,
+      originalName,
+      category,
+    });
+    const finalBuffer = processed.buffer;
+    const finalMimeType = processed.mimeType || mimeType || 'application/octet-stream';
+    const actualSize = finalBuffer.length;
+
+    // Enforce school cloud storage quota before uploading to Backblaze B2 (billed on compressed size)
     if (!skipQuotaCheck && !isCompanyScoped && schoolId && Number(schoolId) > 0) {
       const quota = await StorageQuotaService.checkUploadAllowed(Number(schoolId), actualSize);
       if (!quota.allowed) {
@@ -345,8 +363,8 @@ class CloudStorageService {
       new PutObjectCommand({
         Bucket: bucketName,
         Key: b2Key,
-        Body: buffer,
-        ContentType: mimeType || 'application/octet-stream',
+        Body: finalBuffer,
+        ContentType: finalMimeType,
         ContentLength: actualSize,
       })
     );
@@ -359,7 +377,7 @@ class CloudStorageService {
       filePath,
       b2Key,
       originalName: originalName || savedName,
-      mimeType: mimeType || 'application/octet-stream',
+      mimeType: finalMimeType,
       sizeBytes: actualSize,
       uploadedBy,
       uploaderRole,
@@ -370,7 +388,7 @@ class CloudStorageService {
       saved_name: savedName,
       file_path: filePath,
       b2_key: b2Key,
-      mimetype: mimeType || 'application/octet-stream',
+      mimetype: finalMimeType,
       size: actualSize,
       category,
     };
@@ -410,6 +428,8 @@ class CloudStorageService {
     file.filename = uploaded.saved_name;
     file.filePath = uploaded.file_path;
     file.b2Key = uploaded.b2_key;
+    file.size = uploaded.size;
+    file.mimetype = uploaded.mimetype;
 
     return uploaded;
   }
@@ -434,13 +454,24 @@ class CloudStorageService {
     const base64Payload = matches[2];
     const buffer = Buffer.from(base64Payload, 'base64');
 
-    let ext = '.jpg';
-    if (mimeType.includes('png')) ext = '.png';
+    let ext = '.bin';
+    if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') ext = '.jpg';
+    else if (mimeType.includes('png')) ext = '.png';
     else if (mimeType.includes('webp')) ext = '.webp';
     else if (mimeType.includes('gif')) ext = '.gif';
     else if (mimeType.includes('svg')) ext = '.svg';
     else if (mimeType.includes('pdf')) ext = '.pdf';
-    else if (mimeType.includes('msword') || mimeType.includes('wordprocessingml')) ext = '.docx';
+    else if (mimeType.includes('wordprocessingml')) ext = '.docx';
+    else if (mimeType.includes('msword')) ext = '.doc';
+    else if (mimeType.includes('spreadsheetml')) ext = '.xlsx';
+    else if (mimeType.includes('ms-excel')) ext = '.xls';
+    else if (mimeType.includes('presentationml')) ext = '.pptx';
+    else if (mimeType.includes('ms-powerpoint')) ext = '.ppt';
+    else if (mimeType === 'text/csv') ext = '.csv';
+    else if (mimeType === 'text/plain') ext = '.txt';
+    else if (mimeType === 'application/rtf' || mimeType === 'text/rtf') ext = '.rtf';
+    else if (mimeType.includes('zip')) ext = '.zip';
+    else if (mimeType.startsWith('image/')) ext = '.jpg';
 
     const uploaded = await CloudStorageService.uploadBuffer({
       buffer,

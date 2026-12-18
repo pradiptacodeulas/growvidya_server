@@ -1,21 +1,20 @@
 const StudentModel = require('../models/student.model');
 const SubscriptionModel = require('../models/subscription.model');
 const ApiResponse = require('../utils/api.response');
-const { getBase64FileSize } = require('../utils/file.util');
+const { isUnsafeExecutable } = require('../utils/imageCompression.util');
 const { pool } = require('../config/db.config');
 
 class AdminStudentController {
   static validateStudentDocuments(documents) {
     if (!Array.isArray(documents) || documents.length === 0) return null;
-    const MAX_DOC_SIZE = 4 * 1024 * 1024; // 4 MB
     for (const doc of documents) {
       const rawDoc = doc?.attachments || doc?.file_url || '';
+      const fileName = doc?.file_name || doc?.fileName || '';
       if (typeof rawDoc === 'string' && rawDoc.startsWith('data:')) {
-        if (!/^data:application\/pdf;/i.test(rawDoc)) {
-          return 'Student document attachments must be PDF files only.';
-        }
-        if (getBase64FileSize(rawDoc) > MAX_DOC_SIZE) {
-          return 'Each student document attachment must not exceed 4 MB.';
+        const mimeMatch = rawDoc.match(/^data:([^;]+);base64,/i);
+        const mimeType = mimeMatch ? mimeMatch[1] : '';
+        if (isUnsafeExecutable({ originalName: fileName, mimeType })) {
+          return 'Unsafe executable or script files are not allowed.';
         }
       }
     }
@@ -38,9 +37,9 @@ class AdminStudentController {
       const admissionDate = paramsSrc.admissionDate || paramsSrc.date || paramsSrc.admission_date || '';
       const sortBy = paramsSrc.sortBy || paramsSrc.sort_by || '';
       const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
-      const page = paramsSrc.page || 1;
-      const limit = paramsSrc.limit || 12;
-      const offset = (Number(page) - 1) * Number(limit);
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
+      const offset = (page - 1) * limit;
 
       const isTeacher =
         req.user?.portalType === 'TeacherPortal' ||
@@ -59,17 +58,20 @@ class AdminStudentController {
         sortBy,
         branchId,
         teacherId,
-        limit: Number(limit),
+        limit,
         offset,
       });
+
+      const totalPages = Math.ceil(total / limit) || 1;
 
       return ApiResponse.success(res, 'Students fetched successfully.', {
         students,
         pagination: {
           total,
-          page: Number(page),
-          limit: Number(limit),
-          totalPages: Math.ceil(total / Number(limit)) || 1,
+          page,
+          limit,
+          totalPages,
+          hasMore: page < totalPages,
         },
       });
     } catch (error) {
@@ -226,6 +228,51 @@ class AdminStudentController {
     }
   }
 
+  static async searchSiblingCandidates(req, res, next) {
+    try {
+      const schoolId = req.user?.schoolId || req.user?.school_id;
+      if (!schoolId) {
+        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      }
+
+      const rawBranchId =
+        req.query.branch_id ??
+        req.query.branchId ??
+        req.branchId ??
+        req.user?.branch_id ??
+        req.user?.branchId ??
+        null;
+      const branchId =
+        rawBranchId !== null && rawBranchId !== undefined && String(rawBranchId).trim() !== '' && String(rawBranchId).toLowerCase() !== 'all'
+          ? Number(rawBranchId)
+          : null;
+
+      let excludeStudentId = req.query.exclude_student_id || req.query.excludeStudentId || null;
+      if (typeof excludeStudentId === 'string' && excludeStudentId.trim() && !/^\d+$/.test(excludeStudentId.trim())) {
+        try {
+          const decoded = Buffer.from(excludeStudentId.trim(), 'base64').toString('utf-8');
+          if (/^\d+$/.test(decoded)) {
+            excludeStudentId = decoded;
+          }
+        } catch (_) {}
+      }
+
+      const search = String(req.query.q ?? req.query.search ?? '').trim();
+      const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 15));
+
+      const students = await StudentModel.searchSiblingCandidates(schoolId, {
+        search,
+        branchId,
+        excludeStudentId: excludeStudentId ? Number(excludeStudentId) : null,
+        limit,
+      });
+
+      return ApiResponse.success(res, 'Sibling candidates fetched successfully.', { students });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async createStudent(req, res, next) {
     try {
       const schoolId = req.user.schoolId;
@@ -320,18 +367,6 @@ class AdminStudentController {
         }
       }
 
-      // Security check: Profile pictures must not exceed 100 KB
-      const MAX_IMAGE_SIZE = 100 * 1024; // 100 KB
-      if (req.body.picture && getBase64FileSize(req.body.picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, 'Student profile picture must not exceed 100 KB.', null, 400);
-      }
-      if (req.body.father_info?.father_picture && getBase64FileSize(req.body.father_info.father_picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, "Father's profile picture must not exceed 100 KB.", null, 400);
-      }
-      if (req.body.mother_info?.mother_picture && getBase64FileSize(req.body.mother_info.mother_picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, "Mother's profile picture must not exceed 100 KB.", null, 400);
-      }
-
       const docError = AdminStudentController.validateStudentDocuments(req.body.documents);
       if (docError) {
         return ApiResponse.error(res, docError, null, 400);
@@ -352,6 +387,9 @@ class AdminStudentController {
           { code: 'STUDENT_QUOTA_EXCEEDED', quota: error.quota || null },
           403
         );
+      }
+      if (error && error.code === 'INVALID_SIBLING_LINK') {
+        return ApiResponse.error(res, error.message, { code: 'INVALID_SIBLING_LINK' }, 400);
       }
       next(error);
     }
@@ -483,18 +521,6 @@ class AdminStudentController {
         }
       }
 
-      // Security check: Profile pictures must not exceed 100 KB
-      const MAX_IMAGE_SIZE = 100 * 1024; // 100 KB
-      if (req.body.picture && getBase64FileSize(req.body.picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, 'Student profile picture must not exceed 100 KB.', null, 400);
-      }
-      if (req.body.father_info?.father_picture && getBase64FileSize(req.body.father_info.father_picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, "Father's profile picture must not exceed 100 KB.", null, 400);
-      }
-      if (req.body.mother_info?.mother_picture && getBase64FileSize(req.body.mother_info.mother_picture) > MAX_IMAGE_SIZE) {
-        return ApiResponse.error(res, "Mother's profile picture must not exceed 100 KB.", null, 400);
-      }
-
       const docError = AdminStudentController.validateStudentDocuments(req.body.documents);
       if (docError) {
         return ApiResponse.error(res, docError, null, 400);
@@ -519,6 +545,9 @@ class AdminStudentController {
           { code: 'STUDENT_QUOTA_EXCEEDED', quota: error.quota || null },
           403
         );
+      }
+      if (error && error.code === 'INVALID_SIBLING_LINK') {
+        return ApiResponse.error(res, error.message, { code: 'INVALID_SIBLING_LINK' }, 400);
       }
       next(error);
     }

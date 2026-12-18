@@ -221,7 +221,8 @@ async function subscriptionGuard(req, res, next) {
           token = getCookie('growvidya_student_session');
         }
 
-        if (!token) {
+        const isExplicitPortalRequest = isAdminPortal || isTeacherPortal || isParentPortal || isStudentPortal;
+        if (!token && !isExplicitPortalRequest) {
           token =
             getCookie('growvidya_admin_session') ||
             getCookie(config.cookie?.name || 'growvidya_session') ||

@@ -1,11 +1,18 @@
 const StudentModel = require('../models/student.model');
 const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
-const { generateToken } = require('../utils/jwt.util');
+const {
+  generateToken,
+  generateAccessToken,
+  verifyToken,
+  decodeTokenUnsafe,
+  resolveAccessTokenSeconds,
+} = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
 const SessionRevocationService = require('../services/sessionRevocation.service');
+const RefreshTokenModel = require('../models/refreshToken.model');
 const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 /**
@@ -98,6 +105,48 @@ async function verifyStudentCredential(candidatePassword, student) {
 }
 
 class StudentAuthController {
+  static _parseRememberMe(body = {}) {
+    const raw = body?.rememberMe ?? body?.remember_me;
+    return raw === true || raw === 'true' || raw === 1 || raw === '1';
+  }
+
+  static _isWebClient(req) {
+    if (!req) return false;
+    const headerVal = String(req.headers?.['x-client-type'] || '').trim().toLowerCase();
+    const bodyVal = String(req.body?.clientType || req.body?.client_type || '').trim().toLowerCase();
+    return headerVal === 'web' || bodyVal === 'web';
+  }
+
+  static _getBaseCookieOptions() {
+    return {
+      httpOnly: true,
+      secure: config.nodeEnv === 'production',
+      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
+    };
+  }
+
+  static _clearStudentCookies(res) {
+    const refreshCookieName = config.refreshToken?.studentCookieName || 'growvidya_student_refresh';
+    const refreshCookiePath = config.refreshToken?.cookiePath || '/api';
+    const baseOpts = StudentAuthController._getBaseCookieOptions();
+
+    res.clearCookie('growvidya_student_session', { ...baseOpts, path: '/' });
+    res.clearCookie(refreshCookieName, { ...baseOpts, path: refreshCookiePath });
+  }
+
+  static _formatSafeStudent(student) {
+    const { password: _, passcode: __, otp: ___, ...safeStudent } = student;
+    const derivedFullName =
+      safeStudent.full_name ||
+      `${safeStudent.first_name || ''} ${safeStudent.last_name || ''}`.trim() ||
+      safeStudent.name ||
+      '';
+    safeStudent.full_name = derivedFullName;
+    safeStudent.fullName = derivedFullName;
+    safeStudent.admissionNumber = safeStudent.admission_number || safeStudent.roll_number || '';
+    return safeStudent;
+  }
+
   /**
    * Lookup ALL active student matches by Email Address or Admission Number,
    * optionally scoped by school_code or school_id (prevents multi-tenant collisions).
@@ -141,9 +190,11 @@ class StudentAuthController {
     return students.length > 0 ? students[0] : null;
   }
   /**
-   * Helper to issue session cookie & JWT token for student
+   * Helper to issue session for Student Portal (Web: 15m JWT + 30d/1d rotating refresh cookie)
+   * or Student App (Mobile: legacy long-lived Bearer token).
    */
-  static async _issueSession(student, res, message = 'Student login successful.') {
+  static async _issueSession(student, res, message = 'Student login successful.', options = {}) {
+    const { rememberMe = false, req = null, isWebClient = undefined } = options || {};
     if (!student.school_id) {
       return ApiResponse.error(res, 'Account configuration error: No school associated with this student account.', null, 400);
     }
@@ -182,31 +233,63 @@ class StudentAuthController {
       portalType: 'StudentPortal',
     };
 
-    const token = generateToken(tokenPayload);
-
-    const cookieOptions = {
-      httpOnly: true,
-      secure: config.nodeEnv === 'production',
-      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-      maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
-      path: '/',
+    const safeStudent = StudentAuthController._formatSafeStudent(student);
+    const schoolSummary = {
+      id: student.school_id,
+      name: student.school_name || null,
+      logo: student.school_logo || null,
     };
 
-    res.cookie('growvidya_student_session', token, cookieOptions);
+    const webSession =
+      isWebClient !== undefined ? Boolean(isWebClient) : StudentAuthController._isWebClient(req);
 
-    const { password: _, passcode: __, otp: ___, ...safeStudent } = student;
-    safeStudent.full_name = safeStudent.full_name || `${safeStudent.first_name || ''} ${safeStudent.last_name || ''}`.trim() || safeStudent.name || 'Student';
-    safeStudent.fullName = safeStudent.full_name;
-    safeStudent.admissionNumber = safeStudent.admission_number || safeStudent.roll_number || 'N/A';
+    if (!webSession) {
+      const token = generateToken(tokenPayload);
+      return ApiResponse.success(res, message, {
+        authType: 'bearer_token',
+        student: safeStudent,
+        token,
+        school: schoolSummary,
+      });
+    }
+
+    const refreshRecord = await RefreshTokenModel.createToken({
+      portalType: 'StudentPortal',
+      userId: Number(student.id),
+      schoolId: Number(student.school_id),
+      rememberMe: Boolean(rememberMe),
+      req,
+    });
+
+    const accessSeconds = resolveAccessTokenSeconds(refreshRecord.lifetimeSeconds);
+    const token = generateAccessToken(
+      { ...tokenPayload, sid: refreshRecord.familyId },
+      { maxRemainingSeconds: refreshRecord.lifetimeSeconds }
+    );
+
+    const baseCookieOpts = StudentAuthController._getBaseCookieOptions();
+    const refreshCookieName = config.refreshToken?.studentCookieName || 'growvidya_student_refresh';
+
+    res.cookie('growvidya_student_session', token, {
+      ...baseCookieOpts,
+      maxAge: accessSeconds * 1000,
+      path: '/',
+    });
+    res.cookie(refreshCookieName, refreshRecord.rawToken, {
+      ...baseCookieOpts,
+      maxAge: refreshRecord.maxAgeMs,
+      path: config.refreshToken?.cookiePath || '/api',
+    });
 
     return ApiResponse.success(res, message, {
+      authType: 'hybrid (session + rotating refresh token)',
+      portalType: 'StudentPortal',
       student: safeStudent,
       token,
-      school: {
-        id: student.school_id,
-        name: student.school_name,
-        logo: student.school_logo,
-      },
+      expiresIn: accessSeconds,
+      rememberMe: refreshRecord.rememberMe,
+      sessionExpiresAt: refreshRecord.expiresAt.toISOString(),
+      school: schoolSummary,
     });
   }
 
@@ -266,7 +349,10 @@ class StudentAuthController {
           .catch(() => {});
       }
 
-      return await StudentAuthController._issueSession(student, res, 'Student login successful.');
+      return await StudentAuthController._issueSession(student, res, 'Student login successful.', {
+        rememberMe: StudentAuthController._parseRememberMe(req.body),
+        req,
+      });
     } catch (error) {
       console.error('Error in StudentAuthController.login:', error);
       next(error);
@@ -328,7 +414,7 @@ class StudentAuthController {
           toEmail: targetEmail,
           toName: studentName,
           otpCode: passcode,
-          portalName: 'Student Portal',
+          portalName: StudentAuthController._isWebClient(req) ? 'Student Portal' : 'Student App',
           expiresInMinutes,
         });
       } catch (emailErr) {
@@ -369,7 +455,8 @@ class StudentAuthController {
       }
 
       const cleanIdent = String(emailOrAdmNo).trim();
-      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent, schoolFilter);
       if (!student) {
         return ApiResponse.error(res, 'Student account not found or is inactive.', null, 401);
       }
@@ -380,7 +467,10 @@ class StudentAuthController {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
 
-      return await StudentAuthController._issueSession(student, res, 'Student login successful via OTP.');
+      return await StudentAuthController._issueSession(student, res, 'Student login successful via OTP.', {
+        rememberMe: StudentAuthController._parseRememberMe(req.body),
+        req,
+      });
     } catch (error) {
       console.error('Error in StudentAuthController.verifyPasscode:', error);
       next(error);
@@ -398,10 +488,27 @@ class StudentAuthController {
       }
 
       const cleanIdent = String(emailOrAdmNo).trim();
-      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent);
-      if (!student) {
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const candidates = await StudentAuthController._findStudentsByEmailOrId(cleanIdent, schoolFilter);
+      if (candidates.length === 0) {
         return ApiResponse.error(res, 'No active student account found with this Email or Student ID.', null, 404);
       }
+      if (candidates.length > 1) {
+        return ApiResponse.error(
+          res,
+          'Multiple student accounts match this ID/email across schools. Please select your school.',
+          {
+            code: 'MULTIPLE_SCHOOLS_FOUND',
+            schools: candidates.map((s) => ({
+              schoolId: s.school_id,
+              schoolCode: s.school_code || null,
+              schoolName: s.school_name || '',
+            })),
+          },
+          409
+        );
+      }
+      const student = candidates[0];
 
       const targetEmail = String(student.email_address || '').trim();
       if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
@@ -424,7 +531,7 @@ class StudentAuthController {
           toEmail: targetEmail,
           toName: studentName,
           otpCode,
-          portalName: 'Student Portal',
+          portalName: StudentAuthController._isWebClient(req) ? 'Student Portal' : 'Student App',
           expiresInMinutes,
         });
       } catch (emailErr) {
@@ -464,7 +571,8 @@ class StudentAuthController {
       }
 
       const cleanIdent = String(emailOrAdmNo).trim();
-      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent);
+      const schoolFilter = req.body.school_code || req.body.schoolCode || req.body.school_id || req.body.schoolId || null;
+      const student = await StudentAuthController._findStudentByEmailOrId(cleanIdent, schoolFilter);
       if (!student) {
         return ApiResponse.error(res, 'Student account not found or inactive.', null, 404);
       }
@@ -522,6 +630,7 @@ class StudentAuthController {
       );
       PasscodeService.consumePasswordResetToken(tokenVerify.payload);
       SessionRevocationService.revokeUserSessions('StudentPortal', studentId);
+      await RefreshTokenModel.revokeAllForUser('StudentPortal', studentId).catch(() => {});
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -554,10 +663,7 @@ class StudentAuthController {
         return ApiResponse.error(res, 'Student account not found or is inactive.', null, 401);
       }
 
-      const { password: _, passcode: __, otp: ___, ...safeStudent } = student;
-      safeStudent.full_name = safeStudent.full_name || `${safeStudent.first_name || ''} ${safeStudent.last_name || ''}`.trim() || safeStudent.name || 'Student';
-      safeStudent.fullName = safeStudent.full_name;
-      safeStudent.admissionNumber = safeStudent.admission_number || safeStudent.roll_number || 'N/A';
+      const safeStudent = StudentAuthController._formatSafeStudent(student);
 
       return ApiResponse.success(res, 'Student session verified.', {
         student: safeStudent,
@@ -568,20 +674,229 @@ class StudentAuthController {
   }
 
   /**
-   * Student Logout
+   * Silent Session Refresh Controller (Web)
+   * Rotates the HttpOnly `growvidya_student_refresh` cookie and issues a fresh short-lived access JWT.
    */
-  static async logout(req, res, next) {
+  static async refresh(req, res, next) {
     try {
-      const cookieOptions = {
-        httpOnly: true,
-        secure: config.nodeEnv === 'production',
-        sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-        path: '/',
+      const refreshCookieName = config.refreshToken?.studentCookieName || 'growvidya_student_refresh';
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
+
+      if (!rawRefreshToken) {
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(res, 'Session expired. Please sign in again.', { code: 'REFRESH_MISSING' }, 401);
+      }
+
+      const rotated = await RefreshTokenModel.rotateToken(rawRefreshToken, 'StudentPortal', { req });
+      if (!rotated.valid) {
+        if (rotated.reason === 'concurrent_rotation') {
+          return ApiResponse.error(
+            res,
+            'Session was just refreshed in another request.',
+            { code: 'REFRESH_CONCURRENT' },
+            401
+          );
+        }
+        if (rotated.familyId) {
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        }
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your student session has expired or been revoked. Please sign in again.',
+          { code: rotated.reason === 'reuse_detected' ? 'REFRESH_REUSE_DETECTED' : 'REFRESH_INVALID' },
+          401
+        );
+      }
+
+      const [rows] = await pool.query(
+        `SELECT
+            s.*,
+            cm.class_name,
+            sec.section_name,
+            sch.school_name,
+            sch.school_code,
+            sch.school_logo
+         FROM student_master s
+         LEFT JOIN class_master cm ON s.class = cm.id
+         LEFT JOIN section_master sec ON s.section = sec.id
+         LEFT JOIN school_master sch ON s.school_id = sch.id
+         WHERE s.id = ?
+         LIMIT 1`,
+        [rotated.userId]
+      );
+
+      let student = rows && rows.length > 0 ? rows[0] : null;
+      if (student && Number(student.status) !== 1 && student.school_id) {
+        const resolved = await resolveActiveStudentRecord(
+          student.id,
+          student.school_id,
+          student.admission_number || null
+        );
+        if (resolved.status === 'active' && resolved.student) {
+          const [activeRows] = await pool.query(
+            `SELECT
+                s.*,
+                cm.class_name,
+                sec.section_name,
+                sch.school_name,
+                sch.school_code,
+                sch.school_logo
+             FROM student_master s
+             LEFT JOIN class_master cm ON s.class = cm.id
+             LEFT JOIN section_master sec ON s.section = sec.id
+             LEFT JOIN school_master sch ON s.school_id = sch.id
+             WHERE s.id = ?
+             LIMIT 1`,
+            [resolved.student.id]
+          );
+          student = activeRows && activeRows.length > 0 ? activeRows[0] : null;
+        }
+      }
+
+      if (!student || Number(student.status) !== 1 || !student.school_id) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(res, 'Student account not found or is inactive.', null, 401);
+      }
+
+      const [sRows] = await pool.query('SELECT status FROM school_master WHERE id = ? LIMIT 1', [student.school_id]);
+      if (sRows.length > 0 && Number(sRows[0].status) !== 1) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your school account has been marked inactive by the Super Admin.',
+          null,
+          403
+        );
+      }
+
+      const SubscriptionModel = require('../models/subscription.model');
+      const sub = await SubscriptionModel.getSchoolSubscription(student.school_id);
+      if (sub && (sub.status === 'suspended' || sub.liveStatus === 'suspended')) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(res, 'Your school subscription has been suspended.', null, 403);
+      }
+      if (sub && (sub.liveStatus === 'pending' || (sub.status === 'pending' && !sub.isTrial))) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        StudentAuthController._clearStudentCookies(res);
+        return ApiResponse.error(res, 'School portal services are awaiting initial activation.', null, 403);
+      }
+
+      const tokenPayload = {
+        userId: student.id,
+        studentId: student.id,
+        schoolId: Number(student.school_id),
+        branchId: student.branch_id || null,
+        branch_id: student.branch_id || null,
+        schoolName: student.school_name || null,
+        schoolLogo: student.school_logo || null,
+        email: student.email_address,
+        admissionNumber: student.admission_number,
+        classId: student.class,
+        sectionId: student.section,
+        className: student.class_name,
+        sectionName: student.section_name,
+        firstName: student.first_name,
+        lastName: student.last_name,
+        fullName: `${student.first_name || ''} ${student.last_name || ''}`.trim(),
+        roleName: 'Student',
+        portalType: 'StudentPortal',
+        sid: rotated.familyId,
       };
-      res.clearCookie('growvidya_student_session', cookieOptions);
-      return ApiResponse.success(res, 'Student logged out successfully.');
+
+      const accessSeconds = resolveAccessTokenSeconds(rotated.remainingSeconds);
+      const token = generateAccessToken(tokenPayload, {
+        maxRemainingSeconds: rotated.remainingSeconds,
+      });
+
+      const baseCookieOpts = StudentAuthController._getBaseCookieOptions();
+      res.cookie('growvidya_student_session', token, {
+        ...baseCookieOpts,
+        maxAge: accessSeconds * 1000,
+        path: '/',
+      });
+      res.cookie(refreshCookieName, rotated.rawToken, {
+        ...baseCookieOpts,
+        maxAge: rotated.remainingMs,
+        path: config.refreshToken?.cookiePath || '/api',
+      });
+
+      return ApiResponse.success(res, 'Student session refreshed successfully.', {
+        token,
+        expiresIn: accessSeconds,
+        rememberMe: rotated.rememberMe,
+        sessionExpiresAt: rotated.expiresAt.toISOString(),
+        student: StudentAuthController._formatSafeStudent(student),
+        school: {
+          id: student.school_id,
+          name: student.school_name || null,
+          logo: student.school_logo || null,
+        },
+      });
     } catch (error) {
       next(error);
+    }
+  }
+
+  /**
+   * Student Logout
+   * Invalidates persisted refresh token family + active access token `sid` and clears all cookies.
+   */
+  static async logout(req, res) {
+    try {
+      const refreshCookieName = config.refreshToken?.studentCookieName || 'growvidya_student_refresh';
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
+
+      let accessToken = null;
+      if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        accessToken = req.headers.authorization.split(' ')[1];
+      } else {
+        accessToken =
+          req.cookies?.growvidya_student_session ||
+          req.signedCookies?.growvidya_student_session ||
+          null;
+      }
+
+      const decodedAccess = accessToken ? verifyToken(accessToken) || decodeTokenUnsafe(accessToken) : null;
+      const accessSid = decodedAccess?.sid || null;
+      const accessExp = decodedAccess?.exp || null;
+
+      let revokedFamilyId = null;
+      if (rawRefreshToken) {
+        const revokeRes = await RefreshTokenModel.revokeByRawToken(rawRefreshToken, 'StudentPortal').catch(() => ({}));
+        revokedFamilyId = revokeRes?.familyId || null;
+      }
+
+      if (revokedFamilyId) {
+        SessionRevocationService.revokeSessionFamily(revokedFamilyId, accessExp);
+      }
+
+      if (accessSid && accessSid !== revokedFamilyId) {
+        await RefreshTokenModel.revokeFamily(accessSid).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(accessSid, accessExp);
+      }
+
+      StudentAuthController._clearStudentCookies(res);
+
+      return ApiResponse.success(res, 'Student logged out successfully. Session and refresh token invalidated.');
+    } catch (error) {
+      StudentAuthController._clearStudentCookies(res);
+      return ApiResponse.error(res, 'Failed to logout cleanly.', error.message, 500);
     }
   }
 
@@ -649,7 +964,7 @@ class StudentAuthController {
           toName: fullName,
           otpCode,
           actionTitle: 'Student Password Change Verification',
-          actionWarning: 'Use this one-time passcode to confirm changing your Student Portal password.',
+          actionWarning: 'Use this one-time passcode to confirm changing your Student App password.',
           expiresInMinutes: 10,
         });
       } catch (emailErr) {
@@ -732,6 +1047,9 @@ class StudentAuthController {
         `UPDATE student_master SET password = ? WHERE id = ? AND (school_id = ? OR ? IS NULL)`,
         [hashed, studentId, schoolId, schoolId]
       );
+      await RefreshTokenModel.revokeAllForUser('StudentPortal', studentId, {
+        exceptFamilyId: req.user?.sid || null,
+      }).catch(() => {});
 
       return ApiResponse.success(res, 'Password changed successfully.');
     } catch (error) {

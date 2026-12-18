@@ -221,7 +221,7 @@ class ReportModel {
       LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
     `;
 
     const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 10));
@@ -981,7 +981,7 @@ class ReportModel {
       LEFT JOIN academic_year_master ay ON s.academic_year = ay.id AND ay.school_id = s.school_id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
       ${whereClause}
       GROUP BY s.id
       ORDER BY
@@ -1003,7 +1003,7 @@ class ReportModel {
       LEFT JOIN section_master sec ON s.section = sec.id AND sec.school_id = s.school_id
       LEFT JOIN academic_year_master ay ON s.academic_year = ay.id AND ay.school_id = s.school_id
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
+      LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
       ${whereClause}
     `;
 
@@ -1432,7 +1432,7 @@ class ReportModel {
       const listJoins = `
         ${invBaseJoins}
         LEFT JOIN student_to_parent stp ON sm.id = stp.student_id AND stp.status != 4
-        LEFT JOIN parent_master pm ON (stp.father_id = pm.id OR stp.guardian_id = pm.id)
+        LEFT JOIN parent_info pm ON (stp.father_id = pm.id OR stp.guardian_id = pm.id)
       `;
       const listWhereSql = `WHERE ${listWhere.join(' AND ')}`;
 

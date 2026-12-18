@@ -1169,80 +1169,20 @@ class SaasController {
       }
 
       const AdminUserModel = require('../models/adminUser.model');
-      const PermissionModel = require('../models/permission.model');
-      const config = require('../config/app.config');
+      const AdminAuthController = require('./adminAuth.controller');
 
       const user = await AdminUserModel.findByEmail(decoded.email.trim(), decoded.schoolId);
       if (!user) {
         return ApiResponse.error(res, 'User record not found.', null, 404);
       }
 
-      const adminType = Number(user.admin_type);
-      const isSuperAdmin = adminType === 1 || user.role_name === 'Super Admin';
-      const roleName = isSuperAdmin ? 'Super Admin' : (user.role_name || null);
-      const permissions = isSuperAdmin ? {} : await PermissionModel.getUserPermissionMap(user.role_id);
-      const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
-
-      const tokenPayload = {
-        userId: user.id,
-        schoolId: user.school_id,
-        branchId: user.branch_id || null,
-        branchName: user.branch_name || null,
-        branchCode: user.branch_code || null,
-        schoolName: user.school_name,
-        schoolLogo: user.school_logo,
-        registrationType: user.registration_type || 'single',
-        email: user.email,
-        roleId: user.role_id,
-        adminType: adminType,
-        isSuperAdmin: Boolean(isSuperAdmin),
-        roleName,
-        portalType: 'AdminPortal',
-      };
-
-      const sessionToken = generateToken(tokenPayload);
-
-      const cookieOptions = {
-        httpOnly: true,
-        secure: config.nodeEnv === 'production',
-        sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-        maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
-        path: '/',
-      };
-
-      const cookieName = config.cookie?.name || 'growvidya_session';
-      res.cookie('growvidya_admin_session', sessionToken, cookieOptions);
-      res.cookie(cookieName, sessionToken, cookieOptions);
-
-      return ApiResponse.success(res, 'Authentication successful via onboarding handover.', {
-        authType: 'hybrid (session + token)',
-        token: sessionToken,
-        user: {
-          id: user.id,
-          schoolId: user.school_id,
-          schoolName: user.school_name || '',
-          schoolLogo: user.school_logo || null,
-          registrationType: user.registration_type || 'single',
-          branchId: user.branch_id || null,
-          branch_id: user.branch_id || null,
-          branchName: user.branch_name || null,
-          branchCode: user.branch_code || null,
-          firstName: user.first_name,
-          lastName: user.last_name,
-          email: user.email,
-          phone: user.phone,
-          picture: user.picture,
-          roleId: user.role_id,
-          roleName,
-          adminType: adminType,
-          admin_type: adminType,
-          isSuperAdmin: Boolean(isSuperAdmin),
-          isTrial: Boolean(sub?.isTrial),
-          isExpired: Boolean(sub?.isExpired),
-          subscription: sub,
-          permissions,
-        },
-      });
+      // Onboarding handover defaults to 1-day session (rememberMe: false) with refresh-token support
+      return await AdminAuthController._issueAdminSession(
+        user,
+        res,
+        'Authentication successful via onboarding handover.',
+        { rememberMe: false, req }
+      );
     } catch (error) {
       next(error);
     }

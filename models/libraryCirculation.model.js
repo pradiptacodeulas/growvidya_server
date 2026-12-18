@@ -293,9 +293,9 @@ class LibraryCirculationModel {
                     NULLIF(TRIM(pm.phone), '')
                   )
                   FROM student_to_parent stp
-                  LEFT JOIN parent_master pg ON stp.guardian_id = pg.id
-                  LEFT JOIN parent_master pf ON stp.father_id = pf.id
-                  LEFT JOIN parent_master pm ON stp.mother_id = pm.id
+                  LEFT JOIN parent_info pg ON stp.guardian_id = pg.id
+                  LEFT JOIN parent_info pf ON stp.father_id = pf.id
+                  LEFT JOIN parent_info pm ON stp.mother_id = pm.id
                   WHERE stp.student_id = m.student_id AND stp.status != 4
                   ORDER BY stp.id ASC
                   LIMIT 1

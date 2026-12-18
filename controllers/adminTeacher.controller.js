@@ -16,8 +16,8 @@ class AdminTeacherController {
       const email = paramsSrc.email || '';
       const status = paramsSrc.status !== undefined ? paramsSrc.status : '';
       const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
-      const page = Number(paramsSrc.page) || 1;
-      const limit = Number(paramsSrc.limit) || 12;
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
       const offset = (page - 1) * limit;
 
       const { teachers, total } = await TeacherModel.getAllTeachers(schoolId, {

@@ -171,7 +171,10 @@ class StaffAppAuthController {
               )
               .catch(() => {});
           }
-          return await TeacherAuthController._issueSession(record, res, 'Signed in successfully.');
+          return await TeacherAuthController._issueSession(record, res, 'Signed in successfully.', {
+            req,
+            legacyLongLived: true,
+          });
         }
 
         // Admin / Non-Teaching Staff (`user_master`)
@@ -191,7 +194,10 @@ class StaffAppAuthController {
             )
             .catch(() => {});
         }
-        return await AdminAuthController._issueAdminSession(record, res, 'Signed in successfully.');
+        return await AdminAuthController._issueAdminSession(record, res, 'Signed in successfully.', {
+          req,
+          legacyLongLived: true,
+        });
       }
 
       if (matchedInactive) {
@@ -293,6 +299,10 @@ class StaffAppAuthController {
    */
   static async _handleOtpVerify(req, res, next, mode) {
     try {
+      // Mobile staff-app OTP login uses legacy long-lived Bearer sessions until mobile refresh interceptor is added
+      if (mode === 'login') {
+        req._legacyLongLivedSession = true;
+      }
       const body = req.body || {};
       const rawIdentifier = body.identifier || body.email || body.staff_code || body.teacher_id || body.login;
       const requestedType = String(body.account_type || body.accountType || '').trim().toLowerCase();

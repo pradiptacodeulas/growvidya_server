@@ -62,10 +62,10 @@ class DashboardModel {
       });
 
       // 4. Parents Count (1 = Active, 2 = Inactive, 4 = Soft Delete)
-      let prnSql = `SELECT status, COUNT(*) as count FROM parent_master WHERE school_id = ? AND status != 4`;
+      let prnSql = `SELECT status, COUNT(*) as count FROM parent_info WHERE school_id = ? AND status != 4`;
       const prnParams = [schoolId];
       if (branchId) {
-        prnSql = `SELECT p.status, COUNT(DISTINCT p.id) as count FROM parent_master p
+        prnSql = `SELECT p.status, COUNT(DISTINCT p.id) as count FROM parent_info p
                   INNER JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id)
                   INNER JOIN student_master sm ON stp.student_id = sm.id AND sm.branch_id = ? AND sm.status != 4
                   WHERE p.school_id = ? AND p.status != 4 GROUP BY p.status`;

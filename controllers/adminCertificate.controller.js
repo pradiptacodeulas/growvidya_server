@@ -775,7 +775,7 @@ const fetchStudentForCertificateBinding = async (studentId, schoolId) => {
      LEFT JOIN section_master sec ON COALESCE(scl.section_id, s.section) = sec.id
      LEFT JOIN academic_year_master ay ON COALESCE(scl.academic_year, s.academic_year) = ay.id
      LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-     LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+     LEFT JOIN parent_info p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
      LEFT JOIN student_address sa ON sa.id = (
        SELECT sa2.id
        FROM student_address sa2

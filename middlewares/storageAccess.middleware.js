@@ -5,6 +5,7 @@ const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
 const CloudStorageService = require('../services/cloudStorage.service');
 const FileStorageLedgerModel = require('../models/fileStorageLedger.model');
+const SessionRevocationService = require('../services/sessionRevocation.service');
 
 const UPLOAD_ROUTE_PREFIXES = [
   '/upload/',
@@ -37,53 +38,65 @@ function isUploadFileRequest(rawPath = '') {
 }
 
 /**
- * Extract JWT token from Authorization header, custom headers, query parameter, or cookies
+ * Extract all candidate JWT tokens from Authorization header, custom headers,
+ * query parameter, and HttpOnly session cookies in priority order.
+ * Returning all candidates lets cached `<img src="...?token=expired">` URLs
+ * seamlessly fall back to a freshly rotated HttpOnly session cookie.
  */
-function extractAuthToken(req) {
+function extractCandidateAuthTokens(req) {
+  const candidates = [];
+  const pushUnique = (val) => {
+    if (val && typeof val === 'string') {
+      const clean = val.trim();
+      if (clean && !candidates.includes(clean)) {
+        candidates.push(clean);
+      }
+    }
+  };
+
   const authHeader = req.headers.authorization || req.headers.Authorization;
   if (authHeader && typeof authHeader === 'string') {
     if (authHeader.toLowerCase().startsWith('bearer ')) {
-      const bearer = authHeader.substring(7).trim();
-      if (bearer) return bearer;
-    } else if (authHeader.trim()) {
-      return authHeader.trim();
+      pushUnique(authHeader.substring(7));
+    } else {
+      pushUnique(authHeader);
     }
   }
 
-  const headerToken =
-    req.headers['x-access-token'] ||
-    req.headers['x-auth-token'] ||
-    req.headers['token'] ||
-    req.headers['auth-token'];
-  if (headerToken && typeof headerToken === 'string' && headerToken.trim()) {
-    return headerToken.trim();
-  }
-
-  const queryToken = req.query?.token || req.query?.auth_token;
-  if (queryToken && typeof queryToken === 'string' && queryToken.trim()) {
-    return queryToken.trim();
-  }
+  pushUnique(req.headers['x-access-token']);
+  pushUnique(req.headers['x-auth-token']);
+  pushUnique(req.headers['token']);
+  pushUnique(req.headers['auth-token']);
+  pushUnique(req.query?.token);
+  pushUnique(req.query?.auth_token);
 
   if (req.cookies || req.signedCookies) {
     const getCookie = (name) => req.cookies?.[name] || req.signedCookies?.[name];
-    const cookieToken =
-      getCookie('growvidya_saas_admin_session') ||
-      getCookie('saas_admin_token') ||
-      getCookie('growvidya_admin_session') ||
-      getCookie(config.cookie?.name || 'growvidya_session') ||
-      getCookie('growvidya_teacher_session') ||
-      getCookie('growvidya_parent_session') ||
-      getCookie('growvidya_student_session') ||
-      getCookie('token') ||
-      getCookie('session_token') ||
-      null;
-
-    if (cookieToken && typeof cookieToken === 'string' && cookieToken.trim()) {
-      return cookieToken.trim();
-    }
+    pushUnique(getCookie('growvidya_saas_admin_session'));
+    pushUnique(getCookie('saas_admin_token'));
+    pushUnique(getCookie('growvidya_admin_session'));
+    pushUnique(getCookie(config.cookie?.name || 'growvidya_session'));
+    pushUnique(getCookie('growvidya_teacher_session'));
+    pushUnique(getCookie('growvidya_parent_session'));
+    pushUnique(getCookie('growvidya_student_session'));
+    pushUnique(getCookie('token'));
+    pushUnique(getCookie('session_token'));
   }
 
-  return null;
+  return candidates;
+}
+
+function isDecodedStorageTokenRevoked(decoded) {
+  if (!decoded || typeof decoded !== 'object') return true;
+  if (decoded.sid && SessionRevocationService.isSessionFamilyRevoked(decoded.sid)) {
+    return true;
+  }
+  const sessionPortal = decoded.portalType || 'AdminPortal';
+  const sessionActorId =
+    sessionPortal === 'ParentPortal'
+      ? Number(decoded.parentAccountId || decoded.parentId || decoded.userId || decoded.id)
+      : Number(decoded.userId || decoded.studentId || decoded.teacherId || decoded.parentId || decoded.id);
+  return SessionRevocationService.isTokenRevoked(sessionPortal, sessionActorId, decoded.iat);
 }
 
 /**
@@ -175,8 +188,8 @@ async function storageAccessMiddleware(req, res, next) {
     }
 
     // 2. All Other Uploaded Files Require Valid Authentication
-    const token = extractAuthToken(req);
-    if (!token) {
+    const candidateTokens = extractCandidateAuthTokens(req);
+    if (candidateTokens.length === 0) {
       return ApiResponse.error(
         res,
         'Authentication required to access this file. Please sign in or provide a valid token.',
@@ -185,7 +198,14 @@ async function storageAccessMiddleware(req, res, next) {
       );
     }
 
-    const decoded = verifyToken(token);
+    let decoded = null;
+    for (const candidate of candidateTokens) {
+      const verified = verifyToken(candidate);
+      if (verified && !isDecodedStorageTokenRevoked(verified)) {
+        decoded = verified;
+        break;
+      }
+    }
     if (!decoded) {
       return ApiResponse.error(res, 'Invalid or expired authentication token.', null, 401);
     }
@@ -216,18 +236,44 @@ async function storageAccessMiddleware(req, res, next) {
         roleStr === 'super admin' ||
         roleStr === 'superadmin');
 
+    const isParentPortalUser =
+      decoded.portalType === 'ParentPortal' || roleStr === 'parent' || Boolean(decoded.parentAccountId);
+
+    // Multi-school parents may read files (e.g. Child Switcher avatars) from any active school
+    // where their global parentAccountId has an active parent_info profile.
+    const allowedSchoolIds = new Set();
+    if (callerSchoolId > 0) {
+      allowedSchoolIds.add(callerSchoolId);
+    }
+    if (isParentPortalUser && decoded.parentAccountId) {
+      const [parentSchoolRows] = await pool.query(
+        `SELECT DISTINCT p.school_id
+         FROM parent_info p
+         JOIN school_master s ON p.school_id = s.id
+         WHERE p.parent_id = ? AND p.status = 1 AND s.status = 1`,
+        [Number(decoded.parentAccountId)]
+      );
+      for (const row of parentSchoolRows || []) {
+        if (row.school_id) allowedSchoolIds.add(Number(row.school_id));
+      }
+    }
+
     if (callerSchoolId > 0) {
       const [schoolRows] = await pool.query(
         'SELECT status FROM school_master WHERE id = ? LIMIT 1',
         [callerSchoolId]
       );
       if (schoolRows.length > 0 && Number(schoolRows[0].status) !== 1) {
-        return ApiResponse.error(
-          res,
-          'Your school account is currently inactive. File access is disabled.',
-          null,
-          403
-        );
+        if (isParentPortalUser && allowedSchoolIds.size > 1) {
+          allowedSchoolIds.delete(callerSchoolId);
+        } else {
+          return ApiResponse.error(
+            res,
+            'Your school account is currently inactive. File access is disabled.',
+            null,
+            403
+          );
+        }
       }
     } else if (!isPlatformSuperAdmin) {
       return ApiResponse.error(res, 'Access denied: Invalid school context in authentication token.', null, 403);
@@ -240,7 +286,7 @@ async function storageAccessMiddleware(req, res, next) {
       const ticketPathMatch = normalizedPath.match(/^upload\/(?:platform\/)?support_tickets\/school_(\d+)\//i);
 
       if (ticketPathMatch) {
-        if (Number(ticketPathMatch[1]) !== callerSchoolId) {
+        if (!allowedSchoolIds.has(Number(ticketPathMatch[1]))) {
           return ApiResponse.error(
             res,
             'Access denied: You do not have permission to access another school\'s support attachment.',
@@ -261,7 +307,7 @@ async function storageAccessMiddleware(req, res, next) {
 
         // Check 1: Ledger school_id ownership
         if (ledgerRecord && ledgerRecord.school_id && Number(ledgerRecord.school_id) > 0) {
-          if (Number(ledgerRecord.school_id) !== callerSchoolId) {
+          if (!allowedSchoolIds.has(Number(ledgerRecord.school_id))) {
             return ApiResponse.error(
               res,
               'Access denied: You do not have permission to access another school\'s file.',
@@ -273,7 +319,7 @@ async function storageAccessMiddleware(req, res, next) {
 
         // Check 2: Path-embedded school_id (upload/schools/{schoolId}/...)
         const schoolPathMatch = normalizedPath.match(/^upload\/schools\/(\d+)\//i);
-        if (schoolPathMatch && Number(schoolPathMatch[1]) !== callerSchoolId) {
+        if (schoolPathMatch && !allowedSchoolIds.has(Number(schoolPathMatch[1]))) {
           return ApiResponse.error(
             res,
             'Access denied: You do not have permission to access another school\'s file.',
@@ -303,7 +349,7 @@ async function storageAccessMiddleware(req, res, next) {
           if (!borderRows || borderRows.length === 0) {
             return ApiResponse.error(res, 'Access denied: Certificate asset not authorized.', null, 403);
           }
-          if (borderRows[0].school_id && Number(borderRows[0].school_id) !== callerSchoolId) {
+          if (borderRows[0].school_id && !allowedSchoolIds.has(Number(borderRows[0].school_id))) {
             return ApiResponse.error(
               res,
               'Access denied: You do not have permission to view this certificate asset.',

@@ -1,4 +1,5 @@
 const ParentModel = require('../models/parent.model');
+const ParentAuthController = require('./parentAuth.controller');
 const AnnouncementModel = require('../models/announcement.model');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
@@ -7,31 +8,74 @@ const { isNoticeVisibleToParent } = require('../utils/noticeAudience.util');
 class ParentDashboardController {
   static async getDashboardData(req, res, next) {
     try {
-      const parentId = req.user.parentId || req.user.userId;
-      const schoolId = req.user?.schoolId;
+      const parentAccountId = Number(req.user.parentAccountId) || null;
+      const parentId = Number(req.user.parentId || req.user.userId);
+      const tokenPrimaryProfileId = Number(req.user.primaryProfileId) || null;
+      const schoolId = Number(req.user?.schoolId);
 
-      // 1. Get Parent Profile
-      const parent = await ParentModel.findAuthProfileById(parentId);
+      // 1. Resolve canonical primary parent identity + accessible cross-school context
+      let resolvedAccountId = parentAccountId;
+      let fallbackProfile = null;
+      if (!resolvedAccountId && parentId) {
+        fallbackProfile = await ParentModel.findAuthProfileById(parentId, null);
+        resolvedAccountId = Number(fallbackProfile?.parent_account_id || fallbackProfile?.parent_id) || null;
+      }
+
+      const accessibleContext = resolvedAccountId
+        ? await ParentAuthController._loadAccessibleContext(resolvedAccountId)
+        : { accessibleProfiles: [], schools: [], children: fallbackProfile?.children || [] };
+      const accessibleProfiles = accessibleContext.accessibleProfiles || [];
+      const primarySummary = ParentAuthController._resolvePrimaryProfile(
+        accessibleProfiles,
+        tokenPrimaryProfileId
+      );
+      const parent = primarySummary
+        ? await ParentModel.findAuthProfileById(primarySummary.id, resolvedAccountId)
+        : fallbackProfile || (await ParentModel.findAuthProfileById(parentId, resolvedAccountId));
       if (!parent) {
         return ApiResponse.error(res, 'Parent profile not found.', null, 404);
       }
 
-      // 2. Determine Active Student
-      const children = parent.children || [];
-      const requestedStudentId = req.query.student_id ? Number(req.query.student_id) : req.user.studentId;
-      const activeChild = children.find((c) => Number(c.id) === requestedStudentId) || (children.length > 0 ? children[0] : null);
+      const allChildren = accessibleContext.children || parent.children || [];
+      const schools = accessibleContext.schools || [];
+      const schoolProfile = ParentAuthController._resolveSchoolProfile(
+        accessibleProfiles,
+        schoolId,
+        parent
+      );
+      const activeSchool = ParentAuthController._resolveActiveSchool(
+        schools,
+        schoolId,
+        schoolProfile
+      );
+      const parentIdsInSchool = accessibleProfiles
+        .filter((p) => Number(p.school_id) === schoolId)
+        .map((p) => Number(p.id));
+      if (parentIdsInSchool.length === 0 && parentId) {
+        parentIdsInSchool.push(parentId);
+      }
+
+      // 2. Determine Active Student strictly within the current JWT's schoolId
+      const currentSchoolChildren = allChildren.filter((c) => Number(c.school_id) === schoolId);
+      const requestedStudentId = req.query.student_id ? Number(req.query.student_id) : Number(req.user.studentId || 0);
+      const activeChild =
+        currentSchoolChildren.find((c) => Number(c.id) === requestedStudentId) ||
+        currentSchoolChildren.find(
+          (c) => Number(c.parent_profile_id) === Number(parent.id) && Number(c.status) === 1
+        ) ||
+        currentSchoolChildren.find((c) => Number(c.status) === 1) ||
+        (currentSchoolChildren.length > 0 ? currentSchoolChildren[0] : null);
 
       if (!activeChild) {
+        const parentSummary = ParentAuthController._buildProfileSummary(parent, parent.email, {
+          schoolProfile,
+          activeSchool,
+        });
         return ApiResponse.success(res, 'Parent dashboard loaded with no linked students.', {
-          parent: {
-            id: parent.id,
-            name: `${parent.first_name || ''} ${parent.last_name || ''}`.trim(),
-            email: parent.email,
-            phone: parent.phone,
-            picture: parent.picture,
-            schoolName: parent.school_name || null,
-          },
-          children: [],
+          parent: parentSummary,
+          schools,
+          activeSchool,
+          children: allChildren,
           activeChild: null,
           attendance: { total: 0, present: 0, absent: 0, percentage: 0 },
           fees: { totalDue: 0, totalPaid: 0, totalAmount: 0 },
@@ -110,6 +154,7 @@ class ParentDashboardController {
         notices = (allNotices || []).filter((n) =>
           isNoticeVisibleToParent(n, {
             parentId,
+            parentIds: parentIdsInSchool,
             classId: studentClass,
             sectionId: studentSection,
           })
@@ -122,18 +167,29 @@ class ParentDashboardController {
         console.error('Error fetching announcements:', err.message);
       }
 
+      const parentSummary = ParentAuthController._buildProfileSummary(parent, parent.email, {
+        schoolProfile,
+        activeSchool,
+        activeChild,
+      });
+
       return ApiResponse.success(res, 'Parent dashboard data loaded successfully.', {
         parent: {
-          id: parent.id,
-          name: `${parent.first_name || ''} ${parent.last_name || ''}`.trim(),
-          email: parent.email,
-          phone: parent.phone,
-          picture: parent.picture,
-          relation: parent.relation,
-          schoolName: parent.school_name || null,
+          ...parentSummary,
+          branchId: childBranchId || parentSummary.branchId || null,
+          branchName: activeChild.branch_name || parentSummary.branchName || null,
         },
-        children,
-        activeChild: fullChild || activeChild,
+        schools,
+        activeSchool,
+        children: allChildren,
+        activeChild: fullChild
+          ? {
+              ...fullChild,
+              school_code: activeChild.school_code || activeSchool.schoolCode || null,
+              branch_name: activeChild.branch_name || schoolProfile?.branch_name || null,
+              parent_profile_id: activeChild.parent_profile_id || schoolProfile?.id || parent.id,
+            }
+          : activeChild,
         attendance: attendanceData.summary,
         fees: {
           ...feesData.summary,

@@ -120,9 +120,18 @@ const otpVerifyLimiter = createRateLimiter({
   message: 'Too many OTP verification attempts. Please request a fresh code after waiting.',
 });
 
+const refreshTokenLimiter = createRateLimiter({
+  name: 'refresh_token',
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  includeIdentifier: false,
+  message: 'Too many session refresh requests. Please wait a moment and try again.',
+});
+
 module.exports = {
   createRateLimiter,
   authLoginLimiter,
   otpRequestLimiter,
   otpVerifyLimiter,
+  refreshTokenLimiter,
 };

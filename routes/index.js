@@ -171,7 +171,7 @@ router.use('/v1/teacher/inventory', teacherInventoryRoutes);
 router.use('/v1/teacher/library', teacherLibraryRoutes);
 
 // ==========================================
-// 5. Parent Portal Routes
+// 5. Parent Portal & Mobile App Routes
 // ==========================================
 router.use('/v1/parent/auth', parentAuthRoutes);
 router.use('/v1/parent/dashboard', parentDashboardRoutes);
@@ -180,7 +180,7 @@ router.use('/v1/parent/inventory', parentInventoryRoutes);
 router.use('/v1/parent/library', parentLibraryRoutes);
 
 // ==========================================
-// 6. Student Portal Routes
+// 6. Student Portal & Mobile App Routes
 // ==========================================
 router.use('/v1/student/auth', studentAuthRoutes);
 router.use('/v1/student/library', studentLibraryRoutes);

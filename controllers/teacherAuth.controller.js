@@ -1,17 +1,50 @@
 const TeacherModel = require('../models/teacher.model');
 const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
-const { generateToken } = require('../utils/jwt.util');
+const {
+  generateToken,
+  generateAccessToken,
+  verifyToken,
+  decodeTokenUnsafe,
+  resolveAccessTokenSeconds,
+} = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const { pool } = require('../config/db.config');
 const PasscodeService = require('../services/passcode.service');
 const SessionRevocationService = require('../services/sessionRevocation.service');
+const RefreshTokenModel = require('../models/refreshToken.model');
 
 class TeacherAuthController {
+  static _parseRememberMe(body = {}) {
+    const raw = body?.rememberMe ?? body?.remember_me;
+    return raw === true || raw === 'true' || raw === 1 || raw === '1';
+  }
+
+  static _getBaseCookieOptions() {
+    return {
+      httpOnly: true,
+      secure: config.nodeEnv === 'production',
+      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
+    };
+  }
+
+  static _clearTeacherCookies(res) {
+    const refreshCookieName = config.refreshToken?.teacherCookieName || 'growvidya_teacher_refresh';
+    const refreshCookiePath = config.refreshToken?.cookiePath || '/api';
+    const baseOpts = TeacherAuthController._getBaseCookieOptions();
+
+    res.clearCookie('growvidya_teacher_session', { ...baseOpts, path: '/' });
+    res.clearCookie(refreshCookieName, { ...baseOpts, path: refreshCookiePath });
+  }
+
   /**
-   * Helper to issue session cookie & JWT token for teacher
+   * Helper to issue session cookie & JWT token for teacher.
+   * Web sessions receive a short-lived access JWT (15m) + rotating HttpOnly refresh token
+   * (30d when rememberMe=true, 1d when rememberMe=false).
+   * Mobile /staff-app/auth/* callers pass legacyLongLived=true for Bearer compatibility.
    */
-  static async _issueSession(teacher, res, message = 'Teacher authentication successful.') {
+  static async _issueSession(teacher, res, message = 'Teacher authentication successful.', options = {}) {
+    const { rememberMe = false, req = null, legacyLongLived = false } = options || {};
     if (teacher.school_id) {
       const [sRows] = await pool.query('SELECT status FROM school_master WHERE id = ? LIMIT 1', [teacher.school_id]);
       if (sRows.length > 0 && Number(sRows[0].status) !== 1) {
@@ -43,28 +76,64 @@ class TeacherAuthController {
       portalType: 'TeacherPortal',
     };
 
-    const token = generateToken(tokenPayload);
-
-    const cookieOptions = {
-      httpOnly: true,
-      secure: config.nodeEnv === 'production',
-      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-      maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
-      path: '/',
-    };
-
-    res.cookie('growvidya_teacher_session', token, cookieOptions);
-
     // Fetch full teacher profile including joined relations
     const fullTeacher = (await TeacherModel.findAuthProfileById(teacher.id)) || teacher;
     const { password: _, passcode: __, otp: ___, ...safeTeacher } = fullTeacher;
+    const formattedTeacher = TeacherAuthController._formatTeacherResponse(safeTeacher);
+    const baseCookieOpts = TeacherAuthController._getBaseCookieOptions();
+
+    if (legacyLongLived) {
+      const token = generateToken(tokenPayload);
+      res.cookie('growvidya_teacher_session', token, {
+        ...baseCookieOpts,
+        maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
+        path: '/',
+      });
+
+      return ApiResponse.success(res, message, {
+        authType: 'hybrid (session + token)',
+        accountType: 'teacher',
+        portalType: 'TeacherPortal',
+        token,
+        teacher: formattedTeacher,
+      });
+    }
+
+    const refreshRecord = await RefreshTokenModel.createToken({
+      portalType: 'TeacherPortal',
+      userId: teacher.id,
+      schoolId: teacher.school_id || null,
+      rememberMe: Boolean(rememberMe),
+      req,
+    });
+
+    const accessSeconds = resolveAccessTokenSeconds(refreshRecord.lifetimeSeconds);
+    const token = generateAccessToken(
+      { ...tokenPayload, sid: refreshRecord.familyId },
+      { maxRemainingSeconds: refreshRecord.lifetimeSeconds }
+    );
+
+    const refreshCookieName = config.refreshToken?.teacherCookieName || 'growvidya_teacher_refresh';
+    res.cookie('growvidya_teacher_session', token, {
+      ...baseCookieOpts,
+      maxAge: accessSeconds * 1000,
+      path: '/',
+    });
+    res.cookie(refreshCookieName, refreshRecord.rawToken, {
+      ...baseCookieOpts,
+      maxAge: refreshRecord.maxAgeMs,
+      path: config.refreshToken?.cookiePath || '/api',
+    });
 
     return ApiResponse.success(res, message, {
-      authType: 'hybrid (session + token)',
+      authType: 'hybrid (session + rotating refresh token)',
       accountType: 'teacher',
       portalType: 'TeacherPortal',
       token,
-      teacher: TeacherAuthController._formatTeacherResponse(safeTeacher),
+      expiresIn: accessSeconds,
+      rememberMe: refreshRecord.rememberMe,
+      sessionExpiresAt: refreshRecord.expiresAt.toISOString(),
+      teacher: formattedTeacher,
     });
   }
 
@@ -149,7 +218,11 @@ class TeacherAuthController {
           .catch(() => {});
       }
 
-      return await TeacherAuthController._issueSession(teacher, res, 'Teacher authentication successful.');
+      return await TeacherAuthController._issueSession(teacher, res, 'Teacher authentication successful.', {
+        rememberMe: TeacherAuthController._parseRememberMe(req.body),
+        req,
+        legacyLongLived: Boolean(req._legacyLongLivedSession),
+      });
     } catch (error) {
       next(error);
     }
@@ -283,7 +356,11 @@ class TeacherAuthController {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
 
-      return await TeacherAuthController._issueSession(teacher, res, 'Teacher authenticated successfully via OTP.');
+      return await TeacherAuthController._issueSession(teacher, res, 'Teacher authenticated successfully via OTP.', {
+        rememberMe: TeacherAuthController._parseRememberMe(req.body),
+        req,
+        legacyLongLived: Boolean(req._legacyLongLivedSession),
+      });
     } catch (error) {
       next(error);
     }
@@ -438,6 +515,7 @@ class TeacherAuthController {
       );
       PasscodeService.consumePasswordResetToken(tokenVerify.payload);
       SessionRevocationService.revokeUserSessions('TeacherPortal', teacherId);
+      await RefreshTokenModel.revokeAllForUser('TeacherPortal', teacherId).catch(() => {});
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -993,6 +1071,11 @@ class TeacherAuthController {
       if (updates.length > 0) {
         params.push(teacherId);
         await pool.query(`UPDATE teacher_master SET ${updates.join(', ')} WHERE id = ?`, params);
+        if (new_password) {
+          await RefreshTokenModel.revokeAllForUser('TeacherPortal', teacherId, {
+            exceptFamilyId: req.user?.sid || null,
+          }).catch(() => {});
+        }
         if (picture !== undefined && existingTeacher.picture && existingTeacher.picture !== (picture || null)) {
           const { hardDeleteFile } = require('../utils/file.util');
           await hardDeleteFile(existingTeacher.picture, { schoolId: existingTeacher.school_id || schoolId });
@@ -1132,22 +1215,192 @@ class TeacherAuthController {
   }
 
   /**
+   * Refresh Teacher Web Session
+   * Rotates the HttpOnly refresh token while preserving the original 30d / 1d ceiling
+   * and issues a fresh short-lived access JWT.
+   */
+  static async refresh(req, res, next) {
+    try {
+      const refreshCookieName = config.refreshToken?.teacherCookieName || 'growvidya_teacher_refresh';
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
+
+      if (!rawRefreshToken) {
+        TeacherAuthController._clearTeacherCookies(res);
+        return ApiResponse.error(res, 'Session expired. Please sign in again.', { code: 'REFRESH_MISSING' }, 401);
+      }
+
+      const rotated = await RefreshTokenModel.rotateToken(rawRefreshToken, 'TeacherPortal', { req });
+      if (!rotated.valid) {
+        if (rotated.reason === 'concurrent_rotation') {
+          return ApiResponse.error(
+            res,
+            'Session was just refreshed in another request.',
+            { code: 'REFRESH_CONCURRENT' },
+            401
+          );
+        }
+        if (rotated.familyId) {
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        }
+        TeacherAuthController._clearTeacherCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your teacher session has expired or been revoked. Please sign in again.',
+          { code: rotated.reason === 'reuse_detected' ? 'REFRESH_REUSE_DETECTED' : 'REFRESH_INVALID' },
+          401
+        );
+      }
+
+      const teacher = await TeacherModel.findAuthProfileById(rotated.userId);
+      if (!teacher || Number(teacher.status) === 4 || !TeacherAuthController._isTeacherActive(teacher)) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        TeacherAuthController._clearTeacherCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your teacher account is inactive or has been removed. Please contact the school administrator.',
+          null,
+          401
+        );
+      }
+
+      if (teacher.school_id) {
+        const [sRows] = await pool.query('SELECT status FROM school_master WHERE id = ? LIMIT 1', [teacher.school_id]);
+        if (sRows.length > 0 && Number(sRows[0].status) !== 1) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          TeacherAuthController._clearTeacherCookies(res);
+          return ApiResponse.error(
+            res,
+            'Your school account has been marked inactive by the Super Admin.',
+            null,
+            403
+          );
+        }
+        const SubscriptionModel = require('../models/subscription.model');
+        const sub = await SubscriptionModel.getSchoolSubscription(teacher.school_id);
+        if (sub && (sub.status === 'suspended' || sub.liveStatus === 'suspended')) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          TeacherAuthController._clearTeacherCookies(res);
+          return ApiResponse.error(
+            res,
+            'Your school subscription has been suspended.',
+            null,
+            403
+          );
+        }
+        if (sub && (sub.liveStatus === 'pending' || (sub.status === 'pending' && !sub.isTrial))) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          TeacherAuthController._clearTeacherCookies(res);
+          return ApiResponse.error(
+            res,
+            'School portal services are awaiting initial activation.',
+            null,
+            403
+          );
+        }
+      }
+
+      const tokenPayload = {
+        userId: teacher.id,
+        teacherId: teacher.id,
+        schoolId: teacher.school_id || null,
+        branchId: teacher.branch_id || null,
+        branch_id: teacher.branch_id || null,
+        schoolName: teacher.school_name || null,
+        schoolLogo: teacher.school_logo || null,
+        email: teacher.email_address,
+        teacherCode: teacher.teacher_id,
+        firstName: teacher.first_name,
+        lastName: teacher.last_name,
+        roleName: 'Teacher',
+        portalType: 'TeacherPortal',
+        sid: rotated.familyId,
+      };
+
+      const accessSeconds = resolveAccessTokenSeconds(rotated.remainingSeconds);
+      const token = generateAccessToken(tokenPayload, {
+        maxRemainingSeconds: rotated.remainingSeconds,
+      });
+
+      const baseCookieOpts = TeacherAuthController._getBaseCookieOptions();
+      res.cookie('growvidya_teacher_session', token, {
+        ...baseCookieOpts,
+        maxAge: accessSeconds * 1000,
+        path: '/',
+      });
+      res.cookie(refreshCookieName, rotated.rawToken, {
+        ...baseCookieOpts,
+        maxAge: rotated.remainingMs,
+        path: config.refreshToken?.cookiePath || '/api',
+      });
+
+      const { password: _, passcode: __, otp: ___, ...safeTeacher } = teacher;
+      return ApiResponse.success(res, 'Teacher session refreshed successfully.', {
+        token,
+        expiresIn: accessSeconds,
+        rememberMe: rotated.rememberMe,
+        sessionExpiresAt: rotated.expiresAt.toISOString(),
+        teacher: TeacherAuthController._formatTeacherResponse(safeTeacher),
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * Teacher Logout Controller
+   * Invalidates the persisted refresh token family + active access token `sid` and clears all cookies.
    */
   static async logout(req, res) {
     try {
-      const cookieName = config.cookie?.name || 'growvidya_session';
-      const cookieOptions = {
-        httpOnly: true,
-        secure: config.nodeEnv === 'production',
-        sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-        path: '/',
-      };
+      const refreshCookieName = config.refreshToken?.teacherCookieName || 'growvidya_teacher_refresh';
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
 
-      res.clearCookie('growvidya_teacher_session', cookieOptions);
+      let accessToken = null;
+      if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        accessToken = req.headers.authorization.split(' ')[1];
+      } else {
+        accessToken =
+          req.cookies?.growvidya_teacher_session ||
+          req.signedCookies?.growvidya_teacher_session ||
+          null;
+      }
 
-      return ApiResponse.success(res, 'Teacher logged out successfully. Session cleared.');
+      const decodedAccess = accessToken ? verifyToken(accessToken) || decodeTokenUnsafe(accessToken) : null;
+      const accessSid = decodedAccess?.sid || null;
+      const accessExp = decodedAccess?.exp || null;
+
+      let revokedFamilyId = null;
+      if (rawRefreshToken) {
+        const revokeRes = await RefreshTokenModel.revokeByRawToken(rawRefreshToken, 'TeacherPortal').catch(() => ({}));
+        revokedFamilyId = revokeRes?.familyId || null;
+      }
+
+      if (revokedFamilyId) {
+        SessionRevocationService.revokeSessionFamily(revokedFamilyId, accessExp);
+      }
+
+      if (accessSid && accessSid !== revokedFamilyId) {
+        await RefreshTokenModel.revokeFamily(accessSid).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(accessSid, accessExp);
+      }
+
+      TeacherAuthController._clearTeacherCookies(res);
+
+      return ApiResponse.success(res, 'Teacher logged out successfully. Session and refresh token invalidated.');
     } catch (error) {
+      TeacherAuthController._clearTeacherCookies(res);
       return ApiResponse.error(res, 'Failed to logout cleanly.', error.message, 500);
     }
   }

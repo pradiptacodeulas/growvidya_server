@@ -1,9 +1,191 @@
 const { pool } = require('../config/db.config');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
-const { hashPassword } = require('../utils/password.util');
 
 class ParentModel {
   static _linksRepaired = false;
+
+  static normalizeEmail(email) {
+    if (email === undefined || email === null) return null;
+    const trimmed = String(email).trim().toLowerCase();
+    return trimmed || null;
+  }
+
+  /**
+   * Ensure clean fresh two-table Parent schema exists:
+   *  - parent_master : global login credentials ONLY (1 unique row per email across the ERP)
+   *  - parent_info   : school & branch-scoped parent profile + inline address fields
+   */
+  static async initTable() {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`parent_master\` (
+        \`id\` INT(11) NOT NULL AUTO_INCREMENT,
+        \`email\` VARCHAR(255) NOT NULL,
+        \`password\` VARCHAR(255) DEFAULT NULL,
+        \`otp\` VARCHAR(10) DEFAULT NULL,
+        \`otp_expires_at\` DATETIME DEFAULT NULL,
+        \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (\`id\`),
+        UNIQUE KEY \`uq_parent_master_email\` (\`email\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`parent_info\` (
+        \`id\` INT(11) NOT NULL AUTO_INCREMENT,
+        \`parent_id\` INT(11) DEFAULT NULL COMMENT 'FK -> parent_master.id (global credential)',
+        \`school_id\` INT(11) NOT NULL DEFAULT 1,
+        \`branch_id\` INT(11) DEFAULT NULL,
+        \`first_name\` VARCHAR(255) DEFAULT NULL,
+        \`last_name\` VARCHAR(255) DEFAULT NULL,
+        \`phone\` VARCHAR(255) DEFAULT NULL,
+        \`occupation\` VARCHAR(255) DEFAULT NULL,
+        \`relation\` VARCHAR(255) DEFAULT NULL,
+        \`parent_type\` INT(11) DEFAULT NULL COMMENT '1=Father, 2=Mother, 3=Guardian',
+        \`picture\` MEDIUMTEXT DEFAULT NULL,
+        \`address1\` MEDIUMTEXT DEFAULT NULL,
+        \`address2\` MEDIUMTEXT DEFAULT NULL,
+        \`country\` INT(11) DEFAULT NULL,
+        \`state\` INT(11) DEFAULT NULL,
+        \`city\` INT(11) DEFAULT NULL,
+        \`postal_code\` VARCHAR(100) DEFAULT NULL,
+        \`address_type\` INT(11) DEFAULT NULL,
+        \`status\` INT(11) NOT NULL DEFAULT 1 COMMENT '1=Active, 2=Inactive, 4=Deleted',
+        \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (\`id\`),
+        KEY \`idx_parent_info_parent_id\` (\`parent_id\`),
+        KEY \`idx_parent_info_school_branch\` (\`school_id\`, \`branch_id\`),
+        KEY \`idx_parent_info_phone\` (\`school_id\`, \`phone\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  }
+
+  /**
+   * Resolve an existing global parent_master row for `email`, or create a brand-new row
+   * with `password = NULL` (parent sets their own password on first Email OTP sign-in).
+   * Never modifies an existing credential's password and never creates duplicate emails.
+   */
+  static async resolveOrCreateGlobalCredential({ email } = {}, conn = pool) {
+    const cleanEmail = ParentModel.normalizeEmail(email);
+    if (!cleanEmail) return null;
+
+    const [existing] = await conn.query(
+      `SELECT id FROM parent_master WHERE LOWER(TRIM(email)) = ? LIMIT 1`,
+      [cleanEmail]
+    );
+    if (existing && existing.length > 0) {
+      return Number(existing[0].id);
+    }
+
+    try {
+      const [ins] = await conn.query(
+        `INSERT INTO parent_master (email, password, created_at) VALUES (?, NULL, NOW())`,
+        [cleanEmail]
+      );
+      return Number(ins.insertId);
+    } catch (err) {
+      if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+        const [retry] = await conn.query(
+          `SELECT id FROM parent_master WHERE LOWER(TRIM(email)) = ? LIMIT 1`,
+          [cleanEmail]
+        );
+        if (retry && retry.length > 0) return Number(retry[0].id);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Delete an unreferenced parent_master row ONLY when zero rows in parent_info
+   * (of ANY status, including soft-deleted status=4 audit records) still point to it.
+   * Triggered strictly when a parent's email is updated or cleared.
+   */
+  static async cleanupOrphanedCredential(accountId, conn = pool) {
+    const id = Number(accountId);
+    if (!Number.isInteger(id) || id <= 0) return false;
+
+    const [delRes] = await conn.query(
+      `DELETE FROM parent_master
+       WHERE id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM parent_info p WHERE p.parent_id = parent_master.id
+         )`,
+      [id]
+    );
+
+    if (delRes && delRes.affectedRows > 0) {
+      try {
+        const RefreshTokenModel = require('./refreshToken.model');
+        await RefreshTokenModel.revokeAllForUser('ParentPortal', id).catch(() => {});
+        const SessionRevocationService = require('../services/sessionRevocation.service');
+        SessionRevocationService.revokeUserSessions('ParentPortal', id);
+      } catch (_) {}
+      return true;
+    }
+    return false;
+  }
+
+  static async findAccountByEmail(email) {
+    const cleanEmail = ParentModel.normalizeEmail(email);
+    if (!cleanEmail) return null;
+    const [rows] = await pool.query(
+      `SELECT id, email, password, otp, otp_expires_at, created_at, updated_at
+       FROM parent_master
+       WHERE LOWER(TRIM(email)) = ?
+       LIMIT 1`,
+      [cleanEmail]
+    );
+    return rows && rows.length > 0 ? rows[0] : null;
+  }
+
+  static async findAccountById(accountId) {
+    const id = Number(accountId);
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const [rows] = await pool.query(
+      `SELECT id, email, password, otp, otp_expires_at, created_at, updated_at
+       FROM parent_master
+       WHERE id = ?
+       LIMIT 1`,
+      [id]
+    );
+    return rows && rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Fetch all active school/branch parent_info profiles linked to a global parent_master account.
+   */
+  static async getProfilesByAccountId(accountId) {
+    const id = Number(accountId);
+    if (!Number.isInteger(id) || id <= 0) return [];
+    const [rows] = await pool.query(
+      `SELECT
+         p.*,
+         pm.email AS email,
+         pm.email AS account_email,
+         p.parent_id AS parent_account_id,
+         sch.school_name,
+         sch.school_code,
+         sch.school_logo,
+         sch.address AS school_address,
+         sch.phone_number AS school_phone,
+         sch.email AS school_email,
+         sch.status AS school_status,
+         brm.branch_name,
+         brm.branch_code,
+         brm.status AS branch_status
+       FROM parent_info p
+       LEFT JOIN parent_master pm ON p.parent_id = pm.id
+       JOIN school_master sch ON p.school_id = sch.id
+       LEFT JOIN branch_master brm ON p.branch_id = brm.id
+       WHERE p.parent_id = ?
+         AND p.status = 1
+         AND sch.status != 4
+       ORDER BY p.id ASC`,
+      [id]
+    );
+    return rows || [];
+  }
 
   /**
    * One-time idempotent repair for any student_to_parent rows previously marked status=4
@@ -14,9 +196,9 @@ class ParentModel {
     try {
       await pool.query(`
         UPDATE student_to_parent stp
-        LEFT JOIN parent_master pf ON pf.id = stp.father_id AND pf.status != 4
-        LEFT JOIN parent_master pm ON pm.id = stp.mother_id AND pm.status != 4
-        LEFT JOIN parent_master pg ON pg.id = stp.guardian_id AND pg.status != 4
+        LEFT JOIN parent_info pf ON pf.id = stp.father_id AND pf.status != 4
+        LEFT JOIN parent_info pm ON pm.id = stp.mother_id AND pm.status != 4
+        LEFT JOIN parent_info pg ON pg.id = stp.guardian_id AND pg.status != 4
         JOIN student_master s ON s.id = stp.student_id
         SET
           stp.father_id = CASE WHEN stp.father_id IS NOT NULL AND pf.id IS NULL THEN NULL ELSE stp.father_id END,
@@ -46,21 +228,31 @@ class ParentModel {
     let sql = `
       SELECT 
         p.id,
+        p.parent_id,
         p.school_id,
+        p.branch_id,
         p.first_name,
         p.last_name,
         CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, '')) AS full_name,
-        p.email,
+        pm.email AS email,
         p.phone,
         p.occupation,
         p.relation,
         p.parent_type,
         p.picture,
+        p.address1,
+        p.address2,
+        p.country,
+        p.state,
+        p.city,
+        p.postal_code,
         p.status,
         p.created_at,
-        MAX(brm.branch_name) AS branch_name,
+        COALESCE(brm_p.branch_name, MAX(brm.branch_name)) AS branch_name,
         COUNT(DISTINCT COALESCE(NULLIF(LOWER(TRIM(s.admission_number)), ''), CAST(s.id AS CHAR))) AS total_children
-      FROM parent_master p
+      FROM parent_info p
+      LEFT JOIN parent_master pm ON p.parent_id = pm.id
+      LEFT JOIN branch_master brm_p ON p.branch_id = brm_p.id
       LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1
       LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4
       LEFT JOIN branch_master brm ON s.branch_id = brm.id
@@ -76,7 +268,7 @@ class ParentModel {
     }
 
     if (search) {
-      sql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR p.email LIKE ? OR p.phone LIKE ?)`;
+      sql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR pm.email LIKE ? OR p.phone LIKE ?)`;
       const searchParam = `%${search}%`;
       params.push(searchParam, searchParam, searchParam, searchParam);
     }
@@ -88,7 +280,7 @@ class ParentModel {
     }
 
     if (email) {
-      sql += ` AND p.email LIKE ?`;
+      sql += ` AND pm.email LIKE ?`;
       params.push(`%${email}%`);
     }
 
@@ -103,8 +295,8 @@ class ParentModel {
     }
 
     if (branchId) {
-      sql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      sql += ` AND (p.branch_id = ? OR (p.branch_id IS NULL AND (s.branch_id = ? OR s.branch_id IS NULL)))`;
+      params.push(Number(branchId), Number(branchId));
     }
 
     sql += ` GROUP BY p.id ORDER BY p.id DESC LIMIT ? OFFSET ?`;
@@ -112,11 +304,12 @@ class ParentModel {
 
     const [rows] = await pool.query(sql, params);
 
-    // Get total count for pagination
+    // Get total count for pagination (strictly matches data query JOIN conditions)
     let countSql = `
       SELECT COUNT(DISTINCT p.id) AS total
-      FROM parent_master p
-      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status != 4
+      FROM parent_info p
+      LEFT JOIN parent_master pm ON p.parent_id = pm.id
+      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1
       LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4
       WHERE (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
@@ -129,7 +322,7 @@ class ParentModel {
     }
 
     if (search) {
-      countSql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR p.email LIKE ? OR p.phone LIKE ?)`;
+      countSql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR pm.email LIKE ? OR p.phone LIKE ?)`;
       const searchParam = `%${search}%`;
       countParams.push(searchParam, searchParam, searchParam, searchParam);
     }
@@ -141,7 +334,7 @@ class ParentModel {
     }
 
     if (email) {
-      countSql += ` AND p.email LIKE ?`;
+      countSql += ` AND pm.email LIKE ?`;
       countParams.push(`%${email}%`);
     }
 
@@ -156,8 +349,8 @@ class ParentModel {
     }
 
     if (branchId) {
-      countSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-      countParams.push(Number(branchId));
+      countSql += ` AND (p.branch_id = ? OR (p.branch_id IS NULL AND (s.branch_id = ? OR s.branch_id IS NULL)))`;
+      countParams.push(Number(branchId), Number(branchId));
     }
 
     const [countRows] = await pool.query(countSql, countParams);
@@ -171,8 +364,16 @@ class ParentModel {
     let sql = `
       SELECT 
         p.*,
-        CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, '')) AS full_name
-      FROM parent_master p
+        pm.email AS email,
+        CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, '')) AS full_name,
+        co.name AS country_name,
+        st.state AS state_name,
+        cit.name AS city_name
+      FROM parent_info p
+      LEFT JOIN parent_master pm ON p.parent_id = pm.id
+      LEFT JOIN countries co ON p.country = co.id
+      LEFT JOIN states st ON p.state = st.id_state
+      LEFT JOIN cities cit ON p.city = cit.id
       WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
     const params = [id, schoolId, schoolId];
@@ -186,20 +387,18 @@ class ParentModel {
 
     const parent = rows[0];
 
-    // Fetch address for this parent
-    const [addrRows] = await pool.query(
-      `SELECT * FROM parent_master_address WHERE parent_id = ? LIMIT 1`,
-      [id]
-    );
-    if (addrRows.length > 0) {
-      parent.address = addrRows[0];
-      parent.country = addrRows[0].country;
-      parent.state = addrRows[0].state;
-      parent.city = addrRows[0].city;
-      parent.postal_code = addrRows[0].postal_code;
-      parent.address1 = addrRows[0].address1;
-      parent.address2 = addrRows[0].address2;
-    }
+    parent.address = {
+      address1: parent.address1 || null,
+      address2: parent.address2 || null,
+      country: parent.country || null,
+      state: parent.state || null,
+      city: parent.city || null,
+      postal_code: parent.postal_code || null,
+      address_type: parent.address_type || null,
+      country_name: parent.country_name || '',
+      state_name: parent.state_name || '',
+      city_name: parent.city_name || '',
+    };
 
     // Resolve both father and mother through student_to_parent link if available
     const [stpRows] = await pool.query(
@@ -213,10 +412,7 @@ class ParentModel {
     if (stpRows.length > 0) {
       const { father_id, mother_id } = stpRows[0];
       if (father_id) {
-        let fSql = `SELECT p.*, a.country, a.state, a.city, a.postal_code, a.address1, a.address2 
-           FROM parent_master p 
-           LEFT JOIN parent_master_address a ON p.id = a.parent_id 
-           WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
+        let fSql = `SELECT p.*, pm.email AS email FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
         const fParams = [father_id, schoolId, schoolId];
         if (branchId) {
           fSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
@@ -226,10 +422,7 @@ class ParentModel {
         if (fRows.length > 0) father = fRows[0];
       }
       if (mother_id) {
-        let mSql = `SELECT p.*, a.country, a.state, a.city, a.postal_code, a.address1, a.address2 
-           FROM parent_master p 
-           LEFT JOIN parent_master_address a ON p.id = a.parent_id 
-           WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
+        let mSql = `SELECT p.*, pm.email AS email FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
         const mParams = [mother_id, schoolId, schoolId];
         if (branchId) {
           mSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
@@ -241,18 +434,17 @@ class ParentModel {
     }
 
     if (!father && !mother) {
-      const parentWithAddr = { ...parent, ...(addrRows[0] || {}) };
-      if (parent.relation === 'Mother' || parent.parent_type === 2) {
-        mother = parentWithAddr;
+      if (parent.relation === 'Mother' || Number(parent.parent_type) === 2) {
+        mother = { ...parent };
       } else {
-        father = parentWithAddr;
+        father = { ...parent };
       }
     } else {
-      if (!mother && (parent.relation === 'Mother' || parent.parent_type === 2)) {
-        mother = { ...parent, ...(addrRows[0] || {}) };
+      if (!mother && (parent.relation === 'Mother' || Number(parent.parent_type) === 2)) {
+        mother = { ...parent };
       }
-      if (!father && (parent.relation === 'Father' || parent.parent_type === 1)) {
-        father = { ...parent, ...(addrRows[0] || {}) };
+      if (!father && (parent.relation === 'Father' || Number(parent.parent_type) === 1)) {
+        father = { ...parent };
       }
     }
 
@@ -312,42 +504,20 @@ class ParentModel {
     return parent;
   }
 
-  static async checkEmail(schoolId, email, excludeId = null, branchId = null) {
-    if (!email || !String(email).trim()) return false;
-    let sql = `SELECT id FROM parent_master WHERE email = ? AND school_id = ? AND status != 4`;
-    const params = [String(email).trim(), schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
-    }
-    if (excludeId) {
-      sql += ` AND id != ?`;
-      params.push(excludeId);
-    }
-    const [rows] = await pool.query(sql, params);
-    return rows.length > 0;
+  /**
+   * Reusing an existing email or mobile number is allowed across schools, branches,
+   * and parents (existing emails link smoothly to the single global parent_master credential).
+   */
+  static async checkEmail() {
+    return false;
   }
 
-  static async checkPhone(schoolId, phone, excludeId = null, branchId = null) {
-    if (!phone || !String(phone).trim()) return false;
-    let sql = `SELECT id FROM parent_master WHERE phone = ? AND school_id = ? AND status != 4`;
-    const params = [String(phone).trim(), schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
-    }
-    if (excludeId) {
-      sql += ` AND id != ?`;
-      params.push(excludeId);
-    }
-    const [rows] = await pool.query(sql, params);
-    return rows.length > 0;
+  static async checkPhone() {
+    return false;
   }
 
-  static async checkDuplicate(schoolId, { email, phone }, excludeId = null, branchId = null) {
-    const isEmailDuplicate = email ? await ParentModel.checkEmail(schoolId, email, excludeId, branchId) : false;
-    const isPhoneDuplicate = phone ? await ParentModel.checkPhone(schoolId, phone, excludeId, branchId) : false;
-    return { isEmailDuplicate, isPhoneDuplicate };
+  static async checkDuplicate() {
+    return { isEmailDuplicate: false, isPhoneDuplicate: false };
   }
 
   static async create(schoolId, data, branchId = null) {
@@ -360,28 +530,19 @@ class ParentModel {
       relation = 'Father',
       parent_type = 1,
       picture = null,
+      address1 = null,
+      address2 = null,
+      country = null,
+      state = null,
+      city = null,
+      postal_code = null,
+      address_type = null,
       status = 1,
     } = data;
 
     const finalBranchId = branchId || data.branch_id || data.branchId || null;
-
-    if (email && String(email).trim()) {
-      const isEmailDup = await ParentModel.checkEmail(schoolId, email, null, finalBranchId);
-      if (isEmailDup) {
-        const err = new Error('A parent with this email address already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
-    }
-
-    if (phone && String(phone).trim()) {
-      const isPhoneDup = await ParentModel.checkPhone(schoolId, phone, null, finalBranchId);
-      if (isPhoneDup) {
-        const err = new Error('A parent with this mobile number already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
-    }
+    const cleanEmail = ParentModel.normalizeEmail(email);
+    const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
 
     const savedPic = picture
       ? await saveBase64File(picture, 'parent/profile', 'Parent-Profile', {
@@ -390,31 +551,37 @@ class ParentModel {
         })
       : null;
 
-    // Use parent's phone number as the default password if no explicit password provided
-    const plainPassword = data.password && String(data.password).trim()
-      ? String(data.password).trim()
-      : (phone && String(phone).trim() ? String(phone).trim() : null);
-    const hashedPassword = plainPassword ? await hashPassword(plainPassword) : null;
+    // Link to existing global parent_master credential or create a new one with password = NULL.
+    // Admins never set or store default passwords for parents.
+    const parentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: cleanEmail });
 
     const sql = `
-      INSERT INTO parent_master (
-        school_id, branch_id, first_name, last_name, email, phone, password,
-        occupation, relation, parent_type, picture, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+      INSERT INTO parent_info (
+        parent_id, school_id, branch_id, first_name, last_name, phone,
+        occupation, relation, parent_type, picture,
+        address1, address2, country, state, city, postal_code, address_type,
+        status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
     `;
 
     const [result] = await pool.query(sql, [
+      parentAccountId,
       schoolId,
       finalBranchId ? Number(finalBranchId) : null,
       first_name,
       last_name,
-      email,
-      phone,
-      hashedPassword,
+      cleanPhone,
       occupation,
       relation,
       parent_type,
       savedPic,
+      address1 || null,
+      address2 || null,
+      country || null,
+      state || null,
+      city || null,
+      postal_code || null,
+      address_type || null,
       Number(status) === 2 ? 2 : 1,
     ]);
 
@@ -431,34 +598,48 @@ class ParentModel {
       relation = 'Father',
       parent_type = 1,
       picture = undefined,
+      address1 = undefined,
+      address2 = undefined,
+      country = undefined,
+      state = undefined,
+      city = undefined,
+      postal_code = undefined,
+      address_type = undefined,
       status = 1,
     } = data;
 
     const finalBranchId = branchId || data.branch_id || data.branchId || null;
+    const cleanEmail = ParentModel.normalizeEmail(email);
+    const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
 
-    if (email && String(email).trim()) {
-      const isEmailDup = await ParentModel.checkEmail(schoolId, email, id, finalBranchId);
-      if (isEmailDup) {
-        const err = new Error('A parent with this email address already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
+    let currentRowSql = `SELECT p.id, p.parent_id, pm.email AS email, p.picture FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
+    const currentRowParams = [id, schoolId, schoolId];
+    if (finalBranchId) {
+      currentRowSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
+      currentRowParams.push(Number(finalBranchId));
     }
+    const [currentRows] = await pool.query(currentRowSql + ' LIMIT 1', currentRowParams);
+    if (!currentRows || currentRows.length === 0) return false;
 
-    if (phone && String(phone).trim()) {
-      const isPhoneDup = await ParentModel.checkPhone(schoolId, phone, id, finalBranchId);
-      if (isPhoneDup) {
-        const err = new Error('A parent with this mobile number already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
+    const currentRow = currentRows[0];
+    const currentEmail = ParentModel.normalizeEmail(currentRow.email);
+    const oldParentAccountId = currentRow.parent_id ? Number(currentRow.parent_id) : null;
+    let nextParentAccountId = oldParentAccountId;
+
+    if (cleanEmail !== currentEmail || (cleanEmail && !nextParentAccountId)) {
+      // Uniform rule:
+      // - blank email -> unlink parent_id = NULL
+      // - existing email in parent_master -> link to existing parent_master.id (never touch password)
+      // - brand-new email -> always INSERT a new parent_master row (password = NULL)
+      // Old parent_master row is cleaned up after UPDATE only if zero parent_info rows still reference it.
+      nextParentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: cleanEmail });
     }
 
     let sql = `
-      UPDATE parent_master SET
+      UPDATE parent_info SET
+        parent_id = ?,
         first_name = ?,
         last_name = ?,
-        email = ?,
         phone = ?,
         occupation = ?,
         relation = ?,
@@ -467,37 +648,48 @@ class ParentModel {
     `;
 
     const params = [
+      nextParentAccountId,
       first_name,
       last_name,
-      email,
-      phone,
+      cleanPhone,
       occupation,
       relation,
       parent_type,
       Number(status) === 2 ? 2 : 1,
     ];
 
-    if (data.password && String(data.password).trim()) {
-      const hashedPassword = await hashPassword(String(data.password).trim());
-      sql += `, password = ?`;
-      params.push(hashedPassword);
-    } else if (phone && String(phone).trim()) {
-      const hashedDefaultPassword = await hashPassword(String(phone).trim());
-      sql += `, password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-      params.push(hashedDefaultPassword);
+    if (address1 !== undefined) {
+      sql += `, address1 = ?`;
+      params.push(address1 || null);
+    }
+    if (address2 !== undefined) {
+      sql += `, address2 = ?`;
+      params.push(address2 || null);
+    }
+    if (country !== undefined) {
+      sql += `, country = ?`;
+      params.push(country || null);
+    }
+    if (state !== undefined) {
+      sql += `, state = ?`;
+      params.push(state || null);
+    }
+    if (city !== undefined) {
+      sql += `, city = ?`;
+      params.push(city || null);
+    }
+    if (postal_code !== undefined) {
+      sql += `, postal_code = ?`;
+      params.push(postal_code || null);
+    }
+    if (address_type !== undefined) {
+      sql += `, address_type = ?`;
+      params.push(address_type || null);
     }
 
-    let oldParentPic = null;
+    const oldParentPic = currentRow.picture || null;
     let nextParentPic = undefined;
     if (picture !== undefined) {
-      try {
-        const [pRows] = await pool.query(
-          'SELECT picture FROM parent_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
-          [id, schoolId, schoolId]
-        );
-        oldParentPic = pRows?.[0]?.picture || null;
-      } catch (_) {}
-
       nextParentPic = picture
         ? await saveBase64File(picture, 'parent/profile', 'Parent-Profile', {
             schoolId,
@@ -520,13 +712,16 @@ class ParentModel {
     if (result.affectedRows > 0 && picture !== undefined && oldParentPic && oldParentPic !== nextParentPic) {
       await hardDeleteFile(oldParentPic, { schoolId });
     }
+    if (result.affectedRows > 0 && oldParentAccountId && oldParentAccountId !== nextParentAccountId) {
+      await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
+    }
     return result.affectedRows > 0;
   }
 
   static async delete(id, schoolId, branchId = null) {
     let oldParentPic = null;
     try {
-      let picSql = `SELECT picture FROM parent_master WHERE id = ? AND (school_id = ? OR ? IS NULL) AND status != 4`;
+      let picSql = `SELECT picture FROM parent_info WHERE id = ? AND (school_id = ? OR ? IS NULL) AND status != 4`;
       const picParams = [id, schoolId, schoolId];
       if (branchId) {
         picSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
@@ -536,7 +731,8 @@ class ParentModel {
       oldParentPic = pRows?.[0]?.picture || null;
     } catch (_) {}
 
-    let sql = `UPDATE parent_master SET status = 4, picture = NULL WHERE id = ? AND (school_id = ? OR ? IS NULL)`;
+    // Soft-delete ONLY this school/branch profile in parent_info; never touch parent_master.
+    let sql = `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND (school_id = ? OR ? IS NULL)`;
     const params = [id, schoolId, schoolId];
     if (branchId) {
       sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
@@ -622,105 +818,93 @@ class ParentModel {
   // PARENT AUTH & PORTAL METHODS
   // ==========================================
 
-  static async findAllByLoginIdentifier(identifier, schoolFilter = null) {
-    const trimmed = String(identifier || '').trim();
-    if (!trimmed) return [];
-
+  static async findAuthProfileById(profileId, accountId = null) {
     let sql = `
       SELECT 
         p.*,
+        pm.id AS parent_account_id,
+        pm.email AS email,
+        pm.email AS account_email,
+        pm.password AS password,
         sch.school_name,
         sch.school_code,
         sch.school_logo,
         sch.address AS school_address,
         sch.phone_number AS school_phone,
-        sch.email AS school_email
-      FROM parent_master p
+        sch.email AS school_email,
+        brm.branch_name,
+        brm.branch_code,
+        co.name AS country_name,
+        st.state AS state_name,
+        cit.name AS city_name
+      FROM parent_info p
+      LEFT JOIN parent_master pm ON p.parent_id = pm.id
       LEFT JOIN school_master sch ON p.school_id = sch.id
-      WHERE p.email = ?
-        AND p.status = 1
+      LEFT JOIN branch_master brm ON p.branch_id = brm.id
+      LEFT JOIN countries co ON p.country = co.id
+      LEFT JOIN states st ON p.state = st.id_state
+      LEFT JOIN cities cit ON p.city = cit.id
+      WHERE p.id = ? AND p.status = 1
     `;
-    const params = [trimmed];
-    if (schoolFilter) {
-      const numericId = Number(schoolFilter);
-      if (Number.isInteger(numericId) && numericId > 0) {
-        sql += ` AND p.school_id = ?`;
-        params.push(numericId);
-      } else {
-        sql += ` AND UPPER(sch.school_code) = ?`;
-        params.push(String(schoolFilter).trim().toUpperCase());
-      }
+    const params = [profileId];
+    if (accountId) {
+      sql += ` AND p.parent_id = ?`;
+      params.push(Number(accountId));
     }
-    sql += ` ORDER BY p.id DESC LIMIT 10`;
+    sql += ` LIMIT 1`;
 
     const [rows] = await pool.query(sql, params);
-    return rows || [];
-  }
-
-  static async findByLoginIdentifier(identifier) {
-    const rows = await this.findAllByLoginIdentifier(identifier);
-    return rows && rows.length > 0 ? rows[0] : null;
-  }
-
-  static async findAuthProfileById(parentId) {
-    const sql = `
-      SELECT 
-        p.*,
-        sch.school_name,
-        sch.school_logo,
-        sch.address AS school_address,
-        sch.phone_number AS school_phone,
-        sch.email AS school_email
-      FROM parent_master p
-      LEFT JOIN school_master sch ON p.school_id = sch.id
-      WHERE p.id = ? AND p.status = 1
-      LIMIT 1
-    `;
-
-    const [rows] = await pool.query(sql, [parentId]);
     if (!rows || rows.length === 0) return null;
     const parent = rows[0];
 
-    // Fetch Address Details
-    try {
-      const [addrRows] = await pool.query(
-        `SELECT pa.*, co.name AS country_name, st.state AS state_name, cit.name AS city_name
-         FROM parent_master_address pa
-         LEFT JOIN countries co ON pa.country = co.id
-         LEFT JOIN states st ON pa.state = st.id_state
-         LEFT JOIN cities cit ON pa.city = cit.id
-         WHERE pa.parent_id = ?
-         ORDER BY pa.id DESC LIMIT 1`,
-        [parentId]
-      );
-      if (addrRows && addrRows.length > 0) {
-        parent.address_info = addrRows[0];
-        parent.address1 = addrRows[0].address1 || '';
-        parent.address2 = addrRows[0].address2 || '';
-        parent.country = addrRows[0].country || null;
-        parent.country_name = addrRows[0].country_name || '';
-        parent.state = addrRows[0].state || null;
-        parent.state_name = addrRows[0].state_name || '';
-        parent.city = addrRows[0].city || null;
-        parent.city_name = addrRows[0].city_name || '';
-        parent.postal_code = addrRows[0].postal_code || '';
-      }
-    } catch (e) {
-      console.error('Error fetching parent address in findAuthProfileById:', e.message);
-    }
+    parent.email = parent.account_email || parent.email || '';
+    parent.address_info = {
+      address1: parent.address1 || '',
+      address2: parent.address2 || '',
+      country: parent.country || null,
+      country_name: parent.country_name || '',
+      state: parent.state || null,
+      state_name: parent.state_name || '',
+      city: parent.city || null,
+      city_name: parent.city_name || '',
+      postal_code: parent.postal_code || '',
+    };
+    parent.address1 = parent.address1 || '';
+    parent.address2 = parent.address2 || '';
+    parent.country_name = parent.country_name || '';
+    parent.state_name = parent.state_name || '';
+    parent.city_name = parent.city_name || '';
+    parent.postal_code = parent.postal_code || '';
 
-    // Fetch Children
-    parent.children = await this.getChildrenByParentId(parentId, parent.school_id);
+    // Scoped children for this active profile & school (keeps single-school child routes IDOR-safe)
+    parent.children = await this.getChildrenByParentId(profileId, parent.school_id);
 
     return parent;
   }
 
-  static async getChildrenByParentId(parentId, schoolId) {
+  /**
+   * Fetch all non-deleted children linked across ALL accessible school/branch parent_info profiles
+   * belonging to a global parent_master account (used by the cross-school Child Switcher).
+   */
+  static async getChildrenByAccountId(accountId, accessibleProfileIds = null) {
     await ParentModel.repairCorruptedStudentParentLinks();
+
+    let profileIds = Array.isArray(accessibleProfileIds)
+      ? accessibleProfileIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+      : null;
+
+    if (!profileIds) {
+      const profiles = await this.getProfilesByAccountId(accountId);
+      profileIds = profiles.map((p) => Number(p.id));
+    }
+    if (profileIds.length === 0) return [];
+
+    const placeholders = profileIds.map(() => '?').join(',');
     const childrenSql = `
       SELECT 
         s.id AS student_id,
         s.id,
+        s.school_id,
         s.branch_id,
         s.admission_number,
         s.roll_number,
@@ -737,9 +921,115 @@ class ParentModel {
         s.class AS class_id,
         sec.section_name,
         s.section AS section_id,
-        s.picture
+        s.picture,
+        sch.school_name,
+        sch.school_code,
+        sch.school_logo,
+        brm.branch_name,
+        brm.branch_code,
+        p.id AS parent_profile_id
+      FROM parent_info p
+      JOIN student_to_parent stp
+        ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id)
+        AND stp.status != 4
+      JOIN student_master s
+        ON stp.student_id = s.id
+        AND s.school_id = p.school_id
+        AND s.status != 4
+      JOIN school_master sch ON s.school_id = sch.id
+      LEFT JOIN branch_master brm ON s.branch_id = brm.id
+      LEFT JOIN gender_master g ON g.id = s.gender
+      LEFT JOIN class_master cm ON s.class = cm.id
+      LEFT JOIN section_master sec ON s.section = sec.id
+      WHERE p.id IN (${placeholders})
+        AND p.status = 1
+      ORDER BY (s.status = 1) DESC, (p.id = stp.guardian_id) DESC, p.parent_type ASC, s.school_id ASC, s.id DESC
+    `;
+
+    const [children] = await pool.query(childrenSql, profileIds);
+    const seenKeys = new Set();
+    const uniqueChildren = [];
+    for (const c of children || []) {
+      const adm = c.admission_number && String(c.admission_number).trim()
+        ? String(c.admission_number).trim().toLowerCase()
+        : '';
+      // Include school_id in dedup key so identical admission numbers across different schools never collide
+      const key = adm ? `${c.school_id}_adm_${adm}` : `${c.school_id}_id_${c.id}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        uniqueChildren.push(c);
+      }
+    }
+    return uniqueChildren;
+  }
+
+  /**
+   * Fetch all active parent_info.id rows belonging to a global parent_master account
+   * within a specific school (used for account-scoped IDOR checks and notice targeting).
+   */
+  static async getActiveProfileIdsInSchool(accountId, schoolId) {
+    const accId = Number(accountId);
+    const sId = Number(schoolId);
+    if (!Number.isInteger(accId) || accId <= 0 || !Number.isInteger(sId) || sId <= 0) {
+      return [];
+    }
+    const [rows] = await pool.query(
+      `SELECT id
+       FROM parent_info
+       WHERE parent_id = ? AND school_id = ? AND status = 1
+       ORDER BY id ASC`,
+      [accId, sId]
+    );
+    return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isInteger(id) && id > 0);
+  }
+
+  /**
+   * Fetch all non-deleted children in a specific school linked to ANY active parent_info row
+   * belonging to a global parent_master account (keeps single-school child routes IDOR-safe
+   * while allowing a parent with multiple parent_info profiles under one email to switch children
+   * without switching their logged-in parent identity).
+   */
+  static async getChildrenByAccountInSchool(accountId, schoolId) {
+    const profileIds = await this.getActiveProfileIdsInSchool(accountId, schoolId);
+    if (profileIds.length === 0) return [];
+    const allInSchool = await this.getChildrenByAccountId(accountId, profileIds);
+    return (allInSchool || []).filter((c) => Number(c.school_id) === Number(schoolId));
+  }
+
+  static async getChildrenByParentId(parentId, schoolId) {
+    await ParentModel.repairCorruptedStudentParentLinks();
+    const childrenSql = `
+      SELECT 
+        s.id AS student_id,
+        s.id,
+        s.school_id,
+        s.branch_id,
+        s.admission_number,
+        s.roll_number,
+        s.first_name,
+        s.last_name,
+        CONCAT(s.first_name, ' ', s.last_name) AS full_name,
+        g.gender AS gender,
+        s.admission_date,
+        s.date_of_birth,
+        s.blood_group,
+        s.status,
+        s.status AS student_status,
+        cm.class_name,
+        s.class AS class_id,
+        sec.section_name,
+        s.section AS section_id,
+        s.picture,
+        sch.school_name,
+        sch.school_code,
+        sch.school_logo,
+        brm.branch_name,
+        brm.branch_code,
+        ? AS parent_profile_id
       FROM student_to_parent stp
       JOIN student_master s ON stp.student_id = s.id
+      LEFT JOIN school_master sch ON s.school_id = sch.id
+      LEFT JOIN branch_master brm ON s.branch_id = brm.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN class_master cm ON s.class = cm.id
       LEFT JOIN section_master sec ON s.section = sec.id
@@ -749,13 +1039,13 @@ class ParentModel {
       GROUP BY s.id
       ORDER BY (s.status = 1) DESC, s.id DESC
     `;
-    const [children] = await pool.query(childrenSql, [parentId, parentId, parentId, schoolId, schoolId]);
+    const [children] = await pool.query(childrenSql, [Number(parentId), parentId, parentId, parentId, schoolId, schoolId]);
     const seenKeys = new Set();
     const uniqueChildren = [];
     for (const c of children || []) {
       const key = c.admission_number && String(c.admission_number).trim()
-        ? `adm_${String(c.admission_number).trim().toLowerCase()}`
-        : `id_${c.id}`;
+        ? `${c.school_id}_adm_${String(c.admission_number).trim().toLowerCase()}`
+        : `${c.school_id}_id_${c.id}`;
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
         uniqueChildren.push(c);
@@ -906,9 +1196,10 @@ class ParentModel {
         if (uniqueIds.length > 0) {
           const placeholders = uniqueIds.map(() => '?').join(',');
           const [pRows] = await pool.query(
-            `SELECT id, first_name, last_name, email, phone, occupation, relation, parent_type
-             FROM parent_master
-             WHERE id IN (${placeholders}) AND status != 4`,
+            `SELECT p.id, p.first_name, p.last_name, pm.email AS email, p.phone, p.occupation, p.relation, p.parent_type
+             FROM parent_info p
+             LEFT JOIN parent_master pm ON p.parent_id = pm.id
+             WHERE p.id IN (${placeholders}) AND p.status != 4`,
             uniqueIds
           );
           const byId = new Map((pRows || []).map((row) => [Number(row.id), row]));
@@ -1520,10 +1811,29 @@ class ParentModel {
     }
   }
 
-  static async getChildStudyMaterials(studentId, schoolId, classId) {
+  static async getChildStudyMaterials(studentId, schoolId, classId, options = {}) {
+    const isPaginated =
+      options &&
+      ((options.page !== undefined && options.page !== null && options.page !== '') ||
+        (options.limit !== undefined && options.limit !== null && options.limit !== ''));
+
     try {
-      const [materials] = await pool.query(
-        `SELECT 
+      const fromAndJoins = `
+         FROM study_materials sm
+         LEFT JOIN subject_master sub ON sm.subject_id = sub.id
+         LEFT JOIN class_master cm ON sm.class_id = cm.id
+         LEFT JOIN section_master sec ON sm.section_id = sec.id
+         LEFT JOIN material_types mt ON sm.material_type_id = mt.id
+      `;
+      const baseWhere = `
+         WHERE (sm.class_id = ? OR sm.class_id IS NULL OR ? IS NULL)
+           AND (sm.school_id = ? OR ? IS NULL)
+           AND sm.status = 1
+      `;
+      const baseParams = [classId, classId, schoolId, schoolId];
+
+      const selectCols = `
+        SELECT
           sm.id,
           sm.school_id,
           sm.academic_year_id,
@@ -1550,21 +1860,99 @@ class ParentModel {
           cm.class_name,
           sec.section_name,
           mt.material_type_name
-         FROM study_materials sm
-         LEFT JOIN subject_master sub ON sm.subject_id = sub.id
-         LEFT JOIN class_master cm ON sm.class_id = cm.id
-         LEFT JOIN section_master sec ON sm.section_id = sec.id
-         LEFT JOIN material_types mt ON sm.material_type_id = mt.id
-         WHERE (sm.class_id = ? OR sm.class_id IS NULL OR ? IS NULL) 
-           AND (sm.school_id = ? OR ? IS NULL) 
-           AND sm.status = 1
-         ORDER BY sm.id DESC`,
-        [classId, classId, schoolId, schoolId]
-      );
-      return materials || [];
+      `;
+
+      if (!isPaginated) {
+        const [materials] = await pool.query(
+          `${selectCols} ${fromAndJoins} ${baseWhere} ORDER BY sm.id DESC`,
+          baseParams
+        );
+        return materials || [];
+      }
+
+      const safePage = Math.max(1, parseInt(options.page, 10) || 1);
+      const safeLimit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || 12));
+      const offset = (safePage - 1) * safeLimit;
+
+      let filterSql = baseWhere;
+      const filterParams = [...baseParams];
+
+      const rawSearch = String(options.search || '').trim();
+      if (rawSearch) {
+        const likeTerm = `%${rawSearch}%`;
+        filterSql += ` AND (
+          sm.title LIKE ?
+          OR sm.description LIKE ?
+          OR sm.chapter LIKE ?
+          OR sub.subject_name LIKE ?
+          OR mt.material_type_name LIKE ?
+        )`;
+        filterParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+      }
+
+      const rawType = String(options.materialTypeId ?? '').trim();
+      if (rawType) {
+        if (/^\d+$/.test(rawType)) {
+          filterSql += ` AND sm.material_type_id = ?`;
+          filterParams.push(Number(rawType));
+        } else {
+          filterSql += ` AND LOWER(TRIM(mt.material_type_name)) = LOWER(TRIM(?))`;
+          filterParams.push(rawType);
+        }
+      }
+
+      const rawSubject = String(options.subjectId ?? '').trim();
+      if (rawSubject) {
+        if (/^\d+$/.test(rawSubject)) {
+          filterSql += ` AND sm.subject_id = ?`;
+          filterParams.push(Number(rawSubject));
+        } else {
+          filterSql += ` AND LOWER(TRIM(sub.subject_name)) = LOWER(TRIM(?))`;
+          filterParams.push(rawSubject);
+        }
+      }
+
+      const [[countRows], [materials], [subjectRows]] = await Promise.all([
+        pool.query(`SELECT COUNT(*) AS total ${fromAndJoins} ${filterSql}`, filterParams),
+        pool.query(
+          `${selectCols} ${fromAndJoins} ${filterSql} ORDER BY sm.id DESC LIMIT ? OFFSET ?`,
+          [...filterParams, safeLimit, offset]
+        ),
+        pool.query(
+          `SELECT DISTINCT sm.subject_id AS id, sub.subject_name AS name
+           ${fromAndJoins}
+           ${baseWhere} AND sub.subject_name IS NOT NULL AND TRIM(sub.subject_name) != ''
+           ORDER BY sub.subject_name ASC`,
+          baseParams
+        ),
+      ]);
+
+      const total = Number(countRows?.[0]?.total || 0);
+      const totalPages = Math.ceil(total / safeLimit) || 1;
+
+      return {
+        items: materials || [],
+        subjects: (subjectRows || []).map((r) => ({
+          id: r.id || r.name,
+          name: r.name,
+        })),
+        pagination: {
+          total,
+          page: safePage,
+          limit: safeLimit,
+          totalPages,
+          hasMore: safePage < totalPages,
+        },
+      };
     } catch (e) {
       console.error('Error fetching child study materials:', e);
-      return [];
+      return isPaginated
+        ? {
+            items: [],
+            subjects: [],
+            pagination: { total: 0, page: 1, limit: 12, totalPages: 1, hasMore: false },
+          }
+        : [];
     }
   }
 
@@ -1752,10 +2140,40 @@ class ParentModel {
     }
   }
 
-  static async getChildDocuments(studentId, schoolId) {
+  static async getChildDocuments(studentId, schoolId, options = {}) {
+    const isPaginated =
+      options &&
+      ((options.page !== undefined && options.page !== null && options.page !== '') ||
+        (options.limit !== undefined && options.limit !== null && options.limit !== ''));
+
+    const formatDocRow = (doc) => {
+      let attachment = (doc.attachments || '').trim();
+      let fileUrl = '';
+      if (attachment) {
+        if (attachment.startsWith('http://') || attachment.startsWith('https://') || attachment.startsWith('data:')) {
+          fileUrl = attachment;
+        } else {
+          const clean = attachment.replace(/^\//, '');
+          if (clean.startsWith('upload/')) {
+            fileUrl = `/${clean}`;
+          } else if (clean.startsWith('student/')) {
+            fileUrl = `/upload/${clean}`;
+          } else {
+            fileUrl = `/upload/student/attachment/${clean}`;
+          }
+        }
+      }
+      return {
+        ...doc,
+        file_url: fileUrl,
+      };
+    };
+
     try {
-      const [rows] = await pool.query(
-        `SELECT 
+      const baseWhere = `WHERE sd.student_id = ? AND (sd.school_id = ? OR ? IS NULL) AND sd.status != 0 AND sd.status != 4`;
+      const baseParams = [studentId, schoolId, schoolId];
+      const selectSql = `
+        SELECT
           sd.id,
           sd.school_id,
           sd.student_id,
@@ -1767,45 +2185,59 @@ class ParentModel {
           dtm.document_type_name
          FROM student_document sd
          LEFT JOIN document_type_master dtm ON sd.document_type = dtm.id
-         WHERE sd.student_id = ? AND (sd.school_id = ? OR ? IS NULL) AND sd.status != 0 AND sd.status != 4
-         ORDER BY sd.id DESC`,
-        [studentId, schoolId, schoolId]
-      );
+         ${baseWhere}
+      `;
 
-      return (rows || []).map((doc) => {
-        let attachment = (doc.attachments || '').trim();
-        let fileUrl = '';
-        if (attachment) {
-          if (attachment.startsWith('http://') || attachment.startsWith('https://') || attachment.startsWith('data:')) {
-            fileUrl = attachment;
-          } else {
-            const clean = attachment.replace(/^\//, '');
-            if (clean.startsWith('upload/')) {
-              fileUrl = `/${clean}`;
-            } else if (clean.startsWith('student/')) {
-              fileUrl = `/upload/${clean}`;
-            } else {
-              fileUrl = `/upload/student/attachment/${clean}`;
-            }
-          }
-        }
-        return {
-          ...doc,
-          file_url: fileUrl,
-        };
-      });
+      if (!isPaginated) {
+        const [rows] = await pool.query(`${selectSql} ORDER BY sd.id DESC`, baseParams);
+        return (rows || []).map(formatDocRow);
+      }
+
+      const safePage = Math.max(1, parseInt(options.page, 10) || 1);
+      const safeLimit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || 12));
+      const offset = (safePage - 1) * safeLimit;
+
+      const [[countRows], [rows]] = await Promise.all([
+        pool.query(`SELECT COUNT(*) AS total FROM student_document sd ${baseWhere}`, baseParams),
+        pool.query(`${selectSql} ORDER BY sd.id DESC LIMIT ? OFFSET ?`, [...baseParams, safeLimit, offset]),
+      ]);
+
+      const total = Number(countRows?.[0]?.total || 0);
+      const totalPages = Math.ceil(total / safeLimit) || 1;
+
+      return {
+        items: (rows || []).map(formatDocRow),
+        pagination: {
+          total,
+          page: safePage,
+          limit: safeLimit,
+          totalPages,
+          hasMore: safePage < totalPages,
+        },
+      };
     } catch (e) {
       console.error('Error fetching child documents:', e);
-      return [];
+      return isPaginated
+        ? {
+            items: [],
+            pagination: { total: 0, page: 1, limit: 12, totalPages: 1, hasMore: false },
+          }
+        : [];
     }
   }
 
-  static async updateParentProfile(parentId, schoolId, data) {
+  static async updateParentProfile(profileId, parentAccountId, schoolId, data) {
+    // Support legacy 3-argument signature (profileId, schoolId, data) defensively
+    if (data === undefined && typeof schoolId === 'object' && schoolId !== null) {
+      data = schoolId;
+      schoolId = parentAccountId;
+      parentAccountId = null;
+    }
+
     const {
       first_name,
       last_name,
       phone,
-      email,
       occupation,
       picture,
       password,
@@ -1815,25 +2247,7 @@ class ParentModel {
       state,
       city,
       postal_code,
-    } = data;
-
-    if (email && String(email).trim()) {
-      const isEmailDup = await ParentModel.checkEmail(schoolId, email, parentId);
-      if (isEmailDup) {
-        const err = new Error('A parent with this email address already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
-    }
-
-    if (phone && String(phone).trim()) {
-      const isPhoneDup = await ParentModel.checkPhone(schoolId, phone, parentId);
-      if (isPhoneDup) {
-        const err = new Error('A parent with this mobile number already exists.');
-        err.statusCode = 400;
-        throw err;
-      }
-    }
+    } = data || {};
 
     const updates = [];
     const params = [];
@@ -1850,97 +2264,75 @@ class ParentModel {
       updates.push('phone = ?');
       params.push(phone);
     }
-    if (email !== undefined) {
-      updates.push('email = ?');
-      params.push(email);
-    }
     if (occupation !== undefined) {
       updates.push('occupation = ?');
       params.push(occupation);
     }
+    if (address1 !== undefined) {
+      updates.push('address1 = ?');
+      params.push(address1 || null);
+    }
+    if (address2 !== undefined) {
+      updates.push('address2 = ?');
+      params.push(address2 || null);
+    }
+    if (country !== undefined) {
+      updates.push('country = ?');
+      params.push(country || null);
+    }
+    if (state !== undefined) {
+      updates.push('state = ?');
+      params.push(state || null);
+    }
+    if (city !== undefined) {
+      updates.push('city = ?');
+      params.push(city || null);
+    }
+    if (postal_code !== undefined) {
+      updates.push('postal_code = ?');
+      params.push(postal_code || null);
+    }
+
     let oldProfilePic = null;
-    if (picture !== undefined) {
+    let resolvedAccountId = parentAccountId ? Number(parentAccountId) : null;
+
+    if (picture !== undefined || !resolvedAccountId) {
       try {
-        const [pRows] = await pool.query('SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [parentId, schoolId]);
-        oldProfilePic = pRows?.[0]?.picture || null;
+        const [pRows] = await pool.query(
+          'SELECT parent_id, picture FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1',
+          [profileId, schoolId]
+        );
+        if (pRows && pRows[0]) {
+          oldProfilePic = pRows[0].picture || null;
+          if (!resolvedAccountId && pRows[0].parent_id) {
+            resolvedAccountId = Number(pRows[0].parent_id);
+          }
+        }
       } catch (_) {}
+    }
+
+    if (picture !== undefined) {
       updates.push('picture = ?');
       params.push(picture);
     }
-    if (password) {
-      updates.push('password = ?');
-      params.push(password);
-    }
 
     if (updates.length > 0) {
-      params.push(parentId);
-      params.push(schoolId);
-      await pool.query(`UPDATE parent_master SET ${updates.join(', ')} WHERE id = ? AND school_id = ?`, params);
+      params.push(profileId, schoolId);
+      await pool.query(`UPDATE parent_info SET ${updates.join(', ')} WHERE id = ? AND school_id = ?`, params);
       if (picture !== undefined && oldProfilePic && oldProfilePic !== (picture || null)) {
         await hardDeleteFile(oldProfilePic, { schoolId });
       }
     }
 
-    // Sync Address into parent_master_address
-    if (
-      address1 !== undefined ||
-      address2 !== undefined ||
-      country !== undefined ||
-      state !== undefined ||
-      city !== undefined ||
-      postal_code !== undefined
-    ) {
-      const [addrExists] = await pool.query(
-        `SELECT id FROM parent_master_address WHERE parent_id = ? ORDER BY id DESC LIMIT 1`,
-        [parentId]
+    // Parent self-service password change writes strictly to global parent_master
+    if (password && resolvedAccountId) {
+      await pool.query(
+        `UPDATE parent_master SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ?`,
+        [password, resolvedAccountId]
       );
-
-      if (addrExists && addrRowsHasId(addrExists)) {
-        await pool.query(
-          `UPDATE parent_master_address SET 
-            address1 = COALESCE(?, address1),
-            address2 = COALESCE(?, address2),
-            country = COALESCE(?, country),
-            state = COALESCE(?, state),
-            city = COALESCE(?, city),
-            postal_code = COALESCE(?, postal_code)
-           WHERE id = ?`,
-          [
-            address1 || null,
-            address2 || null,
-            country || null,
-            state || null,
-            city || null,
-            postal_code || null,
-            addrExists[0].id,
-          ]
-        );
-      } else {
-        let parentBranchId = data.branch_id || data.branchId || null;
-        if (!parentBranchId) {
-          const [pRows] = await pool.query(`SELECT branch_id FROM parent_master WHERE id = ?`, [parentId]);
-          parentBranchId = pRows[0]?.branch_id || null;
-        }
-
-        await pool.query(
-          `INSERT INTO parent_master_address (school_id, branch_id, parent_id, country, state, city, postal_code, address1, address2, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-          [
-            schoolId,
-            parentBranchId ? Number(parentBranchId) : null,
-            parentId,
-            country || null,
-            state || null,
-            city || null,
-            postal_code || null,
-            address1 || null,
-            address2 || null,
-          ]
-        );
-      }
     }
 
-    return await this.findAuthProfileById(parentId);
+    return await this.findAuthProfileById(profileId, resolvedAccountId);
   }
 
   static async updateChildProfile(studentId, schoolId, parentId, data) {
@@ -2098,10 +2490,6 @@ class ParentModel {
       throw e;
     }
   }
-}
-
-function addrRowsHasId(rows) {
-  return Array.isArray(rows) && rows.length > 0 && rows[0]?.id;
 }
 
 module.exports = ParentModel;

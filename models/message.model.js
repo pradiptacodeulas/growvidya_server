@@ -88,7 +88,7 @@ class MessageModel {
     } else if (r === 'student') {
       sql = 'SELECT id FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
     } else if (r === 'parent') {
-      sql = 'SELECT id FROM parent_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
+      sql = 'SELECT id FROM parent_info WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
     } else if (r === 'admin') {
       sql = 'SELECT id FROM user_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
     } else {
@@ -390,14 +390,14 @@ class MessageModel {
       teacherSql += ` ORDER BY t.first_name ASC`;
       const [teachers] = await pool.query(teacherSql, teacherParams);
 
-      // 3. Parents from parent_master
+      // 3. Parents from parent_info
       let parentSql = `SELECT 
           p.id,
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
           'parent' AS role,
           'Parent' AS role_name,
           p.picture,
-          p.email,
+          pm.email AS email,
           p.phone,
           (
             SELECT GROUP_CONCAT(DISTINCT CONCAT(s.first_name, ' ', s.last_name) SEPARATOR ', ')
@@ -406,7 +406,8 @@ class MessageModel {
             WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
               AND (s.status = 1 OR s.status = '1')
           ) AS child_name
-        FROM parent_master p
+        FROM parent_info p
+        LEFT JOIN parent_master pm ON p.parent_id = pm.id
         WHERE p.school_id = ? AND p.status = 1`;
       const parentParams = [parsedSchoolId];
       if (parsedBranchId) {
@@ -540,7 +541,7 @@ class MessageModel {
           'parent' AS role,
           'Parent' AS role_name,
           p.picture,
-          p.email,
+          pm.email AS email,
           p.phone,
           (
             SELECT GROUP_CONCAT(DISTINCT CONCAT(s.first_name, ' ', s.last_name) SEPARATOR ', ')
@@ -549,7 +550,8 @@ class MessageModel {
             WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
               AND (s.status = 1 OR s.status = '1')
           ) AS child_name
-        FROM parent_master p
+        FROM parent_info p
+        LEFT JOIN parent_master pm ON p.parent_id = pm.id
         WHERE p.school_id = ? AND p.status = 1`;
       const parentParams = [parsedSchoolId];
       if (parsedBranchId) {

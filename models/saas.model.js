@@ -540,7 +540,7 @@ class SaasModel {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, NOW(), NOW())`,
         [
           schoolId,
-          `${schoolName} (Main Campus)`,
+          schoolName,
           branchCode,
           schoolData.address || null,
           countryId,

@@ -39,12 +39,22 @@ module.exports = {
   },
   jwt: {
     secret: jwtSecret,
-    expiresIn: process.env.JWT_EXPIRES_IN || '30d', // 30 days persistent session
+    expiresIn: process.env.JWT_EXPIRES_IN || '30d', // legacy mobile session compatibility
+    accessExpiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '15m', // short-lived web access JWT
+  },
+  refreshToken: {
+    rememberDays: Math.min(30, Math.max(1, parseInt(process.env.REFRESH_TOKEN_REMEMBER_DAYS || '30', 10) || 30)),
+    shortHours: Math.min(24 * 7, Math.max(1, parseInt(process.env.REFRESH_TOKEN_SHORT_HOURS || '24', 10) || 24)),
+    adminCookieName: 'growvidya_admin_refresh',
+    teacherCookieName: 'growvidya_teacher_refresh',
+    parentCookieName: 'growvidya_parent_refresh',
+    studentCookieName: 'growvidya_student_refresh',
+    cookiePath: '/api',
   },
   cookie: {
     secret: cookieSecret,
     name: process.env.COOKIE_NAME || 'growvidya_session',
-    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days persistent session
+    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days persistent session (legacy fallback)
   },
   corsOrigins,
   corsOrigin: corsOrigins.length > 0 ? corsOrigins : 'http://localhost:5173',

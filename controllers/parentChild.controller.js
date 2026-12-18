@@ -3,12 +3,21 @@ const ApiResponse = require('../utils/api.response');
 const { isNoticeVisibleToParent } = require('../utils/noticeAudience.util');
 
 class ParentChildController {
-  // Helper to determine studentId with IDOR protection
+  // Helper to determine studentId with IDOR protection (scoped to parentAccountId within active school)
   static async getActiveStudentId(req) {
     const parentId = req.user.parentId || req.user.userId;
-    const requestedStudentId = req.query.student_id ? Number(req.query.student_id) : (req.body.student_id ? Number(req.body.student_id) : (req.user.studentId ? Number(req.user.studentId) : null));
-    
-    const children = await ParentModel.getChildrenByParentId(parentId, req.user.schoolId);
+    const parentAccountId = Number(req.user.parentAccountId) || null;
+    const requestedStudentId = req.query.student_id
+      ? Number(req.query.student_id)
+      : req.body.student_id
+      ? Number(req.body.student_id)
+      : req.user.studentId
+      ? Number(req.user.studentId)
+      : null;
+
+    const children = parentAccountId
+      ? await ParentModel.getChildrenByAccountInSchool(parentAccountId, req.user.schoolId)
+      : await ParentModel.getChildrenByParentId(parentId, req.user.schoolId);
     if (!children || children.length === 0) return null;
 
     if (requestedStudentId) {
@@ -147,6 +156,13 @@ class ParentChildController {
         return ApiResponse.error(res, 'Please provide a valid payment amount greater than zero.', null, 400);
       }
 
+      const isRazorpayTx = Boolean(req.body.razorpay_signature || req.body.razorpaySignature);
+      const resolvedPaymentMethod =
+        String(paymentMethod || '').trim() || (isRazorpayTx ? 'Razorpay' : '');
+      if (!resolvedPaymentMethod) {
+        return ApiResponse.error(res, 'Payment method is required.', null, 400);
+      }
+
       const AdminFeesModel = require('../models/adminFees.model');
       const invoice = await AdminFeesModel.getInvoiceById(Number(invoiceId), schoolId);
       if (!invoice || Number(invoice.student_id) !== Number(studentId)) {
@@ -208,16 +224,17 @@ class ParentChildController {
 
       const finalReceiptFile = receiptFile || receipt_file || null;
       const paymentStatus = finalReceiptFile ? 'Pending Verification' : 'Success';
+      const cleanNotes = typeof notes === 'string' && notes.trim() ? notes.trim() : null;
 
       const result = await AdminFeesModel.recordPayment({
         schoolId,
         studentId,
         invoiceId: Number(invoiceId),
         amountPaid: parsedAmount,
-        paymentMethod: paymentMethod || 'UPI / Online Transfer',
+        paymentMethod: resolvedPaymentMethod,
         referenceNo: referenceNo || `TXN-P-${Date.now()}`,
         bankName: bankName || null,
-        notes: notes || 'Parent Portal Payment',
+        notes: cleanNotes,
         collectedBy: req.user.id || 0,
         receiptFile: finalReceiptFile,
         status: paymentStatus,
@@ -286,7 +303,20 @@ class ParentChildController {
       const student = await ParentModel.getChildFullProfile(studentId, req.user.schoolId);
       const classId = student ? (student.class || student.class_id || student.classId) : null;
 
-      const data = await ParentModel.getChildStudyMaterials(studentId, req.user.schoolId, classId);
+      const hasPagination =
+        (req.query.page !== undefined && req.query.page !== '') ||
+        (req.query.limit !== undefined && req.query.limit !== '');
+      const options = hasPagination
+        ? {
+            page: req.query.page,
+            limit: req.query.limit,
+            search: req.query.search || '',
+            materialTypeId: req.query.material_type_id ?? req.query.materialTypeId ?? '',
+            subjectId: req.query.subject_id ?? req.query.subjectId ?? '',
+          }
+        : {};
+
+      const data = await ParentModel.getChildStudyMaterials(studentId, req.user.schoolId, classId, options);
       return ApiResponse.success(res, 'Child study materials fetched successfully.', data);
     } catch (error) {
       next(error);
@@ -428,7 +458,14 @@ class ParentChildController {
         return ApiResponse.error(res, 'No linked child student found.', null, 404);
       }
 
-      const data = await ParentModel.getChildDocuments(studentId, req.user.schoolId);
+      const hasPagination =
+        (req.query.page !== undefined && req.query.page !== '') ||
+        (req.query.limit !== undefined && req.query.limit !== '');
+      const options = hasPagination
+        ? { page: req.query.page, limit: req.query.limit }
+        : {};
+
+      const data = await ParentModel.getChildDocuments(studentId, req.user.schoolId, options);
       return ApiResponse.success(res, 'Child documents fetched successfully.', data);
     } catch (error) {
       next(error);
@@ -463,6 +500,10 @@ class ParentChildController {
       }
       const studentId = await ParentChildController.getActiveStudentId(req);
       const parentId = Number(req.user?.parentId || req.user?.userId || req.user?.id);
+      const parentAccountId = Number(req.user?.parentAccountId) || null;
+      const parentIds = parentAccountId
+        ? await ParentModel.getActiveProfileIdsInSchool(parentAccountId, schoolId)
+        : [parentId].filter(Boolean);
 
       // Fetch student's enrolled class, section and branch_id
       let studentClass = null;
@@ -486,12 +527,49 @@ class ParentChildController {
       const filtered = (allNotices || []).filter((n) =>
         isNoticeVisibleToParent(n, {
           parentId,
+          parentIds,
           classId: studentClass,
           sectionId: studentSection,
         })
       );
 
-      return ApiResponse.success(res, 'School notices fetched successfully.', filtered);
+      const hasPagination =
+        (req.query.page !== undefined && req.query.page !== '') ||
+        (req.query.limit !== undefined && req.query.limit !== '');
+
+      if (!hasPagination) {
+        return ApiResponse.success(res, 'School notices fetched successfully.', filtered);
+      }
+
+      const rawSearch = String(req.query.search || '').trim().toLowerCase();
+      const searched = rawSearch
+        ? filtered.filter((n) => {
+            const titleText = String(n.title || '').toLowerCase();
+            const plainMsg = String(n.message || '')
+              .replace(/<[^>]*>/g, ' ')
+              .replace(/&nbsp;/gi, ' ')
+              .toLowerCase();
+            return titleText.includes(rawSearch) || plainMsg.includes(rawSearch);
+          })
+        : filtered;
+
+      const safePage = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const safeLimit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 12));
+      const total = searched.length;
+      const totalPages = Math.ceil(total / safeLimit) || 1;
+      const offset = (safePage - 1) * safeLimit;
+      const items = searched.slice(offset, offset + safeLimit);
+
+      return ApiResponse.success(res, 'School notices fetched successfully.', {
+        items,
+        pagination: {
+          total,
+          page: safePage,
+          limit: safeLimit,
+          totalPages,
+          hasMore: safePage < totalPages,
+        },
+      });
     } catch (error) {
       next(error);
     }

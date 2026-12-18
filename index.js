@@ -12,6 +12,7 @@ const MessageModel = require('./models/message.model');
 const BranchModel = require('./models/branch.model');
 const SupportTicketModel = require('./models/supportTicket.model');
 const DeviceTokenModel = require('./models/deviceToken.model');
+const ParentModel = require('./models/parent.model');
 const AppNotificationModel = require('./models/appNotification.model');
 const TeacherSelfAttendanceModel = require('./models/teacherSelfAttendance.model');
 const SubscriptionSchemaModel = require('./models/subscriptionSchema.model');
@@ -21,6 +22,7 @@ const AdminExaminationModel = require('./models/adminExamination.model');
 const AcademicModel = require('./models/academic.model');
 const InventorySettingModel = require('./models/inventorySetting.model');
 const LibrarySettingModel = require('./models/librarySetting.model');
+const RefreshTokenModel = require('./models/refreshToken.model');
 const SubscriptionLifecycleJob = require('./jobs/subscriptionLifecycle.job');
 const InventoryLifecycleJob = require('./jobs/inventoryLifecycle.job');
 const AutoAbsentJob = require('./jobs/autoAbsent.job');
@@ -56,7 +58,7 @@ app.use(cors({
 
 app.use(
   express.json({
-    limit: '50mb',
+    limit: '250mb',
     type: (req) => {
       const ct = (req.headers['content-type'] || '').toLowerCase();
       
@@ -70,7 +72,7 @@ app.use(
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '250mb' }));
 
 // Ensure req.body is always an object, and attempt fallback parsing if Content-Type was missing
 app.use((req, res, next) => {
@@ -131,6 +133,7 @@ async function startServer() {
   const dbStatus = await testConnection();
   if (dbStatus?.ok) {
     await EmailCredentialModel.initTable();
+    await ParentModel.initTable();
     await SubscriptionSchemaModel.initTable();
     await FileStorageLedgerModel.initTable();
     await BranchModel.initTable();
@@ -143,6 +146,18 @@ async function startServer() {
     await AcademicModel.ensureAssignmentSchema();
     await InventorySettingModel.initTable();
     await LibrarySettingModel.initTable();
+    await RefreshTokenModel.initTable();
+    RefreshTokenModel.pruneExpired(7).catch((err) => {
+      console.error('[RefreshTokenModel.pruneExpired] Startup prune warning:', err.message);
+    });
+    const refreshPruneTimer = setInterval(() => {
+      RefreshTokenModel.pruneExpired(7).catch((err) => {
+        console.error('[RefreshTokenModel.pruneExpired] Scheduled prune warning:', err.message);
+      });
+    }, 24 * 60 * 60 * 1000);
+    if (typeof refreshPruneTimer.unref === 'function') {
+      refreshPruneTimer.unref();
+    }
   }
 
   server.listen(config.port, () => {

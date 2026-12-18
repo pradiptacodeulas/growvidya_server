@@ -85,7 +85,6 @@ function resolveWebNotificationUrl(role, category, data = {}) {
     },
     event: {
       teacher: '/teacher/announcements/events',
-      // Student and Parent web portals do not have standalone /events pages
       student: '/student/notices',
       parent: '/parent/notices',
       admin: '/admin/announcement/event',
@@ -424,12 +423,17 @@ class PushNotificationService {
       return { success: true, sentCount: 0, message: 'No active device tokens found for user' };
     }
 
+    const enrichedData =
+      resolvedSchoolId && data && !data.schoolId && !data.school_id
+        ? { ...data, schoolId: String(resolvedSchoolId), school_id: String(resolvedSchoolId) }
+        : data;
+
     const results = await Promise.allSettled(
       uniqueDevices.map((device) =>
         this.sendToDevice(device, {
           title,
           body,
-          data,
+          data: enrichedData,
           category,
         })
       )
@@ -726,10 +730,15 @@ class PushNotificationService {
       return { success: true, sentCount: 0, message: 'No active devices found for target roles' };
     }
 
+    const enrichedData =
+      resolvedSchoolId && data && !data.schoolId && !data.school_id
+        ? { ...data, schoolId: String(resolvedSchoolId), school_id: String(resolvedSchoolId) }
+        : data;
+
     return this._dispatchBatchDevices(activeDevices, {
       title,
       body,
-      data,
+      data: enrichedData,
       category,
       emptyMessage: 'No valid active devices found for target roles',
     });
@@ -802,10 +811,15 @@ class PushNotificationService {
       return { success: true, sentCount: 0, message: 'No active devices found for targeted recipients' };
     }
 
+    const enrichedData =
+      resolvedSchoolId && data && !data.schoolId && !data.school_id
+        ? { ...data, schoolId: String(resolvedSchoolId), school_id: String(resolvedSchoolId) }
+        : data;
+
     return this._dispatchBatchDevices(activeDevices, {
       title,
       body,
-      data,
+      data: enrichedData,
       category,
       emptyMessage: 'No valid active devices found for targeted recipients',
     });

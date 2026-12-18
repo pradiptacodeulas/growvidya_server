@@ -359,7 +359,7 @@ function isNoticeVisibleToStudent(notice, { studentId, classId, sectionId }) {
  * Check whether an Active (status = 1) notice is visible to a specific Parent.
  * Strictly honors the Parent role selection (Student-only notices do NOT bleed into Parent portal).
  */
-function isNoticeVisibleToParent(notice, { parentId, classId, sectionId }) {
+function isNoticeVisibleToParent(notice, { parentId, parentIds, classId, sectionId }) {
   if (!notice || Number(notice.status ?? 1) !== 1) return false;
 
   const type = notice.target_type || 'all';
@@ -382,12 +382,20 @@ function isNoticeVisibleToParent(notice, { parentId, classId, sectionId }) {
   }
 
   if (type === 'specific_users') {
+    const allowedParentIds = new Set();
+    if (Array.isArray(parentIds)) {
+      for (const id of parentIds) {
+        const n = Number(id);
+        if (Number.isInteger(n) && n > 0) allowedParentIds.add(n);
+      }
+    }
     const pId = Number(parentId);
-    if (!pId) return false;
+    if (Number.isInteger(pId) && pId > 0) allowedParentIds.add(pId);
+    if (allowedParentIds.size === 0) return false;
     return (notice.target_user_ids || []).some((u) => {
       if (typeof u === 'object' && u !== null) {
         const uRole = String(u.role || '').toLowerCase();
-        return uRole === 'parent' && Number(u.id) === pId;
+        return uRole === 'parent' && allowedParentIds.has(Number(u.id));
       }
       return false;
     });

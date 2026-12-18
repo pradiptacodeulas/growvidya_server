@@ -2,44 +2,53 @@ const multer = require('multer');
 const path = require('path');
 const ApiResponse = require('../utils/api.response');
 const CloudStorageService = require('../services/cloudStorage.service');
+const { isUnsafeExecutable } = require('../utils/imageCompression.util');
 
 // Memory storage so files never touch local disk and stream directly to Backblaze B2
 const memoryStorage = multer.memoryStorage();
 
-// File filter (allow images, PDFs, Word docs, Excel, Text, CSV)
-const fileFilter = (req, file, cb) => {
-  const allowedExtensions = /jpeg|jpg|png|webp|svg|gif|pdf|doc|docx|txt|csv|xls|xlsx|ppt|pptx/;
-  const extname = allowedExtensions.test(path.extname(file.originalname).toLowerCase());
+/**
+ * General safe document/file filter:
+ * Allows any document or media format (PDF, images, Word, Excel, PowerPoint, CSV, TXT, archives, etc.)
+ * with no per-file size limit (school Cloud Storage Plan Quota still applies),
+ * while blocking unsafe executable/script files (.exe, .sh, .bat, .php, etc.).
+ */
+const safeDocumentFilter = (req, file, cb) => {
+  if (isUnsafeExecutable({ originalName: file.originalname, mimeType: file.mimetype })) {
+    return cb(new Error('Unsafe executable or script files are not allowed.'));
+  }
+  return cb(null, true);
+};
 
-  if (extname) {
+// Image-only filter (JPG, JPEG, PNG, WEBP, SVG, GIF) for pure photo/logo/catalog fields
+const imageOnlyFilter = (req, file, cb) => {
+  const allowedExtensions = /^\.(jpeg|jpg|png|webp|svg|gif)$/i;
+  const allowedMimes = /^image\/(jpeg|jpg|png|webp|svg\+xml|gif)$/i;
+
+  const isExtValid = allowedExtensions.test(path.extname(file.originalname).toLowerCase());
+  const isMimeValid = allowedMimes.test(file.mimetype);
+
+  if (isExtValid && isMimeValid) {
     return cb(null, true);
   }
-  cb(new Error('Unsupported file format! Allowed: Images, PDF, DOC, DOCX, XLS, XLSX, CSV, TXT'));
+  cb(new Error('Invalid image format! Only JPG, JPEG, PNG, WEBP, SVG, and GIF images are allowed.'));
 };
 
 const baseUpload = multer({
   storage: memoryStorage,
-  limits: {
-    fileSize: 15 * 1024 * 1024, // 15 MB max file size
-  },
-  fileFilter,
+  fileFilter: safeDocumentFilter,
 });
 
 /**
  * Wrap a multer middleware so that once memory parsing succeeds,
- * files are uploaded to Backblaze B2 via CloudStorageService (with quota enforcement & ledger tracking).
+ * files are compressed (if raster images) and uploaded to Backblaze B2 via CloudStorageService
+ * (with per-school Cloud Storage Quota enforcement & ledger tracking).
  */
 function wrapWithB2Upload(multerHandler, options = {}) {
   return (req, res, next) => {
     multerHandler(req, res, async (err) => {
       if (err) {
         if (err instanceof multer.MulterError) {
-          if (err.code === 'LIMIT_FILE_SIZE') {
-            return ApiResponse.badRequest(
-              res,
-              options.sizeLimitMessage || 'File size exceeds the maximum allowed limit.'
-            );
-          }
           return ApiResponse.badRequest(res, `Upload error: ${err.message}`);
         }
         return ApiResponse.badRequest(res, err.message || 'Invalid file upload.');
@@ -94,45 +103,18 @@ function wrapWithB2Upload(multerHandler, options = {}) {
           }
         }
 
-        // 2. Array of files in req.files
+        // 2. Array of files in req.files (quota is checked per-file AFTER image compression; rolls back on failure)
         if (Array.isArray(req.files) && req.files.length > 0 && !options.deferB2Upload) {
           const folder =
             typeof options.resolveFolder === 'function'
               ? options.resolveFolder(req)
               : (options.folder || req.query?.folder || req.body?.folder || 'general');
 
-          // Pre-check total incoming bytes against school quota before uploading batch
-          const ctx = CloudStorageService.extractRequestContext(req);
-          const isCompanyScoped = Boolean(allowPlatformScope || allowSupportTicketScope);
-
-          if (!options.skipQuotaCheck && !isCompanyScoped && ctx.schoolId) {
-            const StorageQuotaService = require('../services/storageQuota.service');
-            const totalIncomingBytes = req.files.reduce((sum, f) => sum + (f.size || f.buffer?.length || 0), 0);
-            const quota = await StorageQuotaService.checkUploadAllowed(ctx.schoolId, totalIncomingBytes);
-            if (!quota.allowed) {
-              return ApiResponse.error(
-                res,
-                `Cloud storage limit reached (${quota.usedFormatted} used of ${quota.allowedFormatted}). Purchase a Cloud Storage Add-on or upgrade your plan to upload more files.`,
-                {
-                  quota: {
-                    allocatedBytes: quota.allocatedBytes,
-                    allocatedFormatted: quota.allowedFormatted,
-                    usedBytes: quota.usedBytes,
-                    usedFormatted: quota.usedFormatted,
-                    remainingBytes: quota.remainingBytes,
-                    incomingBytes: totalIncomingBytes,
-                  },
-                },
-                403
-              );
-            }
-          }
-
           for (const file of req.files) {
             const uploaded = await CloudStorageService.uploadMulterFile(req, file, {
               folder,
               prefix: options.prefix || '',
-              skipQuotaCheck: true, // Already checked above for the full batch
+              skipQuotaCheck: Boolean(options.skipQuotaCheck),
               allowPlatformScope,
               allowSupportTicketScope,
               ...(ticketSchoolIdOverride !== undefined ? { schoolId: ticketSchoolIdOverride } : {}),
@@ -191,26 +173,14 @@ function wrapWithB2Upload(multerHandler, options = {}) {
 }
 
 const upload = {
-  single: (fieldName) =>
-    wrapWithB2Upload(baseUpload.single(fieldName), {
-      sizeLimitMessage: 'File size exceeds the 15 MB limit. Please upload a file under 15 MB.',
-    }),
-  array: (fieldName, maxCount = 10) =>
-    wrapWithB2Upload(baseUpload.array(fieldName, maxCount), {
-      sizeLimitMessage: 'File size exceeds the 15 MB limit. Please upload files under 15 MB each.',
-    }),
-  fields: (fieldsConfig) =>
-    wrapWithB2Upload(baseUpload.fields(fieldsConfig), {
-      sizeLimitMessage: 'File size exceeds the 15 MB limit.',
-    }),
+  single: (fieldName) => wrapWithB2Upload(baseUpload.single(fieldName)),
+  array: (fieldName, maxCount = 10) => wrapWithB2Upload(baseUpload.array(fieldName, maxCount)),
+  fields: (fieldsConfig) => wrapWithB2Upload(baseUpload.fields(fieldsConfig)),
 };
 
 // Strict JPG-only upload for Certificate Borders (defers B2 upload until controller validates A4 portrait dimensions)
 const jpgOnlyMulter = multer({
   storage: memoryStorage,
-  limits: {
-    fileSize: 15 * 1024 * 1024, // 15 MB max file size
-  },
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const mime = (file.mimetype || '').toLowerCase();
@@ -226,30 +196,12 @@ const uploadJpgOnly = {
   single: (fieldName) =>
     wrapWithB2Upload(jpgOnlyMulter.single(fieldName), {
       deferB2Upload: true,
-      sizeLimitMessage: 'File size exceeds the 15 MB limit.',
     }),
 };
 
-// Image-only filter (JPG, JPEG, PNG, WEBP, SVG, GIF)
-const imageOnlyFilter = (req, file, cb) => {
-  const allowedExtensions = /^\.(jpeg|jpg|png|webp|svg|gif)$/i;
-  const allowedMimes = /^image\/(jpeg|jpg|png|webp|svg\+xml|gif)$/i;
-
-  const isExtValid = allowedExtensions.test(path.extname(file.originalname).toLowerCase());
-  const isMimeValid = allowedMimes.test(file.mimetype);
-
-  if (isExtValid && isMimeValid) {
-    return cb(null, true);
-  }
-  cb(new Error('Invalid image format! Only JPG, JPEG, PNG, WEBP, SVG, and GIF images are allowed.'));
-};
-
-// ============================================================================
-// Dedicated Attendance Machine Image Upload Middleware (10 MB, SaaS Platform)
-// ============================================================================
+// Dedicated Attendance Machine Image Upload Middleware (SaaS Platform, images compressed on server)
 const uploadMachineImageMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: imageOnlyFilter,
 });
 
@@ -265,16 +217,12 @@ const machineImageMiddleware = wrapWithB2Upload(
     skipQuotaCheck: true,
     allowPlatformScope: true,
     exposeSingleOnReqFile: true,
-    sizeLimitMessage: 'Image size exceeds the 10 MB limit. Please upload a smaller image.',
   }
 );
 
-// ============================================================================
-// Dedicated RFID Card Image Upload Middleware (10 MB, SaaS Platform)
-// ============================================================================
+// Dedicated RFID Card Image Upload Middleware (SaaS Platform, images compressed on server)
 const uploadRfidImageMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: imageOnlyFilter,
 });
 
@@ -290,16 +238,12 @@ const rfidImageMiddleware = wrapWithB2Upload(
     skipQuotaCheck: true,
     allowPlatformScope: true,
     exposeSingleOnReqFile: true,
-    sizeLimitMessage: 'Image size exceeds the 10 MB limit. Please upload a smaller image.',
   }
 );
 
-// ============================================================================
-// Dedicated Bank Account / QR Code Image Upload Middleware (10 MB, SaaS Platform)
-// ============================================================================
+// Dedicated Bank Account / QR Code Image Upload Middleware (SaaS Platform, images compressed on server)
 const uploadBankImageMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: imageOnlyFilter,
 });
 
@@ -316,16 +260,12 @@ const bankImageMiddleware = wrapWithB2Upload(
     skipQuotaCheck: true,
     allowPlatformScope: true,
     exposeSingleOnReqFile: true,
-    sizeLimitMessage: 'QR code image size exceeds the 10 MB limit. Please upload a smaller image.',
   }
 );
 
-// ============================================================================
-// Dedicated Bus Image Upload Middleware (1 MB Max, School Quota Tracked)
-// ============================================================================
+// Dedicated Bus Image Upload Middleware (School Quota Tracked, images compressed on server)
 const uploadBusImageMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 1 * 1024 * 1024 },
   fileFilter: imageOnlyFilter,
 });
 
@@ -339,30 +279,13 @@ const busImageMiddleware = wrapWithB2Upload(
     folder: 'buses',
     prefix: 'bus',
     exposeSingleOnReqFile: true,
-    sizeLimitMessage: 'File size exceeds the 1 MB limit. Please upload an image under 1 MB.',
   }
 );
 
-// ============================================================================
-// Dedicated Driver & Helper Document Upload Middleware (100 KB Max, School Quota Tracked)
-// ============================================================================
-const driverDocsFilter = (req, file, cb) => {
-  const allowedExtensions = /^\.(jpeg|jpg|png|webp|pdf)$/i;
-  const allowedMimes = /^(image\/(jpeg|jpg|png|webp)|application\/pdf)$/i;
-
-  const isExtValid = allowedExtensions.test(path.extname(file.originalname).toLowerCase());
-  const isMimeValid = allowedMimes.test(file.mimetype);
-
-  if (isExtValid && isMimeValid) {
-    return cb(null, true);
-  }
-  cb(new Error('Invalid document format! Only JPG, JPEG, PNG, WEBP, and PDF files are allowed.'));
-};
-
+// Dedicated Driver & Helper Document Upload Middleware (any safe document/image, no per-file size limit)
 const uploadDriverDocsMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 100 * 1024 },
-  fileFilter: driverDocsFilter,
+  fileFilter: safeDocumentFilter,
 });
 
 const driverDocsMiddleware = wrapWithB2Upload(
@@ -373,27 +296,13 @@ const driverDocsMiddleware = wrapWithB2Upload(
   {
     folder: 'drivers/documents',
     resolvePrefix: (req, file) => (file.fieldname === 'license_doc' ? 'license' : 'idproof'),
-    sizeLimitMessage: 'Document size exceeds the 100 KB limit. Please upload a file under 100 KB.',
   }
 );
 
-// ============================================================================
-// Dedicated Support Ticket Attachment Upload Middleware (10 MB Max)
-// ============================================================================
-const supportTicketFilter = (req, file, cb) => {
-  const allowedExtensions = /^\.(jpeg|jpg|png|webp|gif|pdf|doc|docx|txt|csv|xls|xlsx)$/i;
-  const isExtValid = allowedExtensions.test(path.extname(file.originalname).toLowerCase());
-
-  if (isExtValid) {
-    return cb(null, true);
-  }
-  cb(new Error('Invalid attachment format! Allowed: JPG, PNG, WEBP, PDF, DOC, DOCX, XLS, XLSX, CSV, TXT.'));
-};
-
+// Dedicated Support Ticket Attachment Upload Middleware (any safe document/image, no per-file size limit)
 const uploadSupportTicketAttachmentMulter = multer({
   storage: memoryStorage,
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: supportTicketFilter,
+  fileFilter: safeDocumentFilter,
 });
 
 const supportTicketAttachmentMiddleware = wrapWithB2Upload(
@@ -407,13 +316,14 @@ const supportTicketAttachmentMiddleware = wrapWithB2Upload(
     skipQuotaCheck: true,
     allowSupportTicketScope: true,
     exposeSingleOnReqFile: true,
-    sizeLimitMessage: 'Attachment size exceeds the 10 MB limit. Please upload a smaller file.',
   }
 );
 
 module.exports = {
   upload,
   uploadJpgOnly,
+  safeDocumentFilter,
+  imageOnlyFilter,
   machineImageMiddleware,
   rfidImageMiddleware,
   bankImageMiddleware,

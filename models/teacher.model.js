@@ -330,9 +330,9 @@ class TeacherModel {
       params.push(`%${email.trim()}%`);
     }
 
-    // Direct count query
+    // Direct count query (mirrors main SELECT filters including teacher_code)
     let countSql = `
-      SELECT COUNT(*) AS total
+      SELECT COUNT(DISTINCT t.id) AS total
       FROM teacher_master t
       LEFT JOIN class_master c ON t.class = c.id
       LEFT JOIN section_master sec ON t.section = sec.id
@@ -366,6 +366,7 @@ class TeacherModel {
         `CONCAT(TRIM(COALESCE(t.last_name, '')), ' ', TRIM(COALESCE(t.first_name, ''))) LIKE ?`,
         `CONCAT(REPLACE(COALESCE(t.first_name, ''), ' ', ''), REPLACE(COALESCE(t.last_name, ''), ' ', '')) LIKE ?`,
         `t.teacher_id LIKE ?`,
+        `t.teacher_code LIKE ?`,
         `t.primary_contact_number LIKE ?`,
         `REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(t.primary_contact_number, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?`,
         `t.email_address LIKE ?`,
@@ -380,6 +381,7 @@ class TeacherModel {
         searchParam,
         searchParam,
         searchCleanParam,
+        searchParam,
         searchParam,
         searchParam,
         searchCleanParam,
@@ -400,6 +402,7 @@ class TeacherModel {
           t.first_name LIKE ? 
           OR t.last_name LIKE ? 
           OR t.teacher_id LIKE ? 
+          OR t.teacher_code LIKE ? 
           OR t.email_address LIKE ? 
           OR t.primary_contact_number LIKE ?
           OR c.class_name LIKE ?
@@ -409,7 +412,7 @@ class TeacherModel {
         countSql += ` AND (${baseConditions.join(' OR ')} OR (${wordClauses.join(' AND ')}))`;
         for (const w of words) {
           const wp = `%${w}%`;
-          countParams.push(wp, wp, wp, wp, wp, wp, wp, wp);
+          countParams.push(wp, wp, wp, wp, wp, wp, wp, wp, wp);
         }
       } else {
         countSql += ` AND (${baseConditions.join(' OR ')})`;

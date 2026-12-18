@@ -213,9 +213,10 @@ class AdminPermissionController {
       const { roleId } = req.params;
       const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
       const isSuperAdmin = Boolean(req.user?.isSuperAdmin) || adminType === 1 || req.user?.roleName === 'Super Admin';
-      const schoolId = isSuperAdmin ? null : req.user?.schoolId;
+      const schoolId = req.user?.schoolId || req.user?.school_id || null;
+      const lookupSchoolId = isSuperAdmin ? null : schoolId;
 
-      const role = await PermissionModel.getRoleById(roleId, schoolId);
+      const role = await PermissionModel.getRoleById(roleId, lookupSchoolId);
 
       if (!role) {
         return ApiResponse.error(res, 'Role not found.', null, 404);
@@ -231,7 +232,8 @@ class AdminPermissionController {
         );
       }
 
-      await PermissionModel.deleteRole(roleId, schoolId);
+      const targetSchoolId = schoolId || role.school_id;
+      await PermissionModel.deleteRole(roleId, targetSchoolId);
       return ApiResponse.success(res, 'Role soft-deleted successfully.');
     } catch (error) {
       next(error);

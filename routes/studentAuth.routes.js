@@ -2,7 +2,12 @@ const express = require('express');
 const router = express.Router();
 const StudentAuthController = require('../controllers/studentAuth.controller');
 const authMiddleware = require('../middlewares/auth.middleware');
-const { authLoginLimiter, otpRequestLimiter, otpVerifyLimiter } = require('../middlewares/rateLimit.middleware');
+const {
+  authLoginLimiter,
+  otpRequestLimiter,
+  otpVerifyLimiter,
+  refreshTokenLimiter,
+} = require('../middlewares/rateLimit.middleware');
 
 router.post('/login', authLoginLimiter, StudentAuthController.login);
 router.post('/studentlogin', authLoginLimiter, StudentAuthController.login);
@@ -13,6 +18,7 @@ router.post('/verify-otp', otpVerifyLimiter, StudentAuthController.verifyPasscod
 router.post('/forgot-password/request-otp', otpRequestLimiter, StudentAuthController.requestForgotPasswordOtp);
 router.post('/forgot-password/verify-otp', otpVerifyLimiter, StudentAuthController.verifyForgotPasswordOtp);
 router.post('/forgot-password/reset', otpVerifyLimiter, StudentAuthController.resetPassword);
+router.post('/refresh', refreshTokenLimiter, StudentAuthController.refresh);
 router.post('/logout', StudentAuthController.logout);
 
 router.get('/me', authMiddleware, StudentAuthController.getMe);

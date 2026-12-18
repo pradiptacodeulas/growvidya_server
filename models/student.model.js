@@ -237,7 +237,7 @@ class StudentModel {
       LEFT JOIN academic_year_master aym ON (s.academic_year = aym.id OR s.academic_year = aym.academic_year)
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
+      LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
       LEFT JOIN (
         SELECT
           er.student_id,
@@ -284,7 +284,7 @@ class StudentModel {
       SELECT COUNT(DISTINCT s.id) AS total
       FROM student_master s
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
-      LEFT JOIN parent_master p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
+      LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id) AND p.status != 4
       ${whereString}
     `;
 
@@ -443,23 +443,23 @@ class StudentModel {
         f.last_name AS father_last_name,
         TRIM(CONCAT(IFNULL(f.first_name, ''), ' ', IFNULL(f.last_name, ''))) AS father_name,
         f.phone AS father_phone,
-        f.email AS father_email,
+        fpm.email AS father_email,
         f.occupation AS father_occupation,
         f.picture AS father_picture,
-        fa.country AS father_country,
-        fa.state AS father_state,
-        fa.city AS father_city,
-        fa.postal_code AS father_postal_code,
-        fa.address1 AS father_address_1,
-        fa.address2 AS father_address_2,
+        f.country AS father_country,
+        f.state AS father_state,
+        f.city AS father_city,
+        f.postal_code AS father_postal_code,
+        f.address1 AS father_address_1,
+        f.address2 AS father_address_2,
         COALESCE(
           NULLIF(CONCAT_WS(', ',
-            NULLIF(TRIM(fa.address1), ''),
-            NULLIF(TRIM(fa.address2), ''),
+            NULLIF(TRIM(f.address1), ''),
+            NULLIF(TRIM(f.address2), ''),
             NULLIF(TRIM(fcit.name), ''),
             NULLIF(TRIM(fst.state), ''),
-            CASE WHEN TRIM(IFNULL(fco.name, '')) != '' OR TRIM(IFNULL(fa.postal_code, '')) != ''
-                 THEN CONCAT_WS('-', NULLIF(TRIM(fco.name), ''), NULLIF(TRIM(fa.postal_code), ''))
+            CASE WHEN TRIM(IFNULL(fco.name, '')) != '' OR TRIM(IFNULL(f.postal_code, '')) != ''
+                 THEN CONCAT_WS('-', NULLIF(TRIM(fco.name), ''), NULLIF(TRIM(f.postal_code), ''))
                  ELSE NULL END
           ), ''),
           ''
@@ -470,23 +470,23 @@ class StudentModel {
         m.last_name AS mother_last_name,
         TRIM(CONCAT(IFNULL(m.first_name, ''), ' ', IFNULL(m.last_name, ''))) AS mother_name,
         m.phone AS mother_phone,
-        m.email AS mother_email,
+        mpm.email AS mother_email,
         m.occupation AS mother_occupation,
         m.picture AS mother_picture,
-        ma.country AS mother_country,
-        ma.state AS mother_state,
-        ma.city AS mother_city,
-        ma.postal_code AS mother_postal_code,
-        ma.address1 AS mother_address_1,
-        ma.address2 AS mother_address_2,
+        m.country AS mother_country,
+        m.state AS mother_state,
+        m.city AS mother_city,
+        m.postal_code AS mother_postal_code,
+        m.address1 AS mother_address_1,
+        m.address2 AS mother_address_2,
         COALESCE(
           NULLIF(CONCAT_WS(', ',
-            NULLIF(TRIM(ma.address1), ''),
-            NULLIF(TRIM(ma.address2), ''),
+            NULLIF(TRIM(m.address1), ''),
+            NULLIF(TRIM(m.address2), ''),
             NULLIF(TRIM(mcit.name), ''),
             NULLIF(TRIM(mst.state), ''),
-            CASE WHEN TRIM(IFNULL(mco.name, '')) != '' OR TRIM(IFNULL(ma.postal_code, '')) != ''
-                 THEN CONCAT_WS('-', NULLIF(TRIM(mco.name), ''), NULLIF(TRIM(ma.postal_code), ''))
+            CASE WHEN TRIM(IFNULL(mco.name, '')) != '' OR TRIM(IFNULL(m.postal_code, '')) != ''
+                 THEN CONCAT_WS('-', NULLIF(TRIM(mco.name), ''), NULLIF(TRIM(m.postal_code), ''))
                  ELSE NULL END
           ), ''),
           ''
@@ -512,31 +512,31 @@ class StudentModel {
         og.last_name AS other_guardian_last_name,
         TRIM(CONCAT(IFNULL(og.first_name, ''), ' ', IFNULL(og.last_name, ''))) AS other_guardian_name,
         og.phone AS other_guardian_phone,
-        og.email AS other_guardian_email,
+        ogpm.email AS other_guardian_email,
         og.occupation AS other_guardian_occupation,
         og.relation AS other_guardian_relation,
         og.picture AS other_guardian_picture,
-        oga.country AS other_guardian_country,
-        oga.state AS other_guardian_state,
-        oga.city AS other_guardian_city,
-        oga.postal_code AS other_guardian_postal_code,
-        oga.address1 AS other_guardian_address_1,
-        oga.address2 AS other_guardian_address_2,
+        og.country AS other_guardian_country,
+        og.state AS other_guardian_state,
+        og.city AS other_guardian_city,
+        og.postal_code AS other_guardian_postal_code,
+        og.address1 AS other_guardian_address_1,
+        og.address2 AS other_guardian_address_2,
         COALESCE(
           NULLIF(CONCAT_WS(', ',
-            NULLIF(TRIM(oga.address1), ''),
-            NULLIF(TRIM(oga.address2), ''),
+            NULLIF(TRIM(og.address1), ''),
+            NULLIF(TRIM(og.address2), ''),
             NULLIF(TRIM(ogcit.name), ''),
             NULLIF(TRIM(ogst.state), ''),
-            CASE WHEN TRIM(IFNULL(ogco.name, '')) != '' OR TRIM(IFNULL(oga.postal_code, '')) != ''
-                 THEN CONCAT_WS('-', NULLIF(TRIM(ogco.name), ''), NULLIF(TRIM(oga.postal_code), ''))
+            CASE WHEN TRIM(IFNULL(ogco.name, '')) != '' OR TRIM(IFNULL(og.postal_code, '')) != ''
+                 THEN CONCAT_WS('-', NULLIF(TRIM(ogco.name), ''), NULLIF(TRIM(og.postal_code), ''))
                  ELSE NULL END
           ), ''),
           ''
         ) AS other_guardian_address,
         p.id AS parent_id,
         TRIM(CONCAT(IFNULL(p.first_name, ''), ' ', IFNULL(p.last_name, ''))) AS parent_name,
-        p.email AS parent_email,
+        ppm.email AS parent_email,
         p.phone AS parent_phone,
         p.relation AS parent_relation,
         st.route AS route,
@@ -563,22 +563,23 @@ class StudentModel {
       LEFT JOIN student_category_master scm ON (s.category = scm.id OR s.category = scm.category)
       LEFT JOIN mother_tongue_master mtm ON (s.mother_tongue = mtm.id OR s.mother_tongue = mtm.mother_tongue)
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id AND stp.status != 4
-      LEFT JOIN parent_master f ON stp.father_id = f.id AND f.status != 4
-      LEFT JOIN parent_master_address fa ON (f.id = fa.parent_id AND (fa.parent_type = 1 OR fa.parent_type IS NULL))
-      LEFT JOIN cities fcit ON fa.city = fcit.id
-      LEFT JOIN states fst ON fa.state = fst.id_state
-      LEFT JOIN countries fco ON fa.country = fco.id
-      LEFT JOIN parent_master m ON stp.mother_id = m.id AND m.status != 4
-      LEFT JOIN parent_master_address ma ON (m.id = ma.parent_id AND (ma.parent_type = 2 OR ma.parent_type IS NULL))
-      LEFT JOIN cities mcit ON ma.city = mcit.id
-      LEFT JOIN states mst ON ma.state = mst.id_state
-      LEFT JOIN countries mco ON ma.country = mco.id
-      LEFT JOIN parent_master og ON (stp.guardian_id = og.id AND og.status != 4 AND (stp.guardian_id != f.id OR f.id IS NULL) AND (stp.guardian_id != m.id OR m.id IS NULL))
-      LEFT JOIN parent_master_address oga ON (og.id = oga.parent_id AND (oga.parent_type = 3 OR oga.parent_type IS NULL))
-      LEFT JOIN cities ogcit ON oga.city = ogcit.id
-      LEFT JOIN states ogst ON oga.state = ogst.id_state
-      LEFT JOIN countries ogco ON oga.country = ogco.id
-      LEFT JOIN parent_master p ON ((stp.guardian_id = p.id OR stp.father_id = p.id OR stp.mother_id = p.id) AND p.status != 4)
+      LEFT JOIN parent_info f ON stp.father_id = f.id AND f.status != 4
+      LEFT JOIN parent_master fpm ON f.parent_id = fpm.id
+      LEFT JOIN cities fcit ON f.city = fcit.id
+      LEFT JOIN states fst ON f.state = fst.id_state
+      LEFT JOIN countries fco ON f.country = fco.id
+      LEFT JOIN parent_info m ON stp.mother_id = m.id AND m.status != 4
+      LEFT JOIN parent_master mpm ON m.parent_id = mpm.id
+      LEFT JOIN cities mcit ON m.city = mcit.id
+      LEFT JOIN states mst ON m.state = mst.id_state
+      LEFT JOIN countries mco ON m.country = mco.id
+      LEFT JOIN parent_info og ON (stp.guardian_id = og.id AND og.status != 4 AND (stp.guardian_id != f.id OR f.id IS NULL) AND (stp.guardian_id != m.id OR m.id IS NULL))
+      LEFT JOIN parent_master ogpm ON og.parent_id = ogpm.id
+      LEFT JOIN cities ogcit ON og.city = ogcit.id
+      LEFT JOIN states ogst ON og.state = ogst.id_state
+      LEFT JOIN countries ogco ON og.country = ogco.id
+      LEFT JOIN parent_info p ON ((stp.guardian_id = p.id OR stp.father_id = p.id OR stp.mother_id = p.id) AND p.status != 4)
+      LEFT JOIN parent_master ppm ON p.parent_id = ppm.id
       LEFT JOIN student_transport st ON (s.id = st.student_id AND st.status != 0)
       LEFT JOIN trans_route_master trm ON st.route = trm.id
       LEFT JOIN bus_master bm ON trm.bus_id = bm.id
@@ -836,57 +837,122 @@ class StudentModel {
 
     student.activities = actRows || [];
 
-    // Fetch active siblings sharing the same father, mother, or guardian
+    // Fetch explicit siblings from student_siblings (single source of truth: bidirectional linked students + manual entries)
     student.siblings = [];
-    if (student.father_id || student.mother_id || student.guardian_id) {
-      try {
-        const [sibRows] = await pool.execute(
-          `SELECT DISTINCT
-             s.id,
-             s.admission_number,
-             s.roll_number,
-             s.first_name,
-             s.last_name,
-             CONCAT(TRIM(IFNULL(s.first_name, '')), ' ', TRIM(IFNULL(s.last_name, ''))) AS full_name,
-             s.gender,
-             g.gender AS gender_name,
-             s.picture,
-             s.class AS class_id,
-             cm.class_name,
-             s.section AS section_id,
-             sec.section_name
-           FROM student_to_parent stp
-           INNER JOIN student_master s ON stp.student_id = s.id
-           LEFT JOIN class_master cm ON s.class = cm.id
-           LEFT JOIN section_master sec ON s.section = sec.id
-           LEFT JOIN gender_master g ON g.id = s.gender
-           WHERE stp.school_id = ?
-             AND stp.status = 1
-             AND s.status = 1
-             AND s.id != ?
-             AND (s.admission_number IS NULL OR LOWER(TRIM(s.admission_number)) != LOWER(TRIM(?)))
-             AND (
-               (? IS NOT NULL AND stp.father_id = ?) OR
-               (? IS NOT NULL AND stp.mother_id = ?) OR
-               (? IS NOT NULL AND stp.guardian_id = ?)
-             )
-           ORDER BY s.first_name ASC`,
-          [
-            student.school_id,
-            id,
-            student.admission_number ? String(student.admission_number).trim() : '',
-            student.father_id || null,
-            student.father_id || null,
-            student.mother_id || null,
-            student.mother_id || null,
-            student.guardian_id || null,
-            student.guardian_id || null,
-          ]
-        );
-        student.siblings = sibRows || [];
-      } catch (_) {
-        student.siblings = [];
-      }
+    try {
+      const numericStudentId = Number(id);
+      const studentBranchId = student.branch_id ? Number(student.branch_id) : null;
+      const isArchivedRecord = [3, 5].includes(Number(student.status));
+      const linkStatusClause = isArchivedRecord ? 'ss.status IN (1, 2)' : 'ss.status = 1';
+      const partnerStatusClause = isArchivedRecord ? 's.status != 4' : 's.status = 1';
+
+      const [linkedSibRows] = await pool.execute(
+        `SELECT
+           ss.id AS record_id,
+           s.id AS id,
+           s.id AS sibling_student_id,
+           s.admission_number,
+           s.roll_number,
+           s.first_name,
+           s.last_name,
+           TRIM(CONCAT(IFNULL(s.first_name, ''), ' ', IFNULL(s.last_name, ''))) AS full_name,
+           s.gender,
+           g.gender AS gender_name,
+           s.picture,
+           s.class AS class_id,
+           cm.class_name,
+           s.section AS section_id,
+           sec.section_name
+         FROM student_siblings ss
+         INNER JOIN student_master s
+           ON s.id = CASE WHEN ss.student_id = ? THEN ss.sibling_student_id ELSE ss.student_id END
+         LEFT JOIN class_master cm ON s.class = cm.id
+         LEFT JOIN section_master sec ON s.section = sec.id
+         LEFT JOIN gender_master g ON g.id = s.gender
+         WHERE ss.school_id = ?
+           AND ss.sibling_student_id IS NOT NULL
+           AND (ss.student_id = ? OR ss.sibling_student_id = ?)
+           AND ${linkStatusClause}
+           AND s.school_id = ?
+           AND ${partnerStatusClause}
+           AND ((? IS NULL AND s.branch_id IS NULL) OR (? IS NOT NULL AND s.branch_id = ?))
+         ORDER BY s.first_name ASC, s.id ASC`,
+        [
+          numericStudentId,
+          student.school_id,
+          numericStudentId,
+          numericStudentId,
+          student.school_id,
+          studentBranchId,
+          studentBranchId,
+          studentBranchId,
+        ]
+      );
+
+      const [manualSibRows] = await pool.execute(
+        `SELECT
+           ss.id AS record_id,
+           ss.student_name,
+           ss.class_id,
+           cm.class_name,
+           ss.section_id,
+           sec.section_name,
+           ss.roll_number
+         FROM student_siblings ss
+         LEFT JOIN class_master cm ON ss.class_id = cm.id
+         LEFT JOIN section_master sec ON ss.section_id = sec.id
+         WHERE ss.school_id = ?
+           AND ss.student_id = ?
+           AND ss.sibling_student_id IS NULL
+           AND ${linkStatusClause}
+         ORDER BY ss.id ASC`,
+        [student.school_id, numericStudentId]
+      );
+
+      const formattedLinked = (linkedSibRows || []).map((row) => ({
+        record_id: row.record_id,
+        is_linked: true,
+        id: row.id,
+        sibling_student_id: row.sibling_student_id,
+        admission_number: row.admission_number || null,
+        roll_number: row.roll_number || null,
+        first_name: row.first_name || '',
+        last_name: row.last_name || '',
+        full_name: row.full_name || '',
+        student_name: row.full_name || '',
+        gender: row.gender || null,
+        gender_name: row.gender_name || null,
+        picture: row.picture || null,
+        class_id: row.class_id || null,
+        class_name: row.class_name || null,
+        section_id: row.section_id || null,
+        section_name: row.section_name || null,
+      }));
+
+      const formattedManual = (manualSibRows || []).map((row) => ({
+        record_id: row.record_id,
+        is_linked: false,
+        id: null,
+        sibling_student_id: null,
+        admission_number: null,
+        roll_number: row.roll_number || null,
+        first_name: row.student_name || '',
+        last_name: '',
+        full_name: row.student_name || '',
+        student_name: row.student_name || '',
+        gender: null,
+        gender_name: null,
+        picture: null,
+        class_id: row.class_id || null,
+        class_name: row.class_name || null,
+        section_id: row.section_id || null,
+        section_name: row.section_name || null,
+      }));
+
+      student.siblings = [...formattedLinked, ...formattedManual];
+    } catch (sibErr) {
+      console.error('[StudentModel.getById] Error fetching student_siblings:', sibErr.message);
+      student.siblings = [];
     }
 
     // Fetch promotion history for this student across academic years
@@ -1660,6 +1726,12 @@ class StudentModel {
       }
     }
 
+    // Validate linked sibling IDs upfront before uploading photo or inserting student_master
+    const preSiblingParse = StudentModel.parseSiblingsPayload(data, null);
+    if (preSiblingParse.shouldSync && preSiblingParse.desiredLinkedIds.length > 0) {
+      await StudentModel.validateLinkedSiblings(data.school_id, branchId, preSiblingParse.desiredLinkedIds);
+    }
+
     // Student password from explicit password or date_of_birth or contact number
     let defaultPlainPassword = null;
     if (data.password && String(data.password).trim()) {
@@ -1903,6 +1975,9 @@ class StudentModel {
     // Sync student addresses
     await StudentModel.syncAddresses(studentId, data.school_id, data, branchId);
 
+    // Sync explicit student siblings (linked same-branch students + manual entries)
+    await StudentModel.syncSiblings(studentId, data.school_id, branchId, data);
+
     // Auto-allocate matching active published fee structures for newly enrolled active students
     if (Number(data.status) !== 2 && data.class_id) {
       try {
@@ -2089,6 +2164,16 @@ class StudentModel {
         err.statusCode = 400;
         throw err;
       }
+    }
+
+    // Validate linked sibling IDs upfront before mutating student_master
+    const preUpdateSiblingParse = StudentModel.parseSiblingsPayload(data, id);
+    if (preUpdateSiblingParse.shouldSync && preUpdateSiblingParse.desiredLinkedIds.length > 0) {
+      await StudentModel.validateLinkedSiblings(
+        schoolId,
+        resolvedBranchId ? Number(resolvedBranchId) : null,
+        preUpdateSiblingParse.desiredLinkedIds
+      );
     }
 
     const savedStudentPic =
@@ -2443,6 +2528,9 @@ class StudentModel {
     // Update student addresses
     await StudentModel.syncAddresses(id, schoolId, data, studentBranchId);
 
+    // Update explicit student siblings (linked same-branch students + manual entries)
+    await StudentModel.syncSiblings(id, schoolId, studentBranchId, data);
+
     // Auto-allocate matching active published fee structures when class, section, academic year, or active status changes
     const enrollmentChanged =
       String(existingClassId || '') !== String(data.class_id || '') ||
@@ -2482,16 +2570,18 @@ class StudentModel {
         } catch (e) {}
       }
 
-      // Check existing student_to_parent record and ignore any soft-deleted (status = 4) parent references
+      const ParentModel = require('./parent.model');
+
+      // Check existing student_to_parent record and ignore any soft-deleted (status = 4) parent_info references
       const [stpRows] = await pool.execute(
         `SELECT stp.id, stp.status,
                 pf.id AS active_father_id,
                 pm.id AS active_mother_id,
                 pg.id AS active_guardian_id
          FROM student_to_parent stp
-         LEFT JOIN parent_master pf ON pf.id = stp.father_id AND pf.status != 4
-         LEFT JOIN parent_master pm ON pm.id = stp.mother_id AND pm.status != 4
-         LEFT JOIN parent_master pg ON pg.id = stp.guardian_id AND pg.status != 4
+         LEFT JOIN parent_info pf ON pf.id = stp.father_id AND pf.status != 4
+         LEFT JOIN parent_info pm ON pm.id = stp.mother_id AND pm.status != 4
+         LEFT JOIN parent_info pg ON pg.id = stp.guardian_id AND pg.status != 4
          WHERE stp.student_id = ? AND stp.school_id = ?
          ORDER BY (stp.status != 4) DESC, stp.id DESC
          LIMIT 1`,
@@ -2508,6 +2598,176 @@ class StudentModel {
           }
         : null;
 
+      const normalizedBranchId = studentBranchId ? Number(studentBranchId) : null;
+
+      /**
+       * Sync one parent role (1=Father, 2=Mother, 3=Other Guardian) inside `parent_info`
+       * scoped strictly per (school_id, branch_id, parent_type) and linked to global `parent_master`
+       * with password = NULL on creation (never storing phone as default password).
+       */
+      const syncSingleParent = async ({
+        existingLinkedId,
+        explicitId,
+        parentType,
+        relationLabel,
+        firstName,
+        lastName,
+        phone,
+        email,
+        occupation,
+        picturePath,
+        country,
+        state,
+        city,
+        postalCode,
+        address1,
+        address2,
+      }) => {
+        const cleanEmail = ParentModel.normalizeEmail(email);
+        const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
+
+        if (existingLinkedId) {
+          const [curRows] = await pool.query(
+            `SELECT p.id, p.parent_id, pm.email AS email, p.picture
+             FROM parent_info p
+             LEFT JOIN parent_master pm ON p.parent_id = pm.id
+             WHERE p.id = ? AND p.school_id = ?
+             LIMIT 1`,
+            [existingLinkedId, schoolId]
+          );
+          const cur = curRows?.[0] || null;
+          const oldPic = cur?.picture || null;
+          const curEmail = ParentModel.normalizeEmail(cur?.email);
+          const oldParentAccountId = cur?.parent_id ? Number(cur.parent_id) : null;
+          let nextParentAccountId = oldParentAccountId;
+          if (cleanEmail !== curEmail || (cleanEmail && !nextParentAccountId)) {
+            nextParentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: cleanEmail });
+          }
+
+          let updateSql = `UPDATE parent_info SET parent_id = ?, first_name = ?, last_name = ?, phone = ?, occupation = ?, relation = ?, country = ?, state = ?, city = ?, postal_code = ?, address1 = ?, address2 = ?`;
+          const params = [
+            nextParentAccountId,
+            firstName,
+            lastName,
+            cleanPhone,
+            occupation,
+            relationLabel,
+            country || null,
+            state || null,
+            city || null,
+            postalCode || null,
+            address1 || null,
+            address2 || null,
+          ];
+          if (picturePath) {
+            updateSql += `, picture = ?`;
+            params.push(picturePath);
+          }
+          updateSql += ` WHERE id = ? AND school_id = ?`;
+          params.push(existingLinkedId, schoolId);
+          await pool.execute(updateSql, params);
+          if (picturePath && oldPic && oldPic !== picturePath) {
+            await hardDeleteFile(oldPic, { schoolId });
+          }
+          if (oldParentAccountId && oldParentAccountId !== nextParentAccountId) {
+            await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
+          }
+          return existingLinkedId;
+        }
+
+        // Reuse an existing parent_info row ONLY when explicitly selected (e.g. "Select Existing Parent" for siblings).
+        // Never auto-match by phone or email so new parents never silently overwrite another family's parent_info row.
+        if (explicitId) {
+          const [curRows] = await pool.query(
+            `SELECT p.id, p.parent_id, pm.email AS email
+             FROM parent_info p
+             LEFT JOIN parent_master pm ON p.parent_id = pm.id
+             WHERE p.id = ? AND p.school_id = ? AND p.status != 4
+             LIMIT 1`,
+            [explicitId, schoolId]
+          );
+          if (curRows && curRows.length > 0) {
+            const cur = curRows[0];
+            const effectiveEmail = cleanEmail || ParentModel.normalizeEmail(cur?.email);
+            const oldParentAccountId = cur?.parent_id ? Number(cur.parent_id) : null;
+            let nextParentAccountId = oldParentAccountId;
+            if (effectiveEmail && (effectiveEmail !== ParentModel.normalizeEmail(cur?.email) || !nextParentAccountId)) {
+              nextParentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: effectiveEmail });
+            }
+
+            let updateSql = `UPDATE parent_info SET
+              parent_id = COALESCE(?, parent_id),
+              first_name = COALESCE(NULLIF(?, ''), first_name),
+              last_name = COALESCE(NULLIF(?, ''), last_name),
+              phone = COALESCE(NULLIF(?, ''), phone),
+              occupation = COALESCE(NULLIF(?, ''), occupation),
+              relation = COALESCE(NULLIF(?, ''), relation),
+              country = COALESCE(?, country),
+              state = COALESCE(?, state),
+              city = COALESCE(?, city),
+              postal_code = COALESCE(NULLIF(?, ''), postal_code),
+              address1 = COALESCE(NULLIF(?, ''), address1),
+              address2 = COALESCE(NULLIF(?, ''), address2)`;
+            const params = [
+              nextParentAccountId,
+              firstName || '',
+              lastName || '',
+              cleanPhone || '',
+              occupation || '',
+              relationLabel || '',
+              country || null,
+              state || null,
+              city || null,
+              postalCode || '',
+              address1 || '',
+              address2 || '',
+            ];
+            if (picturePath) {
+              updateSql += `, picture = ?`;
+              params.push(picturePath);
+            }
+            updateSql += ` WHERE id = ? AND school_id = ?`;
+            params.push(explicitId, schoolId);
+            await pool.execute(updateSql, params);
+            if (oldParentAccountId && nextParentAccountId && oldParentAccountId !== nextParentAccountId) {
+              await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
+            }
+            return explicitId;
+          }
+        }
+
+        // Check ONLY email in parent_master (reuse existing id or create new),
+        // then ALWAYS insert a brand-new parent_info row linked to parent_master.id
+        const parentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: cleanEmail });
+        const [insRes] = await pool.execute(
+          `INSERT INTO parent_info (
+             parent_id, school_id, branch_id, first_name, last_name, phone,
+             occupation, relation, parent_type, picture,
+             country, state, city, postal_code, address1, address2,
+             status, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+          [
+            parentAccountId,
+            schoolId,
+            normalizedBranchId,
+            firstName,
+            lastName,
+            cleanPhone,
+            occupation,
+            relationLabel,
+            parentType,
+            picturePath,
+            country || null,
+            state || null,
+            city || null,
+            postalCode || null,
+            address1 || null,
+            address2 || null,
+          ]
+        );
+        return insRes.insertId;
+      };
+
       // 1. Father
       const fInfo = data.father_info || {};
       const fFirst = fInfo.father_first_name || data.father_first_name || (data.father_name ? data.father_name.split(' ')[0] : '');
@@ -2519,99 +2779,29 @@ class StudentModel {
       const fatherPic = fPic
         ? await saveBase64File(fPic, 'parent/profile', 'Parent-Profile', {
             schoolId,
-            branchId: studentBranchId,
+            branchId: normalizedBranchId,
           })
         : null;
 
       if (fFirst || fPhone || fEmail) {
-        const fPlainPass = fPhone && String(fPhone).trim() ? String(fPhone).trim() : null;
-        const hashedFatherPass = fPlainPass ? await hashPassword(fPlainPass) : null;
-
-        if (existingStp && existingStp.father_id) {
-          fatherId = existingStp.father_id;
-          let oldFatherPic = null;
-          if (fatherPic) {
-            const [fpRows] = await pool.query('SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [fatherId, schoolId]);
-            oldFatherPic = fpRows?.[0]?.picture || null;
-          }
-          let updateSql = `UPDATE parent_master SET first_name = ?, last_name = ?, phone = ?, email = ?, occupation = ?, password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-          const params = [fFirst, fLast, fPhone, fEmail, fOcc, hashedFatherPass];
-          if (fatherPic) {
-            updateSql += `, picture = ?`;
-            params.push(fatherPic);
-          }
-          updateSql += ` WHERE id = ? AND school_id = ?`;
-          params.push(fatherId, schoolId);
-          await pool.execute(updateSql, params);
-          if (fatherPic && oldFatherPic && oldFatherPic !== fatherPic) {
-            await hardDeleteFile(oldFatherPic, { schoolId });
-          }
-
-          // Update father address
-          const [faRows] = await pool.execute(`SELECT id FROM parent_master_address WHERE parent_id = ? AND (parent_type = 1 OR parent_type IS NULL)`, [fatherId]);
-          const fCountry = fInfo.father_country || data.father_country || null;
-          const fState = fInfo.father_state || data.father_state || null;
-          const fCity = fInfo.father_city || data.father_city || null;
-          const fPostal = fInfo.father_postal_code || data.father_postal_code || '';
-          const fAddr1 = fInfo.father_address_1 || data.father_address_1 || '';
-          const fAddr2 = fInfo.father_address_2 || data.father_address_2 || '';
-
-          if (faRows.length > 0) {
-            await pool.execute(
-              `UPDATE parent_master_address SET country = ?, state = ?, city = ?, postal_code = ?, address1 = ?, address2 = ? WHERE id = ?`,
-              [fCountry, fState, fCity, fPostal, fAddr1, fAddr2, faRows[0].id]
-            );
-          } else {
-            await pool.execute(
-              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-               VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NOW())`,
-              [schoolId, studentBranchId, fatherId, fCountry, fState, fCity, fPostal, fAddr1, fAddr2]
-            );
-          }
-        } else {
-          // Check if parent ID was passed or parent already exists in parent_master by phone or email
-          let existingParentId = fInfo.father_id || data.father_id || null;
-          if (!existingParentId && (fPhone || fEmail)) {
-            const [match] = await pool.execute(
-              `SELECT id FROM parent_master WHERE school_id = ? AND ((phone = ? AND ? != '') OR (email = ? AND ? != '')) AND status != 4 LIMIT 1`,
-              [schoolId, fPhone || '', fPhone || '', fEmail || '', fEmail || '']
-            );
-            if (match && match.length > 0) {
-              existingParentId = match[0].id;
-            }
-          }
-
-          if (existingParentId) {
-            fatherId = existingParentId;
-            let updateSql = `UPDATE parent_master SET first_name = COALESCE(NULLIF(?, ''), first_name), last_name = COALESCE(NULLIF(?, ''), last_name), phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email), occupation = COALESCE(NULLIF(?, ''), occupation), password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-            const params = [fFirst, fLast, fPhone, fEmail, fOcc, hashedFatherPass];
-            if (fatherPic) {
-              updateSql += `, picture = ?`;
-              params.push(fatherPic);
-            }
-            updateSql += ` WHERE id = ? AND school_id = ?`;
-            params.push(fatherId, schoolId);
-            await pool.execute(updateSql, params);
-          } else {
-            const [fRes] = await pool.execute(
-              `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'Father', 1, ?, ?, 1, NOW())`,
-              [schoolId, studentBranchId, fFirst, fLast, fPhone, fEmail, fOcc, fatherPic, hashedFatherPass]
-            );
-            fatherId = fRes.insertId;
-            const fCountry = fInfo.father_country || data.father_country || null;
-            const fState = fInfo.father_state || data.father_state || null;
-            const fCity = fInfo.father_city || data.father_city || null;
-            const fPostal = fInfo.father_postal_code || data.father_postal_code || '';
-            const fAddr1 = fInfo.father_address_1 || data.father_address_1 || '';
-            const fAddr2 = fInfo.father_address_2 || data.father_address_2 || '';
-            await pool.execute(
-              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-               VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NOW())`,
-              [schoolId, studentBranchId, fatherId, fCountry, fState, fCity, fPostal, fAddr1, fAddr2]
-            );
-          }
-        }
+        fatherId = await syncSingleParent({
+          existingLinkedId: existingStp?.father_id || null,
+          explicitId: fInfo.father_id || data.father_id || null,
+          parentType: 1,
+          relationLabel: 'Father',
+          firstName: fFirst,
+          lastName: fLast,
+          phone: fPhone,
+          email: fEmail,
+          occupation: fOcc,
+          picturePath: fatherPic,
+          country: fInfo.father_country || data.father_country || null,
+          state: fInfo.father_state || data.father_state || null,
+          city: fInfo.father_city || data.father_city || null,
+          postalCode: fInfo.father_postal_code || data.father_postal_code || '',
+          address1: fInfo.father_address_1 || data.father_address_1 || '',
+          address2: fInfo.father_address_2 || data.father_address_2 || '',
+        });
       } else if (existingStp) {
         fatherId = existingStp.father_id;
       }
@@ -2627,99 +2817,29 @@ class StudentModel {
       const motherPic = mPic
         ? await saveBase64File(mPic, 'parent/profile', 'Parent-Profile', {
             schoolId,
-            branchId: studentBranchId,
+            branchId: normalizedBranchId,
           })
         : null;
 
       if (mFirst || mPhone || mEmail) {
-        const mPlainPass = mPhone && String(mPhone).trim() ? String(mPhone).trim() : null;
-        const hashedMotherPass = mPlainPass ? await hashPassword(mPlainPass) : null;
-
-        if (existingStp && existingStp.mother_id) {
-          motherId = existingStp.mother_id;
-          let oldMotherPic = null;
-          if (motherPic) {
-            const [mpRows] = await pool.query('SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [motherId, schoolId]);
-            oldMotherPic = mpRows?.[0]?.picture || null;
-          }
-          let updateSql = `UPDATE parent_master SET first_name = ?, last_name = ?, phone = ?, email = ?, occupation = ?, password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-          const params = [mFirst, mLast, mPhone, mEmail, mOcc, hashedMotherPass];
-          if (motherPic) {
-            updateSql += `, picture = ?`;
-            params.push(motherPic);
-          }
-          updateSql += ` WHERE id = ? AND school_id = ?`;
-          params.push(motherId, schoolId);
-          await pool.execute(updateSql, params);
-          if (motherPic && oldMotherPic && oldMotherPic !== motherPic) {
-            await hardDeleteFile(oldMotherPic, { schoolId });
-          }
-
-          // Update mother address
-          const [maRows] = await pool.execute(`SELECT id FROM parent_master_address WHERE parent_id = ? AND (parent_type = 2 OR parent_type IS NULL)`, [motherId]);
-          const mCountry = mInfo.mother_country || data.mother_country || null;
-          const mState = mInfo.mother_state || data.mother_state || null;
-          const mCity = mInfo.mother_city || data.mother_city || null;
-          const mPostal = mInfo.mother_postal_code || data.mother_postal_code || '';
-          const mAddr1 = mInfo.mother_address_1 || data.mother_address_1 || '';
-          const mAddr2 = mInfo.mother_address_2 || data.mother_address_2 || '';
-
-          if (maRows.length > 0) {
-            await pool.execute(
-              `UPDATE parent_master_address SET country = ?, state = ?, city = ?, postal_code = ?, address1 = ?, address2 = ? WHERE id = ?`,
-              [mCountry, mState, mCity, mPostal, mAddr1, mAddr2, maRows[0].id]
-            );
-          } else {
-            await pool.execute(
-              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-               VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?, ?, NOW())`,
-              [schoolId, studentBranchId, motherId, mCountry, mState, mCity, mPostal, mAddr1, mAddr2]
-            );
-          }
-        } else {
-          // Check if mother ID was passed or parent already exists in parent_master by phone or email
-          let existingMotherId = mInfo.mother_id || data.mother_id || null;
-          if (!existingMotherId && (mPhone || mEmail)) {
-            const [match] = await pool.execute(
-              `SELECT id FROM parent_master WHERE school_id = ? AND ((phone = ? AND ? != '') OR (email = ? AND ? != '')) AND status != 4 LIMIT 1`,
-              [schoolId, mPhone || '', mPhone || '', mEmail || '', mEmail || '']
-            );
-            if (match && match.length > 0) {
-              existingMotherId = match[0].id;
-            }
-          }
-
-          if (existingMotherId) {
-            motherId = existingMotherId;
-            let updateSql = `UPDATE parent_master SET first_name = COALESCE(NULLIF(?, ''), first_name), last_name = COALESCE(NULLIF(?, ''), last_name), phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email), occupation = COALESCE(NULLIF(?, ''), occupation), password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-            const params = [mFirst, mLast, mPhone, mEmail, mOcc, hashedMotherPass];
-            if (motherPic) {
-              updateSql += `, picture = ?`;
-              params.push(motherPic);
-            }
-            updateSql += ` WHERE id = ? AND school_id = ?`;
-            params.push(motherId, schoolId);
-            await pool.execute(updateSql, params);
-          } else {
-            const [mRes] = await pool.execute(
-              `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'Mother', 2, ?, ?, 1, NOW())`,
-              [schoolId, studentBranchId, mFirst, mLast, mPhone, mEmail, mOcc, motherPic, hashedMotherPass]
-            );
-            motherId = mRes.insertId;
-            const mCountry = mInfo.mother_country || data.mother_country || null;
-            const mState = mInfo.mother_state || data.mother_state || null;
-            const mCity = mInfo.mother_city || data.mother_city || null;
-            const mPostal = mInfo.mother_postal_code || data.mother_postal_code || '';
-            const mAddr1 = mInfo.mother_address_1 || data.mother_address_1 || '';
-            const mAddr2 = mInfo.mother_address_2 || data.mother_address_2 || '';
-            await pool.execute(
-              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-               VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?, ?, NOW())`,
-              [schoolId, studentBranchId, motherId, mCountry, mState, mCity, mPostal, mAddr1, mAddr2]
-            );
-          }
-        }
+        motherId = await syncSingleParent({
+          existingLinkedId: existingStp?.mother_id || null,
+          explicitId: mInfo.mother_id || data.mother_id || null,
+          parentType: 2,
+          relationLabel: 'Mother',
+          firstName: mFirst,
+          lastName: mLast,
+          phone: mPhone,
+          email: mEmail,
+          occupation: mOcc,
+          picturePath: motherPic,
+          country: mInfo.mother_country || data.mother_country || null,
+          state: mInfo.mother_state || data.mother_state || null,
+          city: mInfo.mother_city || data.mother_city || null,
+          postalCode: mInfo.mother_postal_code || data.mother_postal_code || '',
+          address1: mInfo.mother_address_1 || data.mother_address_1 || '',
+          address2: mInfo.mother_address_2 || data.mother_address_2 || '',
+        });
       } else if (existingStp) {
         motherId = existingStp.mother_id;
       }
@@ -2742,92 +2862,37 @@ class StudentModel {
         const guardianPic = gPicRaw
           ? await saveBase64File(gPicRaw, 'parent/profile', 'Parent-Profile', {
               schoolId,
-              branchId: studentBranchId,
+              branchId: normalizedBranchId,
             })
           : null;
-        const gCountry = ogInfo.country || ogInfo.guardian_country || null;
-        const gState = ogInfo.state || ogInfo.guardian_state || null;
-        const gCity = ogInfo.city || ogInfo.guardian_city || null;
-        const gPostal = ogInfo.postal_code || ogInfo.guardian_postal_code || '';
-        const gAddr1 = ogInfo.address_1 || ogInfo.guardian_address_1 || '';
-        const gAddr2 = ogInfo.address_2 || ogInfo.guardian_address_2 || '';
 
-        const gPlainPass = gPhone && String(gPhone).trim() ? String(gPhone).trim() : null;
-        const hashedGuardianPass = gPlainPass ? await hashPassword(gPlainPass) : null;
+        const existingOtherGuardianId =
+          existingStp &&
+          existingStp.guardian_id &&
+          existingStp.guardian_id !== existingStp.father_id &&
+          existingStp.guardian_id !== existingStp.mother_id
+            ? existingStp.guardian_id
+            : null;
 
-        const upsertGuardianAddress = async (targetGuardianId) => {
-          if (!targetGuardianId) return;
-          const [gaRows] = await pool.execute(
-            `SELECT id FROM parent_master_address WHERE parent_id = ? AND (parent_type = 3 OR parent_type IS NULL)`,
-            [targetGuardianId]
-          );
-          if (gaRows.length > 0) {
-            await pool.execute(
-              `UPDATE parent_master_address SET country = ?, state = ?, city = ?, postal_code = ?, address1 = ?, address2 = ? WHERE id = ?`,
-              [gCountry, gState, gCity, gPostal, gAddr1, gAddr2, gaRows[0].id]
-            );
-          } else {
-            await pool.execute(
-              `INSERT INTO parent_master_address (school_id, branch_id, parent_id, parent_type, country, state, city, postal_code, address1, address2, created_at)
-               VALUES (?, ?, ?, 3, ?, ?, ?, ?, ?, ?, NOW())`,
-              [schoolId, studentBranchId, targetGuardianId, gCountry, gState, gCity, gPostal, gAddr1, gAddr2]
-            );
-          }
-        };
-
-        if (existingStp && existingStp.guardian_id && existingStp.guardian_id !== existingStp.father_id && existingStp.guardian_id !== existingStp.mother_id) {
-          guardianId = existingStp.guardian_id;
-          let oldGuardianPic = null;
-          if (guardianPic) {
-            const [gpRows] = await pool.query('SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [guardianId, schoolId]);
-            oldGuardianPic = gpRows?.[0]?.picture || null;
-          }
-          let updateSql = `UPDATE parent_master SET first_name = ?, last_name = ?, phone = ?, email = ?, occupation = ?, relation = ?, password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-          const params = [gFirst, gLast, gPhone, gEmail, gOcc, gRelation, hashedGuardianPass];
-          if (guardianPic) {
-            updateSql += `, picture = ?`;
-            params.push(guardianPic);
-          }
-          updateSql += ` WHERE id = ? AND school_id = ?`;
-          params.push(guardianId, schoolId);
-          await pool.execute(updateSql, params);
-          if (guardianPic && oldGuardianPic && oldGuardianPic !== guardianPic) {
-            await hardDeleteFile(oldGuardianPic, { schoolId });
-          }
-          await upsertGuardianAddress(guardianId);
-        } else if (gFirst || gPhone || gEmail) {
-          let existingGuardianId = null;
-          if (gPhone || gEmail) {
-            const [match] = await pool.execute(
-              `SELECT id FROM parent_master WHERE school_id = ? AND ((phone = ? AND ? != '') OR (email = ? AND ? != '')) AND status != 4 LIMIT 1`,
-              [schoolId, gPhone || '', gPhone || '', gEmail || '', gEmail || '']
-            );
-            if (match && match.length > 0) {
-              existingGuardianId = match[0].id;
-            }
-          }
-
-          if (existingGuardianId) {
-            guardianId = existingGuardianId;
-            let updateSql = `UPDATE parent_master SET first_name = COALESCE(NULLIF(?, ''), first_name), last_name = COALESCE(NULLIF(?, ''), last_name), phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email), occupation = COALESCE(NULLIF(?, ''), occupation), relation = COALESCE(NULLIF(?, ''), relation), password = COALESCE(NULLIF(TRIM(password), ''), ?)`;
-            const params = [gFirst, gLast, gPhone, gEmail, gOcc, gRelation, hashedGuardianPass];
-            if (guardianPic) {
-              updateSql += `, picture = ?`;
-              params.push(guardianPic);
-            }
-            updateSql += ` WHERE id = ? AND school_id = ?`;
-            params.push(guardianId, schoolId);
-            await pool.execute(updateSql, params);
-            await upsertGuardianAddress(guardianId);
-          } else {
-            const [gRes] = await pool.execute(
-              `INSERT INTO parent_master (school_id, branch_id, first_name, last_name, phone, email, occupation, relation, parent_type, picture, password, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 3, ?, ?, 1, NOW())`,
-              [schoolId, studentBranchId, gFirst, gLast, gPhone, gEmail, gOcc, gRelation, guardianPic, hashedGuardianPass]
-            );
-            guardianId = gRes.insertId;
-            await upsertGuardianAddress(guardianId);
-          }
+        if (existingOtherGuardianId || gFirst || gPhone || gEmail) {
+          guardianId = await syncSingleParent({
+            existingLinkedId: existingOtherGuardianId,
+            explicitId: null,
+            parentType: 3,
+            relationLabel: gRelation,
+            firstName: gFirst,
+            lastName: gLast,
+            phone: gPhone,
+            email: gEmail,
+            occupation: gOcc,
+            picturePath: guardianPic,
+            country: ogInfo.country || ogInfo.guardian_country || null,
+            state: ogInfo.state || ogInfo.guardian_state || null,
+            city: ogInfo.city || ogInfo.guardian_city || null,
+            postalCode: ogInfo.postal_code || ogInfo.guardian_postal_code || '',
+            address1: ogInfo.address_1 || ogInfo.guardian_address_1 || '',
+            address2: ogInfo.address_2 || ogInfo.guardian_address_2 || '',
+          });
         }
       }
 
@@ -2911,6 +2976,302 @@ class StudentModel {
       }
     } catch (addrErr) {
       console.error('[StudentModel.syncAddresses] Error saving student_address:', addrErr.message);
+    }
+  }
+
+  static parseSiblingsPayload(data = {}, selfStudentId = null) {
+    const shouldSync =
+      data.has_sibling !== undefined ||
+      data.has_siblings !== undefined ||
+      Array.isArray(data.siblings);
+
+    if (!shouldSync) {
+      return { shouldSync: false, hasSiblingFlag: false, desiredLinkedIds: [], desiredManualRows: [] };
+    }
+
+    const rawFlag = data.has_sibling !== undefined ? data.has_sibling : data.has_siblings;
+    let hasSiblingFlag;
+    if (rawFlag !== undefined && rawFlag !== null && String(rawFlag).trim() !== '') {
+      hasSiblingFlag = String(rawFlag) === '1' || rawFlag === 1 || rawFlag === true;
+    } else {
+      hasSiblingFlag = Array.isArray(data.siblings) && data.siblings.length > 0;
+    }
+
+    if (!hasSiblingFlag || !Array.isArray(data.siblings)) {
+      return { shouldSync: true, hasSiblingFlag: false, desiredLinkedIds: [], desiredManualRows: [] };
+    }
+
+    const selfNum = selfStudentId ? Number(selfStudentId) : null;
+    const linkedSet = new Set();
+    const manualRows = [];
+
+    for (const item of data.siblings) {
+      if (!item || typeof item !== 'object') continue;
+      const rawLinkedId = item.sibling_student_id ?? (item.is_linked ? item.id : null);
+      const parsedLinkedId = rawLinkedId !== null && rawLinkedId !== undefined && String(rawLinkedId).trim() !== ''
+        ? Number(rawLinkedId)
+        : null;
+
+      if (parsedLinkedId && Number.isInteger(parsedLinkedId) && parsedLinkedId > 0) {
+        if (!selfNum || parsedLinkedId !== selfNum) {
+          linkedSet.add(parsedLinkedId);
+        }
+      } else {
+        const cleanName = String(item.student_name ?? item.full_name ?? item.name ?? '').trim();
+        if (!cleanName) continue;
+        const rawClassId = item.class_id ?? item.class ?? null;
+        const rawSectionId = item.section_id ?? item.section ?? null;
+        const cleanRoll = item.roll_number !== undefined && item.roll_number !== null && String(item.roll_number).trim() !== ''
+          ? String(item.roll_number).trim().slice(0, 50)
+          : null;
+        manualRows.push({
+          student_name: cleanName.slice(0, 255),
+          class_id: rawClassId && Number(rawClassId) > 0 ? Number(rawClassId) : null,
+          section_id: rawSectionId && Number(rawSectionId) > 0 ? Number(rawSectionId) : null,
+          roll_number: cleanRoll,
+        });
+      }
+    }
+
+    return {
+      shouldSync: true,
+      hasSiblingFlag: linkedSet.size > 0 || manualRows.length > 0,
+      desiredLinkedIds: Array.from(linkedSet),
+      desiredManualRows: manualRows,
+    };
+  }
+
+  static async validateLinkedSiblings(schoolId, branchId, linkedIds = []) {
+    if (!Array.isArray(linkedIds) || linkedIds.length === 0) return;
+
+    const normalizedBranchId = branchId !== null && branchId !== undefined && String(branchId).trim() !== ''
+      ? Number(branchId)
+      : null;
+
+    const placeholders = linkedIds.map(() => '?').join(',');
+    const [rows] = await pool.query(
+      `SELECT id
+       FROM student_master
+       WHERE school_id = ?
+         AND status = 1
+         AND id IN (${placeholders})
+         AND ((? IS NULL AND branch_id IS NULL) OR (? IS NOT NULL AND branch_id = ?))`,
+      [schoolId, ...linkedIds, normalizedBranchId, normalizedBranchId, normalizedBranchId]
+    );
+
+    if (!rows || rows.length !== linkedIds.length) {
+      const err = new Error('Selected sibling must be an active student in the same branch.');
+      err.statusCode = 400;
+      err.code = 'INVALID_SIBLING_LINK';
+      throw err;
+    }
+  }
+
+  static async recomputeHasSiblings(schoolId, studentIds = [], conn = pool) {
+    const uniqueIds = Array.from(
+      new Set(
+        (studentIds || [])
+          .map((v) => Number(v))
+          .filter((v) => Number.isInteger(v) && v > 0)
+      )
+    );
+    if (uniqueIds.length === 0) return;
+
+    const placeholders = uniqueIds.map(() => '?').join(',');
+    await conn.query(
+      `UPDATE student_master sm
+       SET sm.has_siblings = CASE
+         WHEN EXISTS (
+           SELECT 1
+           FROM student_siblings ss
+           WHERE ss.school_id = sm.school_id
+             AND ss.status = 1
+             AND (ss.student_id = sm.id OR ss.sibling_student_id = sm.id)
+         ) THEN 1 ELSE 0
+       END
+       WHERE sm.school_id = ? AND sm.id IN (${placeholders})`,
+      [schoolId, ...uniqueIds]
+    );
+  }
+
+  static async searchSiblingCandidates(schoolId, { search = '', branchId = null, excludeStudentId = null, limit = 15 } = {}) {
+    const resolvedBranch = await StudentModel.resolveBranchId(schoolId, branchId);
+    const normalizedBranchId = resolvedBranch ? Number(resolvedBranch) : null;
+
+    let sql = `
+      SELECT
+        s.id,
+        s.admission_number,
+        s.student_code,
+        s.roll_number,
+        s.first_name,
+        s.last_name,
+        TRIM(CONCAT(IFNULL(s.first_name, ''), ' ', IFNULL(s.last_name, ''))) AS full_name,
+        s.picture,
+        s.class AS class_id,
+        cm.class_name,
+        s.section AS section_id,
+        sec.section_name,
+        s.branch_id,
+        aym.academic_year AS academic_year_name
+      FROM student_master s
+      LEFT JOIN class_master cm ON s.class = cm.id
+      LEFT JOIN section_master sec ON s.section = sec.id
+      LEFT JOIN academic_year_master aym ON (s.academic_year = aym.id OR s.academic_year = aym.academic_year)
+      WHERE s.school_id = ?
+        AND s.status = 1
+    `;
+    const params = [schoolId];
+
+    if (normalizedBranchId) {
+      sql += ` AND s.branch_id = ?`;
+      params.push(normalizedBranchId);
+    } else {
+      sql += ` AND s.branch_id IS NULL`;
+    }
+
+    if (excludeStudentId && Number(excludeStudentId) > 0) {
+      sql += ` AND s.id != ?`;
+      params.push(Number(excludeStudentId));
+    }
+
+    const cleanSearch = String(search || '').trim();
+    if (cleanSearch) {
+      const like = `%${cleanSearch}%`;
+      sql += ` AND (
+        s.first_name LIKE ?
+        OR s.last_name LIKE ?
+        OR CONCAT_WS(' ', s.first_name, s.last_name) LIKE ?
+        OR s.admission_number LIKE ?
+        OR s.roll_number LIKE ?
+        OR s.student_code LIKE ?
+      )`;
+      params.push(like, like, like, like, like, like);
+    }
+
+    sql += ` ORDER BY s.first_name ASC, s.last_name ASC, s.id DESC LIMIT ?`;
+    params.push(Math.min(30, Math.max(1, Number(limit) || 15)));
+
+    const [rows] = await pool.query(sql, params);
+    return rows || [];
+  }
+
+  static async syncSiblings(studentId, schoolId, branchId, data = {}) {
+    const numStudentId = Number(studentId);
+    const parsed = StudentModel.parseSiblingsPayload(data, numStudentId);
+    if (!parsed.shouldSync) return;
+
+    let effectiveBranchId =
+      branchId !== null && branchId !== undefined && String(branchId).trim() !== ''
+        ? Number(branchId)
+        : data.branch_id
+        ? Number(data.branch_id)
+        : null;
+
+    if (!effectiveBranchId) {
+      try {
+        const [stRows] = await pool.query(
+          `SELECT branch_id FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [numStudentId, schoolId]
+        );
+        if (stRows && stRows.length > 0 && stRows[0].branch_id) {
+          effectiveBranchId = Number(stRows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+
+    const { desiredLinkedIds, desiredManualRows } = parsed;
+    if (desiredLinkedIds.length > 0) {
+      await StudentModel.validateLinkedSiblings(schoolId, effectiveBranchId, desiredLinkedIds);
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // 1. Fetch existing active linked rows involving this student
+      const [existingLinks] = await conn.query(
+        `SELECT id, student_id, sibling_student_id
+         FROM student_siblings
+         WHERE school_id = ?
+           AND status = 1
+           AND sibling_student_id IS NOT NULL
+           AND (student_id = ? OR sibling_student_id = ?)`,
+        [schoolId, numStudentId, numStudentId]
+      );
+
+      const desiredSet = new Set(desiredLinkedIds);
+      const removedRowIds = [];
+      const removedPartnerIds = [];
+
+      for (const row of existingLinks || []) {
+        const partnerId = Number(row.student_id) === numStudentId
+          ? Number(row.sibling_student_id)
+          : Number(row.student_id);
+        if (!desiredSet.has(partnerId)) {
+          removedRowIds.push(row.id);
+          removedPartnerIds.push(partnerId);
+        }
+      }
+
+      // 2. Delete explicitly unlinked pairs (removes from both sides)
+      if (removedRowIds.length > 0) {
+        const rmPlaceholders = removedRowIds.map(() => '?').join(',');
+        await conn.query(
+          `DELETE FROM student_siblings WHERE school_id = ? AND id IN (${rmPlaceholders})`,
+          [schoolId, ...removedRowIds]
+        );
+      }
+
+      // 3. Upsert canonical bidirectional pairs: (MIN(A, B), MAX(A, B))
+      for (const partnerId of desiredLinkedIds) {
+        const minId = Math.min(numStudentId, partnerId);
+        const maxId = Math.max(numStudentId, partnerId);
+        await conn.query(
+          `INSERT INTO student_siblings (school_id, branch_id, student_id, sibling_student_id, status)
+           VALUES (?, ?, ?, ?, 1)
+           ON DUPLICATE KEY UPDATE status = 1, branch_id = VALUES(branch_id), updated_at = NOW()`,
+          [schoolId, effectiveBranchId, minId, maxId]
+        );
+      }
+
+      // 4. Replace manual sibling rows for this student
+      await conn.query(
+        `DELETE FROM student_siblings
+         WHERE school_id = ? AND student_id = ? AND sibling_student_id IS NULL`,
+        [schoolId, numStudentId]
+      );
+
+      for (const mRow of desiredManualRows) {
+        await conn.query(
+          `INSERT INTO student_siblings
+             (school_id, branch_id, student_id, sibling_student_id, student_name, class_id, section_id, roll_number, status)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 1)`,
+          [
+            schoolId,
+            effectiveBranchId,
+            numStudentId,
+            mRow.student_name,
+            mRow.class_id,
+            mRow.section_id,
+            mRow.roll_number,
+          ]
+        );
+      }
+
+      // 5. Recompute student_master.has_siblings on this student and all touched partners
+      await StudentModel.recomputeHasSiblings(
+        schoolId,
+        [numStudentId, ...desiredLinkedIds, ...removedPartnerIds],
+        conn
+      );
+
+      await conn.commit();
+    } catch (sibTxErr) {
+      await conn.rollback();
+      throw sibTxErr;
+    } finally {
+      conn.release();
     }
   }
 
@@ -3021,6 +3382,29 @@ class StudentModel {
         cascadeParams
       );
 
+      // Soft-delete explicit sibling links referencing this student and refresh partner has_siblings flags
+      try {
+        const numDelId = Number(id);
+        const [sibLinkRows] = await pool.query(
+          `SELECT student_id, sibling_student_id
+           FROM student_siblings
+           WHERE school_id = ? AND status = 1 AND sibling_student_id IS NOT NULL
+             AND (student_id = ? OR sibling_student_id = ?)`,
+          [schoolId, numDelId, numDelId]
+        );
+        const affectedPartnerIds = (sibLinkRows || []).map((r) =>
+          Number(r.student_id) === numDelId ? Number(r.sibling_student_id) : Number(r.student_id)
+        );
+        await pool.execute(
+          `UPDATE student_siblings SET status = 4
+           WHERE school_id = ? AND (student_id = ? OR sibling_student_id = ?)`,
+          [schoolId, numDelId, numDelId]
+        );
+        await StudentModel.recomputeHasSiblings(schoolId, [numDelId, ...affectedPartnerIds]);
+      } catch (sibDelErr) {
+        console.error('[StudentModel.delete] Error cascading student_siblings:', sibDelErr.message);
+      }
+
       // Soft delete parent only if they have no other non-deleted children
       for (const parentId of linkedParentIds) {
         const [remainingRows] = await pool.execute(
@@ -3034,12 +3418,12 @@ class StudentModel {
         );
         if (Number(remainingRows[0]?.remaining_children || 0) === 0) {
           const [pPicRows] = await pool.execute(
-            `SELECT picture FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1`,
+            `SELECT picture FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1`,
             [parentId, schoolId]
           );
           const oldParentPic = pPicRows?.[0]?.picture || null;
           await pool.execute(
-            `UPDATE parent_master SET status = 4, picture = NULL WHERE id = ? AND school_id = ?`,
+            `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND school_id = ?`,
             [parentId, schoolId]
           );
           if (oldParentPic) {
@@ -3784,6 +4168,113 @@ class StudentModel {
                  WHERE student_id = ? AND school_id = ? AND status != 4`,
                 [effectiveBranchId, newStudentId, studentId, schoolId]
               );
+            }
+
+            // Carry forward explicit student_siblings (manual rows + bidirectional linked pairs) to newStudentId
+            try {
+              const oldNumId = Number(studentId);
+              const newNumId = Number(newStudentId);
+
+              const [existingManualSibs] = await connection.query(
+                `SELECT id FROM student_siblings
+                 WHERE student_id = ? AND school_id = ? AND sibling_student_id IS NULL AND status = 1 LIMIT 1`,
+                [newNumId, schoolId]
+              );
+              if (!existingManualSibs || existingManualSibs.length === 0) {
+                await connection.query(
+                  `INSERT INTO student_siblings
+                     (school_id, branch_id, student_id, sibling_student_id, student_name, class_id, section_id, roll_number, status)
+                   SELECT school_id, COALESCE(?, branch_id), ?, NULL, student_name, class_id, section_id, roll_number, 1
+                   FROM student_siblings
+                   WHERE student_id = ? AND school_id = ? AND sibling_student_id IS NULL AND status = 1`,
+                  [effectiveBranchId, newNumId, oldNumId, schoolId]
+                );
+              }
+
+              const [oldLinkedSibs] = await connection.query(
+                `SELECT student_id, sibling_student_id
+                 FROM student_siblings
+                 WHERE school_id = ? AND status = 1 AND sibling_student_id IS NOT NULL
+                   AND (student_id = ? OR sibling_student_id = ?)`,
+                [schoolId, oldNumId, oldNumId]
+              );
+
+              const touchedSibIds = [newNumId];
+              for (const linkRow of oldLinkedSibs || []) {
+                const otherId = Number(linkRow.student_id) === oldNumId
+                  ? Number(linkRow.sibling_student_id)
+                  : Number(linkRow.student_id);
+
+                // Resolve partner's active record (if partner was already promoted in the same branch, point to successor)
+                let resolvedOtherId = otherId;
+                const [partnerMetaRows] = await connection.query(
+                  `SELECT id, status, branch_id, admission_number
+                   FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
+                  [otherId, schoolId]
+                );
+                const partnerMeta = partnerMetaRows?.[0] || null;
+                if (!partnerMeta || Number(partnerMeta.status) === 4) continue;
+
+                if (Number(partnerMeta.status) !== 1) {
+                  const [promoSucc] = await connection.query(
+                    `SELECT sm.id, sm.branch_id
+                     FROM student_promotion_history sph
+                     INNER JOIN student_master sm ON sm.id = sph.new_student_id AND sm.school_id = sph.school_id
+                     WHERE sph.school_id = ? AND sph.student_id = ? AND sm.status = 1
+                     ORDER BY sph.id DESC LIMIT 1`,
+                    [schoolId, otherId]
+                  );
+                  if (promoSucc && promoSucc.length > 0) {
+                    resolvedOtherId = Number(promoSucc[0].id);
+                  } else if (partnerMeta.admission_number) {
+                    const [admSucc] = await connection.query(
+                      `SELECT id FROM student_master
+                       WHERE school_id = ? AND status = 1 AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
+                       ORDER BY id DESC LIMIT 1`,
+                      [schoolId, partnerMeta.admission_number]
+                    );
+                    if (admSucc && admSucc.length > 0) {
+                      resolvedOtherId = Number(admSucc[0].id);
+                    } else {
+                      continue;
+                    }
+                  } else {
+                    continue;
+                  }
+                }
+
+                // Enforce same-branch scope for carried-forward sibling links
+                const [resolvedPartnerRows] = await connection.query(
+                  `SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+                  [resolvedOtherId, schoolId]
+                );
+                const resolvedPartner = resolvedPartnerRows?.[0] || null;
+                if (!resolvedPartner || Number(resolvedPartner.id) === newNumId) continue;
+                const partnerBranch = resolvedPartner.branch_id ? Number(resolvedPartner.branch_id) : null;
+                const targetBranch = effectiveBranchId ? Number(effectiveBranchId) : null;
+                if (partnerBranch !== targetBranch) continue;
+
+                const minId = Math.min(newNumId, resolvedOtherId);
+                const maxId = Math.max(newNumId, resolvedOtherId);
+                await connection.query(
+                  `INSERT INTO student_siblings (school_id, branch_id, student_id, sibling_student_id, status)
+                   VALUES (?, ?, ?, ?, 1)
+                   ON DUPLICATE KEY UPDATE status = 1, branch_id = VALUES(branch_id), updated_at = NOW()`,
+                  [schoolId, targetBranch, minId, maxId]
+                );
+                touchedSibIds.push(resolvedOtherId);
+              }
+
+              // Deactivate previous year's active sibling links on archived old studentId
+              await connection.query(
+                `UPDATE student_siblings SET status = 2
+                 WHERE school_id = ? AND status = 1 AND (student_id = ? OR sibling_student_id = ?)`,
+                [schoolId, oldNumId, oldNumId]
+              );
+
+              await StudentModel.recomputeHasSiblings(schoolId, touchedSibIds, connection);
+            } catch (sibPromoErr) {
+              console.warn('[StudentModel.promoteStudents] Sibling carryover warning:', sibPromoErr.message);
             }
 
             // Deactivate old relational rows on the previous academic year's studentId so they do not duplicate

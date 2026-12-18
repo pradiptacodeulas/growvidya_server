@@ -3,7 +3,12 @@ const router = express.Router();
 const AdminAuthController = require('../controllers/adminAuth.controller');
 const authMiddleware = require('../middlewares/auth.middleware');
 const rbacMiddleware = require('../middlewares/rbac.middleware');
-const { authLoginLimiter, otpRequestLimiter, otpVerifyLimiter } = require('../middlewares/rateLimit.middleware');
+const {
+  authLoginLimiter,
+  otpRequestLimiter,
+  otpVerifyLimiter,
+  refreshTokenLimiter,
+} = require('../middlewares/rateLimit.middleware');
 
 // Public / Session-management routes (protected with brute-force & OTP rate limits)
 router.post('/login', authLoginLimiter, AdminAuthController.login);
@@ -14,6 +19,7 @@ router.post('/verify-passcode', otpVerifyLimiter, AdminAuthController.verifyOtp)
 router.post('/forgot-password/request-otp', otpRequestLimiter, AdminAuthController.requestForgotPasswordOtp);
 router.post('/forgot-password/verify-otp', otpVerifyLimiter, AdminAuthController.verifyForgotPasswordOtp);
 router.post('/forgot-password/reset', otpVerifyLimiter, AdminAuthController.resetPassword);
+router.post('/refresh', refreshTokenLimiter, AdminAuthController.refresh);
 router.post('/logout', AdminAuthController.logout);
 
 // Protected routes (Super Admin & Admin)

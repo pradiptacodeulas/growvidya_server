@@ -7,7 +7,6 @@ const authorizeRoles = require('../middlewares/rbac.middleware');
 
 const excelUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
 });
 
 // Protect all routes for Teacher role (and Admin for testing/management)

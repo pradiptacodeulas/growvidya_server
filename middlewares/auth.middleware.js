@@ -93,11 +93,21 @@ async function authMiddleware(req, res, next) {
       return ApiResponse.error(res, 'Invalid or expired authentication session/token.', null, 401);
     }
 
-    // Reject sessions revoked by password change / reset
+    // Reject sessions revoked by logout, reuse detection, or password change / reset
+    if (decoded.sid && SessionRevocationService.isSessionFamilyRevoked(decoded.sid)) {
+      return ApiResponse.error(
+        res,
+        'Your session has been signed out or invalidated. Please sign in again.',
+        null,
+        401
+      );
+    }
+
     const sessionPortal = decoded.portalType || 'AdminPortal';
-    const sessionActorId = Number(
-      decoded.userId || decoded.studentId || decoded.teacherId || decoded.parentId || decoded.id
-    );
+    const sessionActorId =
+      sessionPortal === 'ParentPortal'
+        ? Number(decoded.parentAccountId || decoded.parentId || decoded.userId || decoded.id)
+        : Number(decoded.userId || decoded.studentId || decoded.teacherId || decoded.parentId || decoded.id);
     if (SessionRevocationService.isTokenRevoked(sessionPortal, sessionActorId, decoded.iat)) {
       return ApiResponse.error(
         res,
@@ -123,8 +133,15 @@ async function authMiddleware(req, res, next) {
         req.user.userId = req.user.id;
       }
 
+      const reqUrlLower = String((req.baseUrl || '') + (req.path || '') + (req.originalUrl || '')).toLowerCase();
+      const isParentRecoveryRoute =
+        (decoded.portalType === 'ParentPortal' || String(decoded.roleName || '').toLowerCase() === 'parent') &&
+        (reqUrlLower.includes('/parent/auth/switch-student') ||
+          (req.method === 'GET' && reqUrlLower.includes('/parent/auth/profile')));
+
       // Verify school and admin user active status in DB so deactivated accounts are immediately blocked
-      if (req.user.schoolId) {
+      // (Allow parent switch-student/profile recovery routes so multi-school parents can switch away from an inactive school)
+      if (req.user.schoolId && !isParentRecoveryRoute) {
         const { pool } = require('../config/db.config');
         const [schoolRows] = await pool.query(
           'SELECT status FROM school_master WHERE id = ? LIMIT 1',
@@ -184,25 +201,71 @@ async function authMiddleware(req, res, next) {
         Boolean(req.user.parentId);
       let userAssignedBranch = Number(req.user.branchId ?? req.user.branch_id) || null;
 
-      // For parents, verify parent_master is still active so deactivated accounts are immediately blocked
+      // For parents, verify global parent_master exists AND the active school/branch parent_info
+      // row is still active AND still linked to this parentAccountId (guards against email reassignment or deactivation).
       if (isParentUser && (req.user.parentId || req.user.userId || req.user.id)) {
         const { pool } = require('../config/db.config');
         const pId = Number(req.user.parentId || req.user.userId || req.user.id);
-        const [pRows] = await pool.query(
-          'SELECT status FROM parent_master WHERE id = ? LIMIT 1',
-          [pId]
+        const tokenAccountId = Number(req.user.parentAccountId) || null;
+
+        if (!tokenAccountId) {
+          return ApiResponse.error(res, 'Parent session expired. Please sign in again.', null, 401);
+        }
+
+        const [accRows] = await pool.query(
+          'SELECT id FROM parent_master WHERE id = ? LIMIT 1',
+          [tokenAccountId]
         );
-        if (!pRows || pRows.length === 0) {
+        if (!accRows || accRows.length === 0) {
           return ApiResponse.error(res, 'Parent account not found or has been removed.', null, 401);
         }
-        if (Number(pRows[0].status) !== 1) {
-          return ApiResponse.error(
-            res,
-            'Your parent account has been deactivated. Please contact your school administrator.',
-            null,
-            403
-          );
+
+        const [infoRows] = await pool.query(
+          'SELECT id, parent_id, school_id, branch_id, status FROM parent_info WHERE id = ? LIMIT 1',
+          [pId]
+        );
+        const infoRow = infoRows && infoRows.length > 0 ? infoRows[0] : null;
+        const isCurrentProfileValid =
+          infoRow &&
+          Number(infoRow.status) === 1 &&
+          Number(infoRow.parent_id) === Number(tokenAccountId);
+
+        if (!isCurrentProfileValid) {
+          if (isParentRecoveryRoute) {
+            const [otherRows] = await pool.query(
+              `SELECT p.id
+               FROM parent_info p
+               JOIN school_master s ON p.school_id = s.id
+               WHERE p.parent_id = ? AND p.status = 1 AND s.status = 1
+               LIMIT 1`,
+              [tokenAccountId]
+            );
+            if (!otherRows || otherRows.length === 0) {
+              return ApiResponse.error(
+                res,
+                'Your parent account has been deactivated. Please contact your school administrator.',
+                null,
+                403
+              );
+            }
+          } else {
+            if (!infoRow || Number(infoRow.parent_id) !== Number(tokenAccountId)) {
+              return ApiResponse.error(
+                res,
+                'Your parent access for this school has changed. Please switch schools or sign in again.',
+                null,
+                401
+              );
+            }
+            return ApiResponse.error(
+              res,
+              'Your parent account has been deactivated. Please contact your school administrator.',
+              null,
+              403
+            );
+          }
         }
+        req.user.parentAccountId = tokenAccountId;
       }
 
       // For students, always resolve the live active student_master record so cross-year

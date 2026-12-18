@@ -214,7 +214,7 @@ class MessageController {
           ? (String(message).length > 100 ? String(message).substring(0, 97) + '...' : String(message))
           : (fileUrl ? '📎 Sent an attachment' : 'Sent you a message');
 
-        let targetPath = '/messages';
+        let targetPath = null;
         if (normalizedReceiverRole === 'teacher') targetPath = '/teacher/messages';
         else if (normalizedReceiverRole === 'student') targetPath = '/student/messages';
         else if (normalizedReceiverRole === 'parent') targetPath = '/parent/messages';
@@ -233,7 +233,7 @@ class MessageController {
             senderId: userId,
             senderRole: role,
             senderName: savedMessage.sender_name,
-            url: `${targetPath}?contactId=${userId}&contactRole=${role}`,
+            ...(targetPath ? { url: `${targetPath}?contactId=${userId}&contactRole=${role}` } : {}),
           },
           category: 'chat',
         }).catch((err) => console.warn('[REST Message Push Error]:', err?.message));

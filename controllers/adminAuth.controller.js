@@ -4,19 +4,85 @@ const PermissionModel = require('../models/permission.model');
 const SubscriptionModel = require('../models/subscription.model');
 const { pool } = require('../config/db.config');
 const { comparePassword, hashPassword, isLegacyMd5Hash } = require('../utils/password.util');
-const { generateToken } = require('../utils/jwt.util');
+const {
+  generateToken,
+  generateAccessToken,
+  verifyToken,
+  decodeTokenUnsafe,
+  resolveAccessTokenSeconds,
+} = require('../utils/jwt.util');
 const config = require('../config/app.config');
 const ApiResponse = require('../utils/api.response');
 const PasscodeService = require('../services/passcode.service');
 const SessionRevocationService = require('../services/sessionRevocation.service');
+const RefreshTokenModel = require('../models/refreshToken.model');
 
 class AdminAuthController {
+  static _parseRememberMe(body = {}) {
+    const raw = body?.rememberMe ?? body?.remember_me;
+    return raw === true || raw === 'true' || raw === 1 || raw === '1';
+  }
+
+  static _getBaseCookieOptions() {
+    return {
+      httpOnly: true,
+      secure: config.nodeEnv === 'production',
+      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
+    };
+  }
+
+  static _clearAdminCookies(res) {
+    const cookieName = config.cookie?.name || 'growvidya_session';
+    const refreshCookieName = config.refreshToken?.adminCookieName || 'growvidya_admin_refresh';
+    const refreshCookiePath = config.refreshToken?.cookiePath || '/api';
+    const baseOpts = AdminAuthController._getBaseCookieOptions();
+
+    res.clearCookie('growvidya_admin_session', { ...baseOpts, path: '/' });
+    res.clearCookie(cookieName, { ...baseOpts, path: '/' });
+    res.clearCookie(refreshCookieName, { ...baseOpts, path: refreshCookiePath });
+  }
+
+  static _buildAdminUserPayload(user, { adminType, isSuperAdmin, roleName, sub, permissions }) {
+    return {
+      id: user.id,
+      staff_code: user.staff_code || null,
+      staffCode: user.staff_code || null,
+      status: user.status,
+      schoolId: user.school_id,
+      schoolName: user.school_name || '',
+      schoolLogo: user.school_logo || null,
+      registrationType: user.registration_type || 'single',
+      branchId: user.branch_id || null,
+      branch_id: user.branch_id || null,
+      branchName: user.branch_name || null,
+      branchCode: user.branch_code || null,
+      firstName: user.first_name,
+      lastName: user.last_name,
+      email: user.email,
+      phone: user.phone,
+      picture: user.picture,
+      roleId: user.role_id,
+      roleName,
+      adminType: adminType,
+      admin_type: adminType,
+      isSuperAdmin: Boolean(isSuperAdmin),
+      isTrial: Boolean(sub?.isTrial),
+      isExpired: Boolean(sub?.isExpired),
+      subscription: sub,
+      permissions,
+    };
+  }
+
   /**
-   * Helper to issue hybrid session cookie & JWT token for Admin / Staff
+   * Helper to issue hybrid session cookie & JWT token for Admin / Staff.
+   * Web sessions receive a short-lived access JWT (15m) + rotating HttpOnly refresh token
+   * (30d when rememberMe=true, 1d when rememberMe=false).
+   * Mobile /staff-app/auth/* callers pass legacyLongLived=true to keep single-token Bearer compatibility.
    */
-  static async _issueAdminSession(user, res, message = 'Admin authentication successful.') {
+  static async _issueAdminSession(user, res, message = 'Admin authentication successful.', options = {}) {
+    const { rememberMe = false, req = null, legacyLongLived = false } = options || {};
     const adminType = Number(user.admin_type);
-    const isSuperAdmin = adminType === 1;
+    const isSuperAdmin = adminType === 1 || user.role_name === 'Super Admin';
     const roleName = isSuperAdmin ? 'Super Admin' : (user.role_name || null);
     const permissions = isSuperAdmin ? {} : await PermissionModel.getUserPermissionMap(user.role_id);
     const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
@@ -69,53 +135,74 @@ class AdminAuthController {
       portalType: 'AdminPortal',
     };
 
-    const token = generateToken(tokenPayload);
+    const baseCookieOpts = AdminAuthController._getBaseCookieOptions();
+    const cookieName = config.cookie?.name || 'growvidya_session';
+    const userPayload = AdminAuthController._buildAdminUserPayload(user, {
+      adminType,
+      isSuperAdmin,
+      roleName,
+      sub,
+      permissions,
+    });
 
-    const cookieOptions = {
-      httpOnly: true,
-      secure: config.nodeEnv === 'production',
-      sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-      maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
+    if (legacyLongLived) {
+      const token = generateToken(tokenPayload);
+      const legacyCookieOptions = {
+        ...baseCookieOpts,
+        maxAge: config.cookie?.maxAge || 30 * 24 * 60 * 60 * 1000,
+        path: '/',
+      };
+      res.cookie('growvidya_admin_session', token, legacyCookieOptions);
+      res.cookie(cookieName, token, legacyCookieOptions);
+
+      return ApiResponse.success(res, message, {
+        authType: 'hybrid (session + token)',
+        accountType: 'admin',
+        portalType: 'AdminPortal',
+        token,
+        user: userPayload,
+      });
+    }
+
+    const refreshRecord = await RefreshTokenModel.createToken({
+      portalType: 'AdminPortal',
+      userId: user.id,
+      schoolId: user.school_id,
+      rememberMe: Boolean(rememberMe),
+      req,
+    });
+
+    const accessSeconds = resolveAccessTokenSeconds(refreshRecord.lifetimeSeconds);
+    const token = generateAccessToken(
+      { ...tokenPayload, sid: refreshRecord.familyId },
+      { maxRemainingSeconds: refreshRecord.lifetimeSeconds }
+    );
+
+    const sessionCookieOptions = {
+      ...baseCookieOpts,
+      maxAge: accessSeconds * 1000,
       path: '/',
     };
+    const refreshCookieName = config.refreshToken?.adminCookieName || 'growvidya_admin_refresh';
+    const refreshCookieOptions = {
+      ...baseCookieOpts,
+      maxAge: refreshRecord.maxAgeMs,
+      path: config.refreshToken?.cookiePath || '/api',
+    };
 
-    const cookieName = config.cookie?.name || 'growvidya_session';
-    res.cookie('growvidya_admin_session', token, cookieOptions);
-    res.cookie(cookieName, token, cookieOptions);
+    res.cookie('growvidya_admin_session', token, sessionCookieOptions);
+    res.cookie(cookieName, token, sessionCookieOptions);
+    res.cookie(refreshCookieName, refreshRecord.rawToken, refreshCookieOptions);
 
     return ApiResponse.success(res, message, {
-      authType: 'hybrid (session + token)',
+      authType: 'hybrid (session + rotating refresh token)',
       accountType: 'admin',
       portalType: 'AdminPortal',
       token,
-      user: {
-        id: user.id,
-        staff_code: user.staff_code || null,
-        staffCode: user.staff_code || null,
-        status: user.status,
-        schoolId: user.school_id,
-        schoolName: user.school_name || '',
-        schoolLogo: user.school_logo || null,
-        registrationType: user.registration_type || 'single',
-        branchId: user.branch_id || null,
-        branch_id: user.branch_id || null,
-        branchName: user.branch_name || null,
-        branchCode: user.branch_code || null,
-        firstName: user.first_name,
-        lastName: user.last_name,
-        email: user.email,
-        phone: user.phone,
-        picture: user.picture,
-        roleId: user.role_id,
-        roleName,
-        adminType: adminType,
-        admin_type: adminType,
-        isSuperAdmin: Boolean(isSuperAdmin),
-        isTrial: Boolean(sub?.isTrial),
-        isExpired: Boolean(sub?.isExpired),
-        subscription: sub,
-        permissions,
-      },
+      expiresIn: accessSeconds,
+      rememberMe: refreshRecord.rememberMe,
+      sessionExpiresAt: refreshRecord.expiresAt.toISOString(),
+      user: userPayload,
     });
   }
 
@@ -278,7 +365,7 @@ class AdminAuthController {
           toEmail: targetEmail,
           toName: adminName,
           otpCode,
-          portalName: 'School Admin Portal',
+          portalName: isSuperAdmin ? 'School Admin Portal' : 'Staff Portal',
           expiresInMinutes,
         });
       } catch (emailErr) {
@@ -358,7 +445,18 @@ class AdminAuthController {
         return ApiResponse.error(res, verifyResult.message, null, 401);
       }
 
-      return await AdminAuthController._issueAdminSession(user, res, 'Admin authenticated successfully via OTP.');
+      return await AdminAuthController._issueAdminSession(
+        user,
+        res,
+        isSuperAdmin
+          ? 'Admin authenticated successfully via OTP.'
+          : 'Staff authenticated successfully via OTP.',
+        {
+          rememberMe: AdminAuthController._parseRememberMe(req.body),
+          req,
+          legacyLongLived: Boolean(req._legacyLongLivedSession),
+        }
+      );
     } catch (error) {
       next(error);
     }
@@ -447,7 +545,7 @@ class AdminAuthController {
           toEmail: targetEmail,
           toName: adminName,
           otpCode,
-          portalName: 'School Admin Portal',
+          portalName: isSuperAdmin ? 'School Admin Portal' : 'Staff Portal',
           expiresInMinutes,
         });
       } catch (emailErr) {
@@ -549,6 +647,7 @@ class AdminAuthController {
       );
       PasscodeService.consumePasswordResetToken(tokenVerify.payload);
       SessionRevocationService.revokeUserSessions('AdminPortal', userId);
+      await RefreshTokenModel.revokeAllForUser('AdminPortal', userId).catch(() => {});
 
       return ApiResponse.success(res, 'Your password has been reset successfully. Please sign in with your new password.');
     } catch (error) {
@@ -657,7 +756,16 @@ class AdminAuthController {
           .catch(() => {});
       }
 
-      return await AdminAuthController._issueAdminSession(user, res, 'Admin authentication successful.');
+      return await AdminAuthController._issueAdminSession(
+        user,
+        res,
+        isSuperAdmin ? 'Admin authentication successful.' : 'Staff authentication successful.',
+        {
+          rememberMe: AdminAuthController._parseRememberMe(req.body),
+          req,
+          legacyLongLived: Boolean(req._legacyLongLivedSession),
+        }
+      );
     } catch (error) {
       next(error);
     }
@@ -1176,6 +1284,12 @@ class AdminAuthController {
         PasscodeService.consumeEmailChangeToken(verifiedEmailTokenPayload);
       }
 
+      if (passwordToUpdate) {
+        await RefreshTokenModel.revokeAllForUser('AdminPortal', userId, {
+          exceptFamilyId: req.user?.sid || null,
+        }).catch(() => {});
+      }
+
       const refreshedUser = await AdminUserModel.findById(userId);
       const adminType = Number(refreshedUser.admin_type);
       const isSuperAdmin = adminType === 1;
@@ -1222,24 +1336,212 @@ class AdminAuthController {
   }
 
   /**
+   * Refresh Admin / Staff Web Session
+   * Rotates the HttpOnly refresh token while preserving the original 30d / 1d ceiling
+   * and issues a fresh short-lived access JWT.
+   */
+  static async refresh(req, res, next) {
+    try {
+      const refreshCookieName = config.refreshToken?.adminCookieName || 'growvidya_admin_refresh';
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
+
+      if (!rawRefreshToken) {
+        AdminAuthController._clearAdminCookies(res);
+        return ApiResponse.error(res, 'Session expired. Please sign in again.', { code: 'REFRESH_MISSING' }, 401);
+      }
+
+      const rotated = await RefreshTokenModel.rotateToken(rawRefreshToken, 'AdminPortal', { req });
+      if (!rotated.valid) {
+        if (rotated.reason === 'concurrent_rotation') {
+          return ApiResponse.error(
+            res,
+            'Session was just refreshed in another request.',
+            { code: 'REFRESH_CONCURRENT' },
+            401
+          );
+        }
+        if (rotated.familyId) {
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        }
+        AdminAuthController._clearAdminCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your session has expired or been revoked. Please sign in again.',
+          { code: rotated.reason === 'reuse_detected' ? 'REFRESH_REUSE_DETECTED' : 'REFRESH_INVALID' },
+          401
+        );
+      }
+
+      const user = await AdminUserModel.findById(rotated.userId);
+      if (!user || Number(user.status) !== 1) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        AdminAuthController._clearAdminCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your account has been deactivated or removed. Please contact your administrator.',
+          null,
+          401
+        );
+      }
+
+      if (user.school_status !== undefined && user.school_status !== null && Number(user.school_status) !== 1) {
+        await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(rotated.familyId);
+        AdminAuthController._clearAdminCookies(res);
+        return ApiResponse.error(
+          res,
+          'Your school account has been marked inactive by the Super Admin.',
+          null,
+          403
+        );
+      }
+
+      const adminType = Number(user.admin_type);
+      const isSuperAdmin = adminType === 1 || user.role_name === 'Super Admin';
+      const roleName = isSuperAdmin ? 'Super Admin' : (user.role_name || null);
+      const permissions = isSuperAdmin ? {} : await PermissionModel.getUserPermissionMap(user.role_id);
+      const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
+
+      if (!isSuperAdmin) {
+        if (sub && (sub.liveStatus === 'pending' || (sub.status === 'pending' && !sub.isTrial))) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          AdminAuthController._clearAdminCookies(res);
+          return ApiResponse.error(
+            res,
+            `Your subscription plan "${sub.plan_name}" is currently awaiting approval.`,
+            { status: 'pending', is_pending: true },
+            403
+          );
+        }
+        if (sub && (sub.status === 'suspended' || sub.liveStatus === 'suspended')) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          AdminAuthController._clearAdminCookies(res);
+          return ApiResponse.error(
+            res,
+            `Your school subscription for "${sub.plan_name}" has been suspended.`,
+            { status: 'suspended', is_suspended: true },
+            403
+          );
+        }
+      }
+
+      const tokenPayload = {
+        userId: user.id,
+        schoolId: user.school_id,
+        branchId: user.branch_id || null,
+        branchName: user.branch_name || null,
+        branchCode: user.branch_code || null,
+        schoolName: user.school_name,
+        schoolLogo: user.school_logo,
+        registrationType: user.registration_type || 'single',
+        email: user.email,
+        roleId: user.role_id,
+        adminType: adminType,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        roleName,
+        portalType: 'AdminPortal',
+        sid: rotated.familyId,
+      };
+
+      const accessSeconds = resolveAccessTokenSeconds(rotated.remainingSeconds);
+      const token = generateAccessToken(tokenPayload, {
+        maxRemainingSeconds: rotated.remainingSeconds,
+      });
+
+      const baseCookieOpts = AdminAuthController._getBaseCookieOptions();
+      const cookieName = config.cookie?.name || 'growvidya_session';
+
+      res.cookie('growvidya_admin_session', token, {
+        ...baseCookieOpts,
+        maxAge: accessSeconds * 1000,
+        path: '/',
+      });
+      res.cookie(cookieName, token, {
+        ...baseCookieOpts,
+        maxAge: accessSeconds * 1000,
+        path: '/',
+      });
+      res.cookie(refreshCookieName, rotated.rawToken, {
+        ...baseCookieOpts,
+        maxAge: rotated.remainingMs,
+        path: config.refreshToken?.cookiePath || '/api',
+      });
+
+      return ApiResponse.success(res, 'Session refreshed successfully.', {
+        token,
+        expiresIn: accessSeconds,
+        rememberMe: rotated.rememberMe,
+        sessionExpiresAt: rotated.expiresAt.toISOString(),
+        user: AdminAuthController._buildAdminUserPayload(user, {
+          adminType,
+          isSuperAdmin,
+          roleName,
+          sub,
+          permissions,
+        }),
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
    * Admin Logout Controller
-   * Clears Web Session cookies and returns successful response
+   * Invalidates the persisted refresh token family + active access token `sid` and clears all cookies.
    */
   static async logout(req, res) {
     try {
+      const refreshCookieName = config.refreshToken?.adminCookieName || 'growvidya_admin_refresh';
       const cookieName = config.cookie?.name || 'growvidya_session';
-      const cookieOptions = {
-        httpOnly: true,
-        secure: config.nodeEnv === 'production',
-        sameSite: config.nodeEnv === 'production' ? 'none' : 'lax',
-        path: '/',
-      };
+      const rawRefreshToken =
+        req.cookies?.[refreshCookieName] ||
+        req.signedCookies?.[refreshCookieName] ||
+        req.body?.refreshToken ||
+        null;
 
-      res.clearCookie('growvidya_admin_session', cookieOptions);
-      res.clearCookie(cookieName, cookieOptions);
+      let accessToken = null;
+      if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        accessToken = req.headers.authorization.split(' ')[1];
+      } else {
+        accessToken =
+          req.cookies?.growvidya_admin_session ||
+          req.signedCookies?.growvidya_admin_session ||
+          req.cookies?.[cookieName] ||
+          req.signedCookies?.[cookieName] ||
+          null;
+      }
 
-      return ApiResponse.success(res, 'Admin logged out successfully. Session cookies cleared.');
+      const decodedAccess = accessToken ? verifyToken(accessToken) || decodeTokenUnsafe(accessToken) : null;
+      const accessSid = decodedAccess?.sid || null;
+      const accessExp = decodedAccess?.exp || null;
+
+      let revokedFamilyId = null;
+      if (rawRefreshToken) {
+        const revokeRes = await RefreshTokenModel.revokeByRawToken(rawRefreshToken, 'AdminPortal').catch(() => ({}));
+        revokedFamilyId = revokeRes?.familyId || null;
+      }
+
+      if (revokedFamilyId) {
+        SessionRevocationService.revokeSessionFamily(revokedFamilyId, accessExp);
+      }
+
+      if (accessSid && accessSid !== revokedFamilyId) {
+        await RefreshTokenModel.revokeFamily(accessSid).catch(() => {});
+        SessionRevocationService.revokeSessionFamily(accessSid, accessExp);
+      }
+
+      AdminAuthController._clearAdminCookies(res);
+
+      return ApiResponse.success(res, 'Admin logged out successfully. Session and refresh token invalidated.');
     } catch (error) {
+      AdminAuthController._clearAdminCookies(res);
       return ApiResponse.error(res, 'Failed to logout cleanly.', error.message, 500);
     }
   }

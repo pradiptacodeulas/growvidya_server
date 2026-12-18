@@ -1,5 +1,4 @@
 const { pool } = require('../config/db.config');
-const PermissionModel = require('./permission.model');
 const DataScope = require('../utils/dataScope.util');
 
 class BranchModel {
@@ -252,7 +251,6 @@ class BranchModel {
         u.gender AS head_gender,
         CASE 
           WHEN u.admin_type = 1 THEN 'Super Admin'
-          WHEN u.admin_type = 2 AND r.role_name IS NULL THEN 'Branch Head'
           ELSE r.role_name 
         END AS head_role,
         COALESCE(NULLIF(TRIM(CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, ''))), ''), b.principal_name) AS principal_name,
@@ -327,7 +325,6 @@ class BranchModel {
         u.gender AS head_gender,
         CASE 
           WHEN u.admin_type = 1 THEN 'Super Admin'
-          WHEN u.admin_type = 2 AND r.role_name IS NULL THEN 'Branch Head'
           ELSE r.role_name 
         END AS head_role,
         COALESCE(NULLIF(TRIM(CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, ''))), ''), b.principal_name) AS principal_name,
@@ -441,16 +438,15 @@ class BranchModel {
       status !== undefined ? Number(status) : 1,
     ]);
 
-    // Assign head user's branch_id and assign Branch Head role in user_master (never demote Super Admin admin_type = 1)
+    // Link head user to this branch while preserving their assigned role (never demote Super Admin admin_type = 1)
     if (resolvedHeadUserId) {
       try {
-        const branchHeadRoleId = await PermissionModel.ensureBranchHeadRole(parsedSchoolId);
         await pool.query(
-          'UPDATE user_master SET branch_id = ?, role = ?, admin_type = 2 WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
-          [result.insertId, branchHeadRoleId, resolvedHeadUserId, parsedSchoolId]
+          'UPDATE user_master SET branch_id = ? WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
+          [result.insertId, resolvedHeadUserId, parsedSchoolId]
         );
       } catch (headErr) {
-        console.error('[BranchModel] Error assigning branch head role:', headErr.message);
+        console.error('[BranchModel] Error linking branch head user to branch:', headErr.message);
       }
     }
 
@@ -519,38 +515,16 @@ class BranchModel {
       updates.push('head_user_id = ?');
       params.push(resolvedHead);
 
-      // Handle Head User assignment and revert previous head
-      try {
-        const branchHeadRoleId = await PermissionModel.ensureBranchHeadRole(parsedSchoolId);
-
-        const [oldRows] = await pool.query(
-          'SELECT head_user_id FROM branch_master WHERE id = ? AND school_id = ?',
-          [Number(id), parsedSchoolId]
-        );
-        const oldHeadUserId = oldRows[0]?.head_user_id ? Number(oldRows[0].head_user_id) : null;
-
-        if (oldHeadUserId && oldHeadUserId !== resolvedHead) {
-          // Revert old head's role if they were assigned the Branch Head role (never touch Super Admin admin_type = 1)
-          const [fallbackRoles] = await pool.query(
-            `SELECT id FROM role_master WHERE (school_id = ? OR school_id IS NULL) AND IFNULL(is_system_role, 0) = 0 AND (status = 1 OR status IS NULL) ORDER BY id ASC LIMIT 1`,
-            [parsedSchoolId]
-          );
-          const fallbackRoleId = fallbackRoles[0]?.id || null;
+      // Link selected head user to this branch while preserving their assigned role (never demote Super Admin admin_type = 1)
+      if (resolvedHead) {
+        try {
           await pool.query(
-            'UPDATE user_master SET role = ?, admin_type = 2 WHERE id = ? AND school_id = ? AND role = ? AND (admin_type IS NULL OR admin_type != 1)',
-            [fallbackRoleId, oldHeadUserId, parsedSchoolId, branchHeadRoleId]
+            'UPDATE user_master SET branch_id = ? WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
+            [Number(id), resolvedHead, parsedSchoolId]
           );
+        } catch (headErr) {
+          console.error('[BranchModel] Error linking branch head user to branch:', headErr.message);
         }
-
-        if (resolvedHead) {
-          // Assign Branch Head role and lock to this branch (never demote Super Admin admin_type = 1)
-          await pool.query(
-            'UPDATE user_master SET branch_id = ?, role = ?, admin_type = 2 WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
-            [Number(id), branchHeadRoleId, resolvedHead, parsedSchoolId]
-          );
-        }
-      } catch (headErr) {
-        console.error('[BranchModel] Error updating head user roles:', headErr.message);
       }
     }
     if (address !== undefined) {
@@ -670,10 +644,7 @@ class BranchModel {
         u.picture,
         u.gender,
         u.admin_type,
-        CASE 
-          WHEN u.admin_type = 2 AND r.role_name IS NULL THEN 'Branch Head'
-          ELSE r.role_name 
-        END AS role_name
+        r.role_name
       FROM user_master u
       LEFT JOIN branch_master bm ON u.branch_id = bm.id
       LEFT JOIN role_master r ON u.role = r.id
@@ -752,6 +723,7 @@ class BranchModel {
       // Soft-delete (status = 4) all branch-scoped entities that carry a status column
       const cascadeTables = [
         'student_master',
+        'parent_info',
         'teacher_master',
         'staff_master',
         'class_master',
@@ -779,6 +751,7 @@ class BranchModel {
         'assignments',
         'study_materials',
         'student_transport',
+        'student_siblings',
         'shift_master',
         'period_master',
         'house_master',
@@ -883,7 +856,6 @@ class BranchModel {
         u.gender AS head_gender,
         CASE 
           WHEN u.admin_type = 1 THEN 'Super Admin'
-          WHEN u.admin_type = 2 AND r.role_name IS NULL THEN 'Branch Head'
           ELSE r.role_name 
         END AS head_role,
         COALESCE(NULLIF(TRIM(CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, ''))), ''), b.principal_name) AS principal_name,

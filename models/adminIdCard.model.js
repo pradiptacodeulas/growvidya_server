@@ -467,7 +467,7 @@ class AdminIdCardModel {
       LEFT JOIN section_master sec ON sec.id = s.section
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-      LEFT JOIN parent_master pf ON pf.id = stp.father_id
+      LEFT JOIN parent_info pf ON pf.id = stp.father_id
       LEFT JOIN academic_year_master ay ON ay.id = s.academic_year
       LEFT JOIN blood_group_master bg ON bg.id = s.blood_group
       WHERE s.school_id = ?

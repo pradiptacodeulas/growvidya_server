@@ -23,9 +23,9 @@ class AdminParentController {
       const classId = paramsSrc.classId || paramsSrc.class || paramsSrc.class_id || '';
       const sectionId = paramsSrc.sectionId || paramsSrc.section || paramsSrc.section_id || '';
       const status = paramsSrc.status !== undefined ? paramsSrc.status : '';
-      const page = paramsSrc.page || 1;
-      const limit = paramsSrc.limit || 12;
-      const offset = (Number(page) - 1) * Number(limit);
+      const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
+      const offset = (page - 1) * limit;
 
       const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
 
@@ -37,17 +37,20 @@ class AdminParentController {
         sectionId,
         status,
         branchId,
-        limit: Number(limit),
+        limit,
         offset,
       });
+
+      const totalPages = Math.ceil(total / limit) || 1;
 
       return ApiResponse.success(res, 'Parents fetched successfully.', {
         parents,
         pagination: {
           total,
-          page: Number(page),
-          limit: Number(limit),
-          totalPages: Math.ceil(total / Number(limit)) || 1,
+          page,
+          limit,
+          totalPages,
+          hasMore: page < totalPages,
         },
       });
     } catch (error) {
@@ -75,27 +78,15 @@ class AdminParentController {
 
   static async checkDuplicate(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || req.body?.branch_id || req.body?.branchId || null;
+      AdminParentController.getSchoolId(req);
       const email = req.body?.email || req.query?.email || '';
-      const phone = req.body?.phone || req.query?.phone || '';
-      const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
-
-      const { isEmailDuplicate, isPhoneDuplicate } = await ParentModel.checkDuplicate(
-        schoolId,
-        { email, phone },
-        excludeId,
-        branchId
-      );
+      const existingAccount = email ? await ParentModel.findAccountByEmail(email) : null;
 
       return ApiResponse.success(res, 'Duplicate check completed.', {
-        isEmailDuplicate,
-        isPhoneDuplicate,
-        message: isEmailDuplicate
-          ? 'Email address already registered'
-          : isPhoneDuplicate
-          ? 'Mobile number already registered'
-          : '',
+        isEmailDuplicate: false,
+        isPhoneDuplicate: false,
+        linkedExistingAccount: Boolean(existingAccount),
+        message: '',
       });
     } catch (error) {
       next(error);
@@ -104,17 +95,13 @@ class AdminParentController {
 
   static async checkEmail(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || req.body?.branch_id || req.body?.branchId || null;
+      AdminParentController.getSchoolId(req);
       const email = req.body?.email || req.query?.email || '';
-      const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
-      if (!email) {
-        return ApiResponse.success(res, 'Email is valid.', { exists: false });
-      }
-      const exists = await ParentModel.checkEmail(schoolId, email, excludeId, branchId);
-      return ApiResponse.success(res, exists ? 'Email address already exists.' : 'Email is available.', {
-        exists,
-        message: exists ? 'Email address already registered' : '',
+      const existingAccount = email ? await ParentModel.findAccountByEmail(email) : null;
+      return ApiResponse.success(res, 'Email is available.', {
+        exists: false,
+        linkedExistingAccount: Boolean(existingAccount),
+        message: '',
       });
     } catch (error) {
       next(error);
@@ -123,17 +110,10 @@ class AdminParentController {
 
   static async checkPhone(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || req.body?.branch_id || req.body?.branchId || null;
-      const phone = req.body?.phone || req.query?.phone || '';
-      const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
-      if (!phone) {
-        return ApiResponse.success(res, 'Phone is valid.', { exists: false });
-      }
-      const exists = await ParentModel.checkPhone(schoolId, phone, excludeId, branchId);
-      return ApiResponse.success(res, exists ? 'Mobile number already exists.' : 'Mobile number is available.', {
-        exists,
-        message: exists ? 'Mobile number already registered' : '',
+      AdminParentController.getSchoolId(req);
+      return ApiResponse.success(res, 'Mobile number is available.', {
+        exists: false,
+        message: '',
       });
     } catch (error) {
       next(error);

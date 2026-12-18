@@ -4,6 +4,7 @@ const { pool } = require('../config/db.config');
 const SubscriptionModel = require('../models/subscription.model');
 const MessageModel = require('../models/message.model');
 const PushNotificationService = require('./pushNotification.service');
+const SessionRevocationService = require('./sessionRevocation.service');
 const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
 
 let io = null;
@@ -108,6 +109,19 @@ function initSocket(server, config = {}) {
       const decoded = verifyToken(token);
       if (!decoded) {
         return next(new Error('Authentication failed: Invalid or expired token'));
+      }
+
+      if (decoded.sid && SessionRevocationService.isSessionFamilyRevoked(decoded.sid)) {
+        return next(new Error('Authentication failed: Session has been signed out'));
+      }
+
+      const sessionPortal = decoded.portalType || 'AdminPortal';
+      const sessionActorId =
+        sessionPortal === 'ParentPortal'
+          ? Number(decoded.parentAccountId || decoded.parentId || decoded.userId || decoded.id)
+          : Number(decoded.userId || decoded.studentId || decoded.teacherId || decoded.parentId || decoded.id);
+      if (SessionRevocationService.isTokenRevoked(sessionPortal, sessionActorId, decoded.iat)) {
+        return next(new Error('Authentication failed: Session invalidated'));
       }
 
       if (decoded.portalType === 'SaaSAdminPortal') {
@@ -299,7 +313,7 @@ function initSocket(server, config = {}) {
           ? (String(message).length > 100 ? String(message).substring(0, 97) + '...' : String(message))
           : (file ? '📎 Sent an attachment' : 'Sent you a message');
 
-        let targetPath = '/messages';
+        let targetPath = null;
         if (normalizedReceiverRole === 'teacher') targetPath = '/teacher/messages';
         else if (normalizedReceiverRole === 'student') targetPath = '/student/messages';
         else if (normalizedReceiverRole === 'parent') targetPath = '/parent/messages';
@@ -318,7 +332,7 @@ function initSocket(server, config = {}) {
             senderId: userId,
             senderRole: role,
             senderName: savedMessage.sender_name,
-            url: `${targetPath}?contactId=${userId}&contactRole=${role}`,
+            ...(targetPath ? { url: `${targetPath}?contactId=${userId}&contactRole=${role}` } : {}),
           },
           category: 'chat',
         }).catch((err) => console.warn('[Socket Push Error]:', err?.message));

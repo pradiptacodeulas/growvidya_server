@@ -2689,7 +2689,7 @@ class AdminExaminationModel {
        LEFT JOIN class_master c ON c.id = s.class
        LEFT JOIN section_master sec ON sec.id = s.section
        LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-       LEFT JOIN parent_master pf ON pf.id = stp.father_id
+       LEFT JOIN parent_info pf ON pf.id = stp.father_id
        LEFT JOIN (
          SELECT
            er.student_id,
@@ -2903,7 +2903,7 @@ class AdminExaminationModel {
          LEFT JOIN class_master c ON c.id = s.class
          LEFT JOIN section_master sec ON sec.id = s.section
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-         LEFT JOIN parent_master pf ON pf.id = stp.father_id
+         LEFT JOIN parent_info pf ON pf.id = stp.father_id
          WHERE s.id IN (${placeholders}) AND s.school_id = ?`;
       const sParams = [...studentIds, schoolId];
       if (branchId) {
@@ -2932,7 +2932,7 @@ class AdminExaminationModel {
          LEFT JOIN class_master c ON c.id = s.class
          LEFT JOIN section_master sec ON sec.id = s.section
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-         LEFT JOIN parent_master pf ON pf.id = stp.father_id
+         LEFT JOIN parent_info pf ON pf.id = stp.father_id
          WHERE s.class = ? AND s.school_id = ?`;
       const p = [classId, schoolId];
       if (academicYearId) {
@@ -3599,7 +3599,7 @@ class AdminExaminationModel {
          LEFT JOIN section_master sec ON sec.id = s.section
          LEFT JOIN gender_master g ON g.id = s.gender
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-         LEFT JOIN parent_master pf ON pf.id = stp.father_id
+         LEFT JOIN parent_info pf ON pf.id = stp.father_id
          WHERE s.id IN (${placeholders}) AND s.school_id = ? AND s.status IN (1, 2, 3, 5)
          GROUP BY s.id
          ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`,
@@ -3628,7 +3628,7 @@ class AdminExaminationModel {
          LEFT JOIN section_master sec ON sec.id = s.section
          LEFT JOIN gender_master g ON g.id = s.gender
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
-         LEFT JOIN parent_master pf ON pf.id = stp.father_id
+         LEFT JOIN parent_info pf ON pf.id = stp.father_id
          WHERE s.class = ? AND s.school_id = ?`;
       const qParams = [Number(classId), schoolId];
       if (resolvedAcademicYearId) {

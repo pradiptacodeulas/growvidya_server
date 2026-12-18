@@ -29,9 +29,17 @@ const otpAttemptMap = new Map();
 // In-memory pending email change OTP store: `${tableName}:${recordId}` -> { newEmail, otpHash, expiresAt, attempts }
 const pendingEmailChangeOtpMap = new Map();
 
-// Consumed single-use password reset & email change token IDs (`jti` -> expiry ms)
+// Consumed single-use password reset, initial password setup & email change token IDs (`jti` -> expiry ms)
 const consumedResetTokens = new Map();
+const consumedInitialPasswordTokens = new Map();
 const consumedEmailChangeTokens = new Map();
+
+function pruneConsumedInitialPasswordTokens() {
+  const now = Date.now();
+  for (const [jti, expMs] of consumedInitialPasswordTokens.entries()) {
+    if (expMs <= now) consumedInitialPasswordTokens.delete(jti);
+  }
+}
 
 function pruneConsumedEmailChangeTokens() {
   const now = Date.now();
@@ -392,6 +400,58 @@ class PasscodeService {
     if (decodedPayload?.jti) {
       const expMs = decodedPayload.exp ? Number(decodedPayload.exp) * 1000 : Date.now() + 10 * 60 * 1000;
       consumedResetTokens.set(decodedPayload.jti, expMs);
+    }
+  }
+
+  /**
+   * Issue a single-use, short-lived (15-minute) scoped JWT after first-time OTP verification
+   * when the parent has not yet set a password (parent_master.password IS NULL).
+   */
+  static issueInitialPasswordToken({ userId, portalType, identifier }) {
+    const jti = crypto.randomBytes(16).toString('hex');
+    return generateScopedToken(
+      {
+        jti,
+        userId: Number(userId),
+        portalType,
+        identifier: String(identifier || '').trim().toLowerCase(),
+      },
+      'initial_password_setup',
+      '15m'
+    );
+  }
+
+  /**
+   * Verify a first-time password setup token and ensure it has not already been consumed.
+   */
+  static verifyInitialPasswordToken(setupToken, expectedPortalType) {
+    if (!setupToken || typeof setupToken !== 'string') {
+      return { valid: false, message: 'Password setup session token is missing. Please verify your OTP again.' };
+    }
+    pruneConsumedInitialPasswordTokens();
+    const decoded = verifyScopedToken(setupToken.trim(), 'initial_password_setup');
+    if (!decoded || decoded.portalType !== expectedPortalType || !decoded.userId) {
+      return {
+        valid: false,
+        message: 'Your password setup session has expired or is invalid. Please request a new OTP.',
+      };
+    }
+    if (decoded.jti && consumedInitialPasswordTokens.has(decoded.jti)) {
+      return {
+        valid: false,
+        message: 'This password setup token has already been used. Please sign in with your password.',
+      };
+    }
+    return { valid: true, payload: decoded };
+  }
+
+  /**
+   * Mark a verified first-time password setup token as single-use consumed.
+   */
+  static consumeInitialPasswordToken(decodedPayload) {
+    if (decodedPayload?.jti) {
+      const expMs = decodedPayload.exp ? Number(decodedPayload.exp) * 1000 : Date.now() + 15 * 60 * 1000;
+      consumedInitialPasswordTokens.set(decodedPayload.jti, expMs);
     }
   }
 

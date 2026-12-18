@@ -1219,9 +1219,10 @@ exports.searchUsers = async (req, res) => {
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
           'parent' AS role,
           p.picture,
-          p.email,
+          pm.email AS email,
           p.phone
-        FROM parent_master p
+        FROM parent_info p
+        LEFT JOIN parent_master pm ON p.parent_id = pm.id
         WHERE p.school_id = ? AND (p.status = 1 OR p.status IS NULL)
       `;
       const parentParams = [schoolId];
@@ -1230,7 +1231,7 @@ exports.searchUsers = async (req, res) => {
         parentParams.push(Number(branchId));
       }
       if (query) {
-        parentSql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR p.phone LIKE ? OR p.email LIKE ?)`;
+        parentSql += ` AND (p.first_name LIKE ? OR p.last_name LIKE ? OR p.phone LIKE ? OR pm.email LIKE ?)`;
         parentParams.push(searchParam, searchParam, searchParam, searchParam);
       }
       parentSql += ` ORDER BY p.first_name ASC LIMIT 20`;

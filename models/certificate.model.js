@@ -265,53 +265,50 @@ class CertificateModel {
 
   // ================= BORDERS =================
   static async getAllBorders(schoolId, { search = '', status = null, page = null, limit = null } = {}) {
-    let sql = `
-      SELECT * FROM certificate_border_master 
-      WHERE school_id = ? AND status != 4
-    `;
-    const params = [schoolId];
+    let whereSql = ` WHERE school_id = ? AND status != 4`;
+    const whereParams = [schoolId];
 
-    if (search && search.trim()) {
-      sql += ` AND image LIKE ?`;
-      params.push(`%${search.trim()}%`);
+    if (search && String(search).trim()) {
+      const term = `%${String(search).trim()}%`;
+      whereSql += ` AND (image LIKE ? OR CAST(id AS CHAR) LIKE ?)`;
+      whereParams.push(term, term);
     }
 
     if (status !== null && status !== undefined && status !== '') {
-      sql += ` AND status = ?`;
-      params.push(Number(status));
+      whereSql += ` AND status = ?`;
+      whereParams.push(Number(status));
     }
 
-    sql += ` ORDER BY id DESC`;
+    if (page !== null && page !== undefined && page !== '' || (limit !== null && limit !== undefined && limit !== '')) {
+      const safePage = Math.max(1, parseInt(page, 10) || 1);
+      const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
+      const offset = (safePage - 1) * safeLimit;
 
-    if (page && limit) {
-      const offset = (page - 1) * limit;
-      const countSql = `
-        SELECT COUNT(*) as total FROM certificate_border_master 
-        WHERE school_id = ? AND status != 4
-        ${search && search.trim() ? ' AND image LIKE ?' : ''}
-        ${status !== null && status !== undefined && status !== '' ? ' AND status = ?' : ''}
-      `;
-      const countParams = [schoolId];
-      if (search && search.trim()) countParams.push(`%${search.trim()}%`);
-      if (status !== null && status !== undefined && status !== '') countParams.push(Number(status));
+      const [countResult] = await pool.query(
+        `SELECT COUNT(*) AS total FROM certificate_border_master ${whereSql}`,
+        whereParams
+      );
+      const total = Number(countResult[0]?.total || 0);
+      const totalPages = Math.ceil(total / safeLimit) || 1;
 
-      const [countResult] = await pool.query(countSql, countParams);
-      const total = countResult[0]?.total || 0;
-
-      sql += ` LIMIT ? OFFSET ?`;
-      params.push(Number(limit), Number(offset));
-
-      const [rows] = await pool.query(sql, params);
+      const [rows] = await pool.query(
+        `SELECT * FROM certificate_border_master ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+        [...whereParams, safeLimit, offset]
+      );
       return {
         borders: rows,
         total,
-        page: Number(page),
-        limit: Number(limit),
-        totalPages: Math.ceil(total / limit) || 1,
+        page: safePage,
+        limit: safeLimit,
+        totalPages,
+        hasMore: safePage < totalPages,
       };
     }
 
-    const [rows] = await pool.query(sql, params);
+    const [rows] = await pool.query(
+      `SELECT * FROM certificate_border_master ${whereSql} ORDER BY id DESC`,
+      whereParams
+    );
     return rows;
   }
 
@@ -406,7 +403,7 @@ class CertificateModel {
       LEFT JOIN academic_year_master aym ON COALESCE(scl.academic_year, s.academic_year) = aym.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+      LEFT JOIN parent_info p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
       LEFT JOIN student_address sa ON sa.id = (
         SELECT sa2.id
         FROM student_address sa2
@@ -521,7 +518,7 @@ class CertificateModel {
       LEFT JOIN academic_year_master aym ON COALESCE(scl.academic_year, s.academic_year) = aym.id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
-      LEFT JOIN parent_master p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
+      LEFT JOIN parent_info p ON p.id = COALESCE(stp.father_id, stp.guardian_id)
       LEFT JOIN student_address sa ON sa.id = (
         SELECT sa2.id
         FROM student_address sa2

@@ -23,6 +23,7 @@ router.post('/search', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], stude
 router.get('/check-email', rbacMiddleware(['Super Admin', 'Admin'], 'ward/students', 'view'), AdminStudentController.checkEmail);
 router.get('/check-admission-number', rbacMiddleware(['Super Admin', 'Admin'], 'ward/students', 'view'), AdminStudentController.checkAdmissionNumber);
 router.get('/check-roll-number', rbacMiddleware(['Super Admin', 'Admin'], 'ward/students', 'view'), AdminStudentController.checkRollNumber);
+router.get('/search-siblings', rbacMiddleware(['Super Admin', 'Admin'], 'ward/students', 'view'), AdminStudentController.searchSiblingCandidates);
 
 // Student activities management (Accessible by Super Admin, Admin, Teacher)
 router.get('/activities/list', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], 'ward/students', 'view'), AdminStudentController.getActivitiesList);

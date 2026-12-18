@@ -102,7 +102,7 @@ class DeviceTokenModel {
         } catch (e) {}
       } else if (normalizedRole === 'parent') {
         try {
-          const [pRow] = await pool.query('SELECT branch_id FROM parent_master WHERE id = ? AND school_id = ? LIMIT 1', [user_id, resolvedSchoolId]);
+          const [pRow] = await pool.query('SELECT branch_id FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1', [user_id, resolvedSchoolId]);
           if (pRow.length && pRow[0].branch_id) resolvedBranchId = pRow[0].branch_id;
         } catch (e) {}
       } else {
@@ -182,11 +182,73 @@ class DeviceTokenModel {
   }
 
   /**
+   * Expand parent_info.id values across all active sibling parent_info profiles sharing
+   * the same global parent_master.id so cross-school/cross-branch push alerts reach the
+   * parent's registered mobile device even while another school is selected.
+   */
+  static async expandSiblingParentProfileIds(profileIds = []) {
+    const cleanIds = Array.from(
+      new Set((profileIds || []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))
+    );
+    if (cleanIds.length === 0) return [];
+
+    try {
+      const ph = cleanIds.map(() => '?').join(',');
+      const [accRows] = await pool.query(
+        `SELECT DISTINCT parent_id FROM parent_info WHERE id IN (${ph}) AND parent_id IS NOT NULL`,
+        cleanIds
+      );
+      const accountIds = (accRows || []).map((r) => Number(r.parent_id)).filter((x) => x > 0);
+      if (accountIds.length === 0) return cleanIds;
+
+      const accPh = accountIds.map(() => '?').join(',');
+      const [siblingRows] = await pool.query(
+        `SELECT DISTINCT id FROM parent_info WHERE parent_id IN (${accPh}) AND status = 1`,
+        accountIds
+      );
+      const expanded = new Set(cleanIds);
+      for (const r of siblingRows || []) {
+        if (r.id) expanded.add(Number(r.id));
+      }
+      return Array.from(expanded);
+    } catch (_) {
+      return cleanIds;
+    }
+  }
+
+  static _dedupeDeviceRows(rows = []) {
+    const seen = new Set();
+    const out = [];
+    for (const r of rows || []) {
+      const key = r.endpoint_hash || `${r.role}_${r.user_id}_${r.token}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
+  /**
    * Fetch all active device tokens for a specific user
    */
   static async getActiveTokensForUser(userId, role, schoolId = null) {
     const resolvedRoles = this.expandRoleAliases(role);
     if (resolvedRoles.length === 0) return [];
+
+    // Multi-school parent expansion: deliver pushes regardless of which school profile is currently selected
+    if (resolvedRoles.includes('parent')) {
+      const siblingIds = await this.expandSiblingParentProfileIds([userId]);
+      if (siblingIds.length === 0) return [];
+      const ph = siblingIds.map(() => '?').join(',');
+      const [rows] = await pool.query(
+        `SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
+         FROM user_device_tokens
+         WHERE user_id IN (${ph}) AND role = 'parent' AND is_active = 1`,
+        siblingIds
+      );
+      return this._dedupeDeviceRows(rows);
+    }
 
     const roleClause =
       resolvedRoles.length === 1
@@ -293,6 +355,36 @@ class DeviceTokenModel {
     }
 
     const [rows] = await pool.query(query, params);
+
+    // Also include active mobile devices of parents belonging to this school/branch whose device
+    // token is currently registered under a sibling parent_info profile in another school/branch.
+    const includesParents = !filterByRole || normalizedRoles.includes('parent');
+    if (includesParents && schoolId) {
+      try {
+        let pSql = `SELECT id FROM parent_info WHERE school_id = ? AND status = 1`;
+        const pParams = [schoolId];
+        if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
+          pSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          pParams.push(parsedBranchId);
+        }
+        const [schoolParentRows] = await pool.query(pSql, pParams);
+        const schoolParentIds = (schoolParentRows || []).map((r) => Number(r.id)).filter((x) => x > 0);
+        if (schoolParentIds.length > 0) {
+          const siblingIds = await this.expandSiblingParentProfileIds(schoolParentIds);
+          if (siblingIds.length > 0) {
+            const ph = siblingIds.map(() => '?').join(',');
+            const [parentTokens] = await pool.query(
+              `SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
+               FROM user_device_tokens
+               WHERE is_active = 1 AND role = 'parent' AND user_id IN (${ph})`,
+              siblingIds
+            );
+            return this._dedupeDeviceRows([...(rows || []), ...(parentTokens || [])]);
+          }
+        }
+      } catch (_) {}
+    }
+
     return rows;
   }
 
@@ -312,35 +404,58 @@ class DeviceTokenModel {
       }
     }
 
-    const roles = Object.keys(roleMap);
-    if (roles.length === 0) return [];
+    const parentIds = roleMap.parent ? Array.from(roleMap.parent) : [];
+    delete roleMap.parent;
 
-    const clauses = [];
-    const params = [];
-    for (const role of roles) {
-      const ids = Array.from(roleMap[role]);
-      clauses.push(`(role = ? AND user_id IN (${ids.map(() => '?').join(',')}))`);
-      params.push(role, ...ids);
+    const allRows = [];
+
+    // 1. Non-parent recipients remain strictly scoped to schoolId & branchId
+    const nonParentRoles = Object.keys(roleMap);
+    if (nonParentRoles.length > 0) {
+      const clauses = [];
+      const params = [];
+      for (const role of nonParentRoles) {
+        const ids = Array.from(roleMap[role]);
+        clauses.push(`(role = ? AND user_id IN (${ids.map(() => '?').join(',')}))`);
+        params.push(role, ...ids);
+      }
+
+      let query = `
+        SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
+        FROM user_device_tokens
+        WHERE is_active = 1 AND (${clauses.join(' OR ')})
+      `;
+      if (schoolId) {
+        query += ` AND school_id = ?`;
+        params.push(schoolId);
+      }
+
+      const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
+      if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
+        query += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        params.push(parsedBranchId);
+      }
+
+      const [rows] = await pool.query(query, params);
+      if (rows && rows.length > 0) allRows.push(...rows);
     }
 
-    let query = `
-      SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
-      FROM user_device_tokens
-      WHERE is_active = 1 AND (${clauses.join(' OR ')})
-    `;
-    if (schoolId) {
-      query += ` AND school_id = ?`;
-      params.push(schoolId);
+    // 2. Parent recipients expand across sibling parent_info profiles sharing the same global parent_master
+    if (parentIds.length > 0) {
+      const siblingIds = await this.expandSiblingParentProfileIds(parentIds);
+      if (siblingIds.length > 0) {
+        const ph = siblingIds.map(() => '?').join(',');
+        const [pRows] = await pool.query(
+          `SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
+           FROM user_device_tokens
+           WHERE is_active = 1 AND role = 'parent' AND user_id IN (${ph})`,
+          siblingIds
+        );
+        if (pRows && pRows.length > 0) allRows.push(...pRows);
+      }
     }
 
-    const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
-    if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(parsedBranchId);
-    }
-
-    const [rows] = await pool.query(query, params);
-    return rows;
+    return this._dedupeDeviceRows(allRows);
   }
 
   /**

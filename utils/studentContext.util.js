@@ -85,8 +85,14 @@ const resolveParentChildContext = async (req) => {
   }
 
   const parentId = req.user.parentId || req.user.userId;
-  const parent = await ParentModel.findAuthProfileById(parentId);
-  const children = parent?.children || [];
+  const parentAccountId = Number(req.user.parentAccountId) || null;
+  let children = [];
+  if (parentAccountId) {
+    children = await ParentModel.getChildrenByAccountInSchool(parentAccountId, schoolId);
+  } else {
+    const parent = await ParentModel.findAuthProfileById(parentId);
+    children = parent?.children || [];
+  }
 
   const requestedId =
     req.query?.student_id !== undefined && req.query?.student_id !== ''
