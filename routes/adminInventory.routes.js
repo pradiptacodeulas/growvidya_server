@@ -58,8 +58,8 @@ router.post('/item-suppliers', rbacMiddleware('inventory/suppliers', 'add'), Adm
 router.delete('/item-suppliers/:id', rbacMiddleware('inventory/suppliers', 'delete'), AdminInventoryController.deleteItemSupplier);
 
 // 4. Academic Kit Bundles
-router.get('/kits', rbacMiddleware(['inventory/kits', 'inventory/issuance'], 'view'), AdminInventoryController.getKitBundles);
-router.get('/kits/:id', rbacMiddleware(['inventory/kits', 'inventory/issuance'], 'view'), AdminInventoryController.getKitBundleById);
+router.get('/kits', rbacMiddleware(['inventory/kits', 'inventory/issuance', 'feesmanagement/structures'], 'view'), AdminInventoryController.getKitBundles);
+router.get('/kits/:id', rbacMiddleware(['inventory/kits', 'inventory/issuance', 'feesmanagement/structures'], 'view'), AdminInventoryController.getKitBundleById);
 router.post('/kits', rbacMiddleware('inventory/kits', 'add'), AdminInventoryController.createKitBundle);
 router.put('/kits/:id', rbacMiddleware('inventory/kits', 'edit'), AdminInventoryController.updateKitBundle);
 router.delete('/kits/:id', rbacMiddleware('inventory/kits', 'delete'), AdminInventoryController.deleteKitBundle);
