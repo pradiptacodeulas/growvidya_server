@@ -1,5 +1,7 @@
 const StudentModel = require('../models/student.model');
 const SubscriptionModel = require('../models/subscription.model');
+const CloudStorageService = require('../services/cloudStorage.service');
+const FileStorageLedgerModel = require('../models/fileStorageLedger.model');
 const ApiResponse = require('../utils/api.response');
 const DataScope = require('../utils/dataScope.util');
 const { isUnsafeExecutable } = require('../utils/imageCompression.util');
@@ -589,24 +591,62 @@ class AdminStudentController {
     }
   }
 
-  static async _notifyParentsOnActivityAdded(schoolId, branchId = null, entries = []) {
+  static _sanitizeActivityImagePath(rawImage, schoolId) {
+    if (rawImage === undefined) {
+      return { provided: false, value: undefined };
+    }
+    if (rawImage === null || rawImage === '') {
+      return { provided: true, value: null };
+    }
+    if (typeof rawImage !== 'string') {
+      const err = new Error('activity_image must be a relative upload path string or null.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const trimmed = rawImage.trim();
+    if (!trimmed) {
+      return { provided: true, value: null };
+    }
+    if (
+      /^data:/i.test(trimmed) ||
+      /^https?:\/\//i.test(trimmed) ||
+      trimmed.includes('..')
+    ) {
+      const err = new Error('Invalid activity_image path. Provide a relative upload path returned by /upload/single.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const normalized = FileStorageLedgerModel.normalizeFilePath(trimmed);
+    if (!normalized || !normalized.startsWith('upload/')) {
+      const err = new Error('Invalid activity_image path. Path must start with upload/.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const schoolMatch = normalized.match(/^upload\/schools\/(\d+)\//i);
+    if (schoolMatch && Number(schoolMatch[1]) !== Number(schoolId)) {
+      const err = new Error('Unauthorized activity_image path for this school.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    return { provided: true, value: normalized };
+  }
+
+  static async _notifyParentsOnActivityAdded(schoolId, branchId = null, activity = null) {
     try {
-      if (!Array.isArray(entries) || entries.length === 0) {
+      if (!activity || !Number(activity.student_id)) {
         return { pushSent: false, notifiedParentsCount: 0 };
       }
 
-      const { pool } = require('../config/db.config');
       const PushNotificationService = require('../services/pushNotification.service');
       const { getIO, getUserRoom } = require('../services/socket.service');
 
-      const studentIds = [...new Set(entries.map((e) => Number(e.student_id)).filter((id) => id > 0))];
-      if (studentIds.length === 0) {
-        return { pushSent: false, notifiedParentsCount: 0 };
-      }
+      const studentId = Number(activity.student_id);
+      const cleanBranchId = DataScope.parseBranchId(branchId || activity.branch_id);
 
-      const cleanBranchId = DataScope.parseBranchId(branchId);
-
-      // Resolve active students and their active linked parents
       let notifySql = `
         SELECT 
           s.id AS student_id,
@@ -618,91 +658,78 @@ class AdminStudentController {
           sp.guardian_id
         FROM student_master s
         LEFT JOIN student_to_parent sp ON sp.student_id = s.id AND sp.school_id = s.school_id AND sp.status = 1
-        WHERE s.school_id = ? AND s.status = 1 AND s.id IN (${studentIds.map(() => '?').join(',')})
+        WHERE s.school_id = ? AND s.status = 1 AND s.id = ?
       `;
-      const notifyParams = [schoolId, ...studentIds];
+      const notifyParams = [schoolId, studentId];
       if (cleanBranchId) {
         notifySql += ` AND s.branch_id = ?`;
         notifyParams.push(cleanBranchId);
       }
 
       const [rows] = await pool.query(notifySql, notifyParams);
-
       if (!rows || rows.length === 0) {
         return { pushSent: false, notifiedParentsCount: 0 };
       }
 
-      const studentInfoMap = new Map();
-      const allParentIds = new Set();
+      const firstRow = rows[0];
+      const studentName = `${firstRow.first_name || ''} ${firstRow.last_name || ''}`.trim() || 'Student';
+      const resolvedBranchId = firstRow.branch_id
+        ? Number(firstRow.branch_id)
+        : cleanBranchId || null;
 
+      const parentIdSet = new Set();
       for (const r of rows) {
-        const sid = Number(r.student_id);
-        if (!studentInfoMap.has(sid)) {
-          const fullName = `${r.first_name || ''} ${r.last_name || ''}`.trim() || 'Student';
-          studentInfoMap.set(sid, {
-            id: sid,
-            name: fullName,
-            branch_id: r.branch_id ? Number(r.branch_id) : (branchId ? Number(branchId) : null),
-            parentIds: new Set(),
-          });
-        }
-        const info = studentInfoMap.get(sid);
-        if (r.father_id) {
-          info.parentIds.add(Number(r.father_id));
-          allParentIds.add(Number(r.father_id));
-        }
-        if (r.mother_id) {
-          info.parentIds.add(Number(r.mother_id));
-          allParentIds.add(Number(r.mother_id));
-        }
-        if (r.guardian_id) {
-          info.parentIds.add(Number(r.guardian_id));
-          allParentIds.add(Number(r.guardian_id));
-        }
+        if (r.father_id) parentIdSet.add(Number(r.father_id));
+        if (r.mother_id) parentIdSet.add(Number(r.mother_id));
+        if (r.guardian_id) parentIdSet.add(Number(r.guardian_id));
       }
 
-      if (allParentIds.size === 0) {
+      if (parentIdSet.size === 0) {
         return {
           pushSent: false,
           notifiedParentsCount: 0,
-          message: 'No linked parent accounts found for the selected student(s).',
+          message: 'No linked parent accounts found for this student.',
         };
       }
 
-      // Group entries by (date + activity_description) so bulk activities use a single multicast call
-      const groupsMap = new Map();
-      for (const entry of entries) {
-        const sid = Number(entry.student_id);
-        const sInfo = studentInfoMap.get(sid);
-        if (!sInfo || sInfo.parentIds.size === 0) continue;
+      const activityId = Number(activity.id);
+      const actDate = String(activity.date || '').split('T')[0].trim();
+      const description = String(activity.activity_description || '').trim();
+      const activityImage = activity.activity_image || null;
 
-        const desc = String(entry.activity_description || '').trim();
-        const dt = String(entry.date || '').split('T')[0].trim();
-        if (!desc || !dt) continue;
+      const title = `New Activity: ${studentName}`;
+      const bodyText = `${studentName}: ${description}`;
+      const truncatedBody = bodyText.length > 140 ? `${bodyText.substring(0, 137)}...` : bodyText;
 
-        const key = `${dt}||${desc}`;
-        if (!groupsMap.has(key)) {
-          groupsMap.set(key, {
-            date: dt,
-            description: desc,
-            studentIds: new Set(),
-            studentNames: [],
-            parentIds: new Set(),
-            branchId: sInfo.branch_id || (branchId ? Number(branchId) : null),
-          });
-        }
-        const grp = groupsMap.get(key);
-        if (!grp.studentIds.has(sid)) {
-          grp.studentIds.add(sid);
-          grp.studentNames.push(sInfo.name);
-        }
-        for (const pid of sInfo.parentIds) {
-          grp.parentIds.add(pid);
-        }
-      }
+      const parentList = Array.from(parentIdSet);
+      const recipients = parentList.map((pid) => ({ id: pid, role: 'parent' }));
+      const eventKey = `activity_${activityId}_${actDate}_${studentId}_${Date.now()}`;
 
-      let totalDevicesSent = 0;
-      const notifiedParentSet = new Set();
+      const pushPayload = {
+        type: 'activity',
+        category: 'activity',
+        eventKey,
+        activity_id: activityId,
+        student_id: studentId,
+        studentIds: [studentId],
+        date: actDate,
+        activity_description: description,
+        activity_image: activityImage,
+        url: '/parent/activities',
+      };
+
+      const pushRes = await PushNotificationService.sendToTargetedRecipients({
+        recipients,
+        school_id: schoolId,
+        branch_id: resolvedBranchId,
+        title,
+        body: truncatedBody,
+        data: pushPayload,
+        category: 'activity',
+      });
+
+      const totalDevicesSent = Number(pushRes?.sentCount || 0);
+
       let io = null;
       try {
         io = getIO();
@@ -710,74 +737,35 @@ class AdminStudentController {
         io = null;
       }
 
-      for (const grp of groupsMap.values()) {
-        const isSingleStudent = grp.studentNames.length === 1;
-        const title = isSingleStudent
-          ? `New Activity: ${grp.studentNames[0]}`
-          : 'New Student Activity Logged';
-        const bodyText = isSingleStudent
-          ? `${grp.studentNames[0]}: ${grp.description}`
-          : `${grp.description} (${grp.date})`;
-        const truncatedBody = bodyText.length > 140 ? `${bodyText.substring(0, 137)}...` : bodyText;
-
-        const parentList = Array.from(grp.parentIds);
-        const recipients = parentList.map((pid) => ({ id: pid, role: 'parent' }));
-        const eventKey = `activity_${grp.date}_${Array.from(grp.studentIds).sort((a, b) => a - b).join('_')}_${Date.now()}`;
-
-        const pushPayload = {
+      if (io) {
+        const socketPayload = {
+          id: eventKey,
+          eventKey,
           type: 'activity',
           category: 'activity',
-          eventKey,
-          date: grp.date,
+          title,
+          message: truncatedBody,
+          activity_id: activityId,
+          student_id: studentId,
+          studentIds: [studentId],
+          date: actDate,
+          publish_on: actDate,
+          notice_date: actDate,
+          activity_description: description,
+          activity_image: activityImage,
           url: '/parent/activities',
         };
 
-        const pushRes = await PushNotificationService.sendToTargetedRecipients({
-          recipients,
-          school_id: schoolId,
-          branch_id: grp.branchId,
-          title,
-          body: truncatedBody,
-          data: pushPayload,
-          category: 'activity',
-        });
-
-        const sentDevices = Number(pushRes?.sentCount || 0);
-        totalDevicesSent += sentDevices;
-
-        // Emit real-time Socket.IO event to each linked parent's tenant-scoped room
-        if (io) {
-          const socketPayload = {
-            id: eventKey,
-            eventKey,
-            type: 'activity',
-            category: 'activity',
-            title,
-            message: truncatedBody,
-            activity_description: grp.description,
-            date: grp.date,
-            publish_on: grp.date,
-            notice_date: grp.date,
-            studentIds: Array.from(grp.studentIds),
-            url: '/parent/activities',
-          };
-
-          for (const pid of parentList) {
-            notifiedParentSet.add(pid);
-            const parentRoom = getUserRoom(schoolId, 'parent', pid);
-            io.to(parentRoom).emit('student_activity_added', socketPayload);
-            io.to(parentRoom).emit('new_notice', socketPayload);
-          }
-        } else {
-          for (const pid of parentList) {
-            notifiedParentSet.add(pid);
-          }
+        for (const pid of parentList) {
+          const parentRoom = getUserRoom(schoolId, 'parent', pid);
+          io.to(parentRoom).emit('student_activity_added', socketPayload);
+          io.to(parentRoom).emit('new_notice', socketPayload);
         }
       }
 
       return {
-        pushSent: notifiedParentSet.size > 0 || totalDevicesSent > 0,
-        notifiedParentsCount: notifiedParentSet.size,
+        pushSent: parentList.length > 0 || totalDevicesSent > 0,
+        notifiedParentsCount: parentList.length,
         totalDevicesSent,
       };
     } catch (err) {
@@ -787,32 +775,73 @@ class AdminStudentController {
   }
 
   static async addActivity(req, res, next) {
-    try {
-      const scope = DataScope.getDataScope(req);
-      const schoolId = scope.schoolId;
-      const studentId = req.params.id;
-      const { activities, notify_parents = true } = req.body;
-      const branchId = scope.branchId;
+    let uploadedImagePath = null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const branchId = scope.branchId;
 
-      if (!activities || !Array.isArray(activities) || activities.length === 0) {
-        return ApiResponse.error(res, 'At least one activity with date and description is required.', null, 400);
+    try {
+      const studentId = req.params.id;
+      const {
+        date,
+        activity_description,
+        activity_image,
+        notify_parents = true,
+      } = req.body;
+
+      const cleanDate = String(date || '').split('T')[0].trim();
+      const cleanDesc = String(activity_description || '').trim();
+      if (!cleanDate || !cleanDesc) {
+        return ApiResponse.error(res, 'Activity date and description are required.', null, 400);
       }
 
-      await StudentModel.addActivity(studentId, schoolId, activities, branchId);
+      const sanitizedImage = AdminStudentController._sanitizeActivityImagePath(activity_image, schoolId);
+      const finalImagePath = sanitizedImage.provided ? sanitizedImage.value : null;
+      uploadedImagePath = finalImagePath;
 
-      const entries = activities.map((a) => ({
-        student_id: Number(studentId),
-        date: a.date,
-        activity_description: a.activity_description,
-      }));
-      const notificationStatus = await AdminStudentController._notifyParentsOnActivityAdded(
+      const created = await StudentModel.addActivity(
+        studentId,
         schoolId,
-        branchId,
-        entries
+        {
+          date: cleanDate,
+          activity_description: cleanDesc,
+          activity_image: finalImagePath,
+        },
+        branchId
       );
 
-      return ApiResponse.success(res, 'Activity added successfully.', { notification: notificationStatus });
+      const activity = {
+        id: created.id,
+        student_id: created.student_id,
+        date: created.date,
+        activity_description: created.activity_description,
+        activity_image: created.activity_image,
+      };
+
+      const notificationStatus =
+        notify_parents !== false
+          ? await AdminStudentController._notifyParentsOnActivityAdded(
+              schoolId,
+              created.branch_id || branchId,
+              created
+            )
+          : { pushSent: false, notifiedParentsCount: 0 };
+
+      return ApiResponse.success(res, 'Activity added successfully.', {
+        activity,
+        notification: notificationStatus,
+      });
     } catch (error) {
+      if (uploadedImagePath) {
+        try {
+          await CloudStorageService.deleteFile(uploadedImagePath, { schoolId, branchId });
+        } catch (cleanupErr) {
+          console.error('[Activity Image Cleanup Error]:', cleanupErr.message);
+        }
+      }
+      if (error.statusCode) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
+      }
       next(error);
     }
   }
@@ -863,82 +892,100 @@ class AdminStudentController {
     }
   }
 
-  static async bulkAddActivities(req, res, next) {
-    try {
-      const scope = DataScope.getDataScope(req);
-      const schoolId = scope.schoolId;
-      const branchId = scope.branchId;
-      const { entries, studentIds, date, activity_description, notify_parents = true } = req.body;
-
-      let normalizedEntries = [];
-      if (Array.isArray(entries) && entries.length > 0) {
-        normalizedEntries = entries;
-      } else if (Array.isArray(studentIds) && studentIds.length > 0 && date && activity_description) {
-        normalizedEntries = studentIds.map((sid) => ({
-          student_id: Number(sid),
-          date,
-          activity_description,
-        }));
-      }
-
-      if (normalizedEntries.length === 0) {
-        return ApiResponse.error(
-          res,
-          'Please select at least one student and provide an activity date and description.',
-          null,
-          400
-        );
-      }
-
-      const insertRes = await StudentModel.bulkAddActivities(schoolId, normalizedEntries, branchId);
-      if (!insertRes.insertedCount) {
-        return ApiResponse.error(res, 'No valid student activities were provided to save.', null, 400);
-      }
-
-      const notificationStatus = await AdminStudentController._notifyParentsOnActivityAdded(
-        schoolId,
-        branchId,
-        insertRes.entries || normalizedEntries
-      );
-
-      const message = `Successfully added activity for ${insertRes.insertedCount} ${
-        insertRes.insertedCount === 1 ? 'student' : 'students'
-      }.`;
-
-      return ApiResponse.success(res, message, {
-        insertedCount: insertRes.insertedCount,
-        studentIds: insertRes.studentIds,
-        notification: notificationStatus,
-      });
-    } catch (error) {
-      next(error);
-    }
-  }
-
   static async updateActivity(req, res, next) {
-    try {
-      const scope = DataScope.getDataScope(req);
-      const schoolId = scope.schoolId;
-      const activityId = req.params.activityId;
-      const branchId = scope.branchId;
-      const { date, activity_description } = req.body;
+    let newlyUploadedImagePath = null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const branchId = scope.branchId;
 
-      if (!date || !activity_description || !String(activity_description).trim()) {
+    try {
+      const activityId = req.params.activityId;
+      const { date, activity_description, activity_image, remove_image = false } = req.body;
+
+      const cleanDate = String(date || '').split('T')[0].trim();
+      const cleanDesc = String(activity_description || '').trim();
+      if (!cleanDate || !cleanDesc) {
         return ApiResponse.error(res, 'Activity date and description are required.', null, 400);
+      }
+
+      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId);
+      if (!existing) {
+        return ApiResponse.error(res, 'Activity record not found.', null, 404);
+      }
+
+      let nextImageForUpdate = undefined;
+      let shouldDeleteOldImage = false;
+
+      if (remove_image === true || activity_image === null || activity_image === '') {
+        nextImageForUpdate = null;
+        shouldDeleteOldImage = Boolean(existing.activity_image);
+      } else if (activity_image !== undefined) {
+        const sanitizedImage = AdminStudentController._sanitizeActivityImagePath(activity_image, schoolId);
+        nextImageForUpdate = sanitizedImage.value;
+        if (nextImageForUpdate && nextImageForUpdate !== existing.activity_image) {
+          newlyUploadedImagePath = nextImageForUpdate;
+          shouldDeleteOldImage = Boolean(existing.activity_image);
+        } else if (nextImageForUpdate === null && existing.activity_image) {
+          shouldDeleteOldImage = true;
+        }
       }
 
       const updated = await StudentModel.updateActivity(
         activityId,
         schoolId,
-        { date, activity_description },
+        {
+          date: cleanDate,
+          activity_description: cleanDesc,
+          activity_image: nextImageForUpdate,
+        },
         branchId
       );
       if (!updated) {
+        if (newlyUploadedImagePath) {
+          try {
+            await CloudStorageService.deleteFile(newlyUploadedImagePath, {
+              schoolId,
+              branchId: existing.branch_id || branchId,
+            });
+          } catch (_) {}
+        }
         return ApiResponse.error(res, 'Activity record not found or update failed.', null, 404);
       }
 
-      return ApiResponse.success(res, 'Activity updated successfully.');
+      if (shouldDeleteOldImage && existing.activity_image) {
+        try {
+          await CloudStorageService.deleteFile(existing.activity_image, {
+            schoolId,
+            branchId: existing.branch_id || branchId,
+          });
+        } catch (cleanupErr) {
+          console.error('[Old Activity Image Cleanup Error]:', cleanupErr.message);
+        }
+      }
+
+      const finalImage =
+        nextImageForUpdate === undefined ? existing.activity_image || null : nextImageForUpdate;
+
+      return ApiResponse.success(res, 'Activity updated successfully.', {
+        activity: {
+          id: Number(existing.id),
+          student_id: Number(existing.student_id),
+          date: cleanDate,
+          activity_description: cleanDesc,
+          activity_image: finalImage,
+        },
+      });
     } catch (error) {
+      if (newlyUploadedImagePath) {
+        try {
+          await CloudStorageService.deleteFile(newlyUploadedImagePath, { schoolId, branchId });
+        } catch (cleanupErr) {
+          console.error('[New Activity Image Cleanup Error]:', cleanupErr.message);
+        }
+      }
+      if (error.statusCode) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
+      }
       next(error);
     }
   }
@@ -950,9 +997,25 @@ class AdminStudentController {
       const activityId = req.params.activityId;
       const branchId = scope.branchId;
 
+      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId);
+      if (!existing) {
+        return ApiResponse.error(res, 'Activity record not found.', null, 404);
+      }
+
       const deleted = await StudentModel.deleteActivity(activityId, schoolId, branchId);
       if (!deleted) {
         return ApiResponse.error(res, 'Activity record delete failed or not found.', null, 400);
+      }
+
+      if (existing.activity_image) {
+        try {
+          await CloudStorageService.deleteFile(existing.activity_image, {
+            schoolId,
+            branchId: existing.branch_id || branchId,
+          });
+        } catch (cleanupErr) {
+          console.error('[Delete Activity Image Cleanup Error]:', cleanupErr.message);
+        }
       }
 
       return ApiResponse.success(res, 'Activity deleted successfully.');

@@ -817,6 +817,7 @@ class StudentModel {
         sa.student_id,
         sa.date,
         sa.activity_description,
+        sa.activity_image,
         sa.created_at
       FROM student_activity sa
       WHERE (
@@ -1076,9 +1077,42 @@ class StudentModel {
     return student;
   }
 
-  static async addActivity(studentId, schoolId, activities, branchId = null) {
-    if (!Array.isArray(activities) || activities.length === 0) return true;
+  static async getActivityById(activityId, schoolId, branchId = null) {
     const cleanBranchId = DataScope.parseBranchId(branchId);
+    let sql = `
+      SELECT
+        id,
+        school_id,
+        branch_id,
+        student_id,
+        DATE_FORMAT(date, '%Y-%m-%d') AS date,
+        activity_description,
+        activity_image,
+        status,
+        created_at
+      FROM student_activity
+      WHERE id = ? AND school_id = ? AND status = 1
+    `;
+    const params = [activityId, schoolId];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    sql += ` LIMIT 1`;
+    const [rows] = await pool.query(sql, params);
+    return rows?.[0] || null;
+  }
+
+  static async addActivity(
+    studentId,
+    schoolId,
+    { date, activity_description, activity_image = null },
+    branchId = null
+  ) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanDate = String(date || '').split('T')[0].trim();
+    const cleanDesc = String(activity_description || '').trim();
+    const cleanImage = activity_image || null;
 
     let stuCheckSql = `SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
     const stuCheckParams = [studentId, schoolId];
@@ -1095,73 +1129,19 @@ class StudentModel {
     }
 
     const resolvedBranchId = DataScope.parseBranchId(stRows[0].branch_id) || cleanBranchId || null;
-    for (const act of activities) {
-      if (act.date && act.activity_description) {
-        await pool.execute(
-          `INSERT INTO student_activity (school_id, branch_id, student_id, date, activity_description, status) VALUES (?, ?, ?, ?, ?, 1)`,
-          [schoolId, resolvedBranchId, studentId, act.date, act.activity_description]
-        );
-      }
-    }
-    return true;
-  }
-
-  static async bulkAddActivities(schoolId, entries = [], branchId = null) {
-    if (!Array.isArray(entries) || entries.length === 0) {
-      return { insertedCount: 0, studentIds: [] };
-    }
-
-    const validEntries = entries
-      .map((e) => ({
-        student_id: Number(e.student_id || e.studentId),
-        date: String(e.date || '').split('T')[0].trim(),
-        activity_description: String(e.activity_description || e.description || '').trim(),
-      }))
-      .filter((e) => e.student_id > 0 && e.date && e.activity_description);
-
-    if (validEntries.length === 0) {
-      return { insertedCount: 0, studentIds: [] };
-    }
-
-    const cleanBranchId = DataScope.parseBranchId(branchId);
-    const uniqueStudentIds = [...new Set(validEntries.map((e) => e.student_id))];
-    const studentBranchMap = new Map();
-
-    let stCheckSql = `SELECT id, branch_id FROM student_master WHERE school_id = ? AND status != 4 AND id IN (${uniqueStudentIds.map(() => '?').join(',')})`;
-    const stCheckParams = [schoolId, ...uniqueStudentIds];
-    if (cleanBranchId) {
-      stCheckSql += ` AND branch_id = ?`;
-      stCheckParams.push(cleanBranchId);
-    }
-    const [stRows] = await pool.query(stCheckSql, stCheckParams);
-    for (const r of stRows || []) {
-      studentBranchMap.set(Number(r.id), DataScope.parseBranchId(r.branch_id));
-    }
-
-    if (studentBranchMap.size !== uniqueStudentIds.length) {
-      const err = new Error('One or more selected students do not belong to your school or branch.');
-      err.statusCode = 403;
-      throw err;
-    }
-
-    const values = [];
-    const placeholders = [];
-
-    for (const item of validEntries) {
-      const resolvedBranch = studentBranchMap.get(item.student_id) || cleanBranchId || null;
-      placeholders.push('(?, ?, ?, ?, ?, 1)');
-      values.push(schoolId, resolvedBranch, item.student_id, item.date, item.activity_description);
-    }
-
-    const [result] = await pool.query(
-      `INSERT INTO student_activity (school_id, branch_id, student_id, date, activity_description, status) VALUES ${placeholders.join(', ')}`,
-      values
+    const [result] = await pool.execute(
+      `INSERT INTO student_activity (school_id, branch_id, student_id, date, activity_description, activity_image, status)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      [schoolId, resolvedBranchId, studentId, cleanDate, cleanDesc, cleanImage]
     );
 
     return {
-      insertedCount: result?.affectedRows || validEntries.length,
-      studentIds: uniqueStudentIds,
-      entries: validEntries,
+      id: result.insertId,
+      student_id: Number(studentId),
+      branch_id: resolvedBranchId,
+      date: cleanDate,
+      activity_description: cleanDesc,
+      activity_image: cleanImage,
     };
   }
 
@@ -1292,6 +1272,7 @@ class StudentModel {
         sa.student_id,
         DATE_FORMAT(sa.date, '%Y-%m-%d') AS date,
         sa.activity_description,
+        sa.activity_image,
         sa.status,
         sa.created_at,
         s.admission_number,
@@ -1330,10 +1311,23 @@ class StudentModel {
     };
   }
 
-  static async updateActivity(activityId, schoolId, { date, activity_description }, branchId = null) {
+  static async updateActivity(
+    activityId,
+    schoolId,
+    { date, activity_description, activity_image },
+    branchId = null
+  ) {
     const cleanBranchId = DataScope.parseBranchId(branchId);
-    let sql = `UPDATE student_activity SET date = ?, activity_description = ? WHERE id = ? AND school_id = ? AND status = 1`;
-    const params = [String(date).split('T')[0], String(activity_description).trim(), activityId, schoolId];
+    const sets = ['date = ?', 'activity_description = ?'];
+    const params = [String(date).split('T')[0], String(activity_description).trim()];
+
+    if (activity_image !== undefined) {
+      sets.push('activity_image = ?');
+      params.push(activity_image);
+    }
+
+    let sql = `UPDATE student_activity SET ${sets.join(', ')} WHERE id = ? AND school_id = ? AND status = 1`;
+    params.push(activityId, schoolId);
     if (cleanBranchId) {
       sql += ` AND branch_id = ?`;
       params.push(cleanBranchId);

@@ -27,7 +27,6 @@ router.get('/search-siblings', rbacMiddleware(['Super Admin', 'Admin'], 'ward/st
 
 // Student activities management (Accessible by Super Admin, Admin, Teacher)
 router.get('/activities/list', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], 'ward/students', 'view'), AdminStudentController.getActivitiesList);
-router.post('/activities/bulk', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], 'ward/students', 'edit'), AdminStudentController.bulkAddActivities);
 router.post('/promote', rbacMiddleware(['Super Admin', 'Admin'], 'ward/students', 'edit'), AdminStudentController.promoteStudents);
 router.get('/promotion-target-status', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], 'ward/students', 'view'), AdminStudentController.getPromotionTargetStatus);
 router.get('/promotion-history', rbacMiddleware(['Super Admin', 'Admin', 'Teacher'], 'ward/students', 'view'), AdminStudentController.getPromotionHistory);

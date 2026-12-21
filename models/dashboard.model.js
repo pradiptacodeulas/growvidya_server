@@ -212,15 +212,16 @@ class DashboardModel {
         actParams.push(parsedBranchId);
       }
       actSql += ` ORDER BY sa.id DESC LIMIT 20`;
-      const [activityRows] = await pool.query(actSql, actParams);
+      const [recentActivities] = await pool.query(actSql, actParams);
 
-      const studentActivities = (activityRows || []).map((act) => ({
+      const studentActivities = (recentActivities || []).map((act) => ({
         id: act.id,
         studentId: act.student_id,
         name: `${act.first_name || ''} ${act.last_name || ''}`.trim() || 'Student',
         picture: act.picture,
         gender: act.gender,
         description: act.activity_description || '',
+        activity_image: act.activity_image || null,
         date: act.date ? new Date(act.date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : '',
       }));
 

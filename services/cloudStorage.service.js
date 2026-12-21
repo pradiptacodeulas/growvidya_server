@@ -94,6 +94,7 @@ class CloudStorageService {
     const f = CloudStorageService.sanitizeFolder(folder).toLowerCase();
 
     if (f.includes('study_material')) return 'study_material';
+    if (f.includes('student_activit')) return 'student_activity';
     if (f.includes('student/attachment') || f.includes('student_doc')) return 'student_doc';
     if (f.includes('teacher/attachment') || f.includes('teacher_doc')) return 'teacher_doc';
     if (f.includes('staff/documents') || f.includes('staff_doc')) return 'staff_doc';

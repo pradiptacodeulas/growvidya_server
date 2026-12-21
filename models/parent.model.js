@@ -2070,9 +2070,9 @@ class ParentModel {
       const allStudentIds = await ParentModel._resolveStudentSessionIds(studentId, schoolId);
       const stuPlaceholders = allStudentIds.map(() => '?').join(',');
       const [rows] = await pool.query(
-        `SELECT id, school_id, student_id, date, activity_description, status, created_at
+        `SELECT id, school_id, student_id, date, activity_description, activity_image, status, created_at
          FROM student_activity
-         WHERE student_id IN (${stuPlaceholders}) AND (school_id = ? OR ? IS NULL) AND status != 4 AND status != 0
+         WHERE student_id IN (${stuPlaceholders}) AND (school_id = ? OR ? IS NULL) AND status = 1
          ORDER BY date DESC, id DESC`,
         [...allStudentIds, schoolId, schoolId]
       );
