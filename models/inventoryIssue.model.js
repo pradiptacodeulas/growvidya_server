@@ -293,8 +293,7 @@ class InventoryIssueModel {
       );
 
       const isChargeable =
-        recipientType === 'STUDENT' &&
-        (Number(payload.is_chargeable) === 1 || Boolean(kitBundle && parseFloat(kitBundle.bundle_selling_price) > 0));
+        recipientType === 'STUDENT' && Number(payload.is_chargeable) === 1;
 
       const [issIns] = await conn.query(
         `INSERT INTO inv_issues (
@@ -548,15 +547,11 @@ class InventoryIssueModel {
 
         if (isChargeable) {
           invoiceComponents.push({
-            feeComponentId: kitBundle?.fee_component_id || null,
+            feeComponentId: null,
             componentName: `${item.item_name} (Qty: ${requestedQty})`,
             amount: Number((requestedQty * unitSellingPrice).toFixed(2)),
           });
         }
-      }
-
-      if (kitBundle && isChargeable && parseFloat(kitBundle.bundle_selling_price) > 0) {
-        totalBillable = parseFloat(kitBundle.bundle_selling_price);
       }
 
       let feeInvoiceId = null;

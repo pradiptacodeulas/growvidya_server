@@ -2308,14 +2308,12 @@ class InventoryCatalogModel {
              sec.section_name,
              ay.academic_year,
              gm.gender AS applicable_gender_name,
-             fc.name AS fee_component_name,
              bm.branch_name
       FROM inv_kit_bundles kb
       LEFT JOIN class_master cm ON kb.class_id = cm.id
       LEFT JOIN section_master sec ON kb.section_id = sec.id
       LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
       LEFT JOIN gender_master gm ON kb.applicable_gender_id = gm.id
-      LEFT JOIN fee_components fc ON kb.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON kb.branch_id = bm.id
     `;
     let whereSql = ` WHERE kb.school_id = ?`;
@@ -2334,8 +2332,22 @@ class InventoryCatalogModel {
       params.push(parsedBranchId);
     }
     if (classId) {
-      whereSql += ` AND (kb.class_id = ? OR kb.class_id IS NULL)`;
-      params.push(Number(classId));
+      const parsedClassId = Number(classId);
+      whereSql += ` AND (
+        EXISTS (
+          SELECT 1 FROM inv_kit_bundle_classes kbc
+          WHERE kbc.bundle_id = kb.id AND kbc.class_id = ?
+        )
+        OR kb.class_id = ?
+        OR (
+          kb.class_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM inv_kit_bundle_classes kbc2
+            WHERE kbc2.bundle_id = kb.id
+          )
+        )
+      )`;
+      params.push(parsedClassId, parsedClassId);
     }
     if (academicYearId) {
       whereSql += ` AND (kb.academic_year_id = ? OR kb.academic_year_id IS NULL)`;
@@ -2367,21 +2379,56 @@ class InventoryCatalogModel {
 
     if (bundles.length > 0) {
       const bundleIds = bundles.map((b) => b.id);
-      const [items] = await pool.query(
-        `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
-         FROM inv_kit_bundle_items kbi
-         INNER JOIN inv_items i ON kbi.item_id = i.id
-         LEFT JOIN inv_units u ON i.base_unit_id = u.id
-         WHERE kbi.bundle_id IN (?)`,
-        [bundleIds]
-      );
+      const [[items], [bundleClasses]] = await Promise.all([
+        pool.query(
+          `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
+           FROM inv_kit_bundle_items kbi
+           INNER JOIN inv_items i ON kbi.item_id = i.id
+           LEFT JOIN inv_units u ON i.base_unit_id = u.id
+           WHERE kbi.bundle_id IN (?)`,
+          [bundleIds]
+        ),
+        pool.query(
+          `SELECT kbc.bundle_id, kbc.class_id, cm.class_name
+           FROM inv_kit_bundle_classes kbc
+           INNER JOIN class_master cm ON kbc.class_id = cm.id
+           WHERE kbc.bundle_id IN (?)
+           ORDER BY cm.id ASC`,
+          [bundleIds]
+        ),
+      ]);
+
       const itemMap = {};
       for (const it of items) {
         if (!itemMap[it.bundle_id]) itemMap[it.bundle_id] = [];
         itemMap[it.bundle_id].push(it);
       }
+
+      const classMap = {};
+      for (const bc of bundleClasses || []) {
+        if (!classMap[bc.bundle_id]) classMap[bc.bundle_id] = [];
+        classMap[bc.bundle_id].push({
+          id: Number(bc.class_id),
+          class_name: bc.class_name,
+        });
+      }
+
       for (const b of bundles) {
         b.items = itemMap[b.id] || [];
+        const mappedClasses = classMap[b.id] || (
+          b.class_id ? [{ id: Number(b.class_id), class_name: b.class_name || '' }] : []
+        );
+        b.classes = mappedClasses;
+        b.class_ids = mappedClasses.map((c) => c.id);
+        b.class_names = mappedClasses.map((c) => c.class_name).filter(Boolean);
+        b.allocated_total = Number(
+          b.items
+            .reduce(
+              (sum, it) => sum + (parseFloat(it.quantity) || 0) * (parseFloat(it.unit_price_allocated) || 0),
+              0
+            )
+            .toFixed(2)
+        );
       }
     }
 
@@ -2400,14 +2447,12 @@ class InventoryCatalogModel {
              sec.section_name,
              ay.academic_year,
              gm.gender AS applicable_gender_name,
-             fc.name AS fee_component_name,
              bm.branch_name
       FROM inv_kit_bundles kb
       LEFT JOIN class_master cm ON kb.class_id = cm.id
       LEFT JOIN section_master sec ON kb.section_id = sec.id
       LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
       LEFT JOIN gender_master gm ON kb.applicable_gender_id = gm.id
-      LEFT JOIN fee_components fc ON kb.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON kb.branch_id = bm.id
       WHERE kb.id = ? AND kb.school_id = ? AND kb.status != 4
     `;
@@ -2426,15 +2471,45 @@ class InventoryCatalogModel {
     }
 
     const bundle = rows[0];
-    const [items] = await pool.query(
-      `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
-       FROM inv_kit_bundle_items kbi
-       INNER JOIN inv_items i ON kbi.item_id = i.id
-       LEFT JOIN inv_units u ON i.base_unit_id = u.id
-       WHERE kbi.bundle_id = ?`,
-      [bundle.id]
-    );
+    const [[items], [bundleClasses]] = await Promise.all([
+      pool.query(
+        `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
+         FROM inv_kit_bundle_items kbi
+         INNER JOIN inv_items i ON kbi.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         WHERE kbi.bundle_id = ?`,
+        [bundle.id]
+      ),
+      pool.query(
+        `SELECT kbc.class_id, cm.class_name
+         FROM inv_kit_bundle_classes kbc
+         INNER JOIN class_master cm ON kbc.class_id = cm.id
+         WHERE kbc.bundle_id = ?
+         ORDER BY cm.id ASC`,
+        [bundle.id]
+      ),
+    ]);
     bundle.items = items || [];
+    const mappedClasses = (bundleClasses || []).map((bc) => ({
+      id: Number(bc.class_id),
+      class_name: bc.class_name,
+    }));
+    bundle.classes =
+      mappedClasses.length > 0
+        ? mappedClasses
+        : bundle.class_id
+        ? [{ id: Number(bundle.class_id), class_name: bundle.class_name || '' }]
+        : [];
+    bundle.class_ids = bundle.classes.map((c) => c.id);
+    bundle.class_names = bundle.classes.map((c) => c.class_name).filter(Boolean);
+    bundle.allocated_total = Number(
+      bundle.items
+        .reduce(
+          (sum, it) => sum + (parseFloat(it.quantity) || 0) * (parseFloat(it.unit_price_allocated) || 0),
+          0
+        )
+        .toFixed(2)
+    );
     return bundle;
   }
 
@@ -2490,12 +2565,35 @@ class InventoryCatalogModel {
         throw err;
       }
 
-      const sellingPrice = Math.max(0, parseFloat(payload.bundle_selling_price) || 0);
       const itemIds = items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0);
       await InventoryCatalogModel.validateActiveItemIds(conn, schoolId, itemIds, {
         allowInactive: Boolean(bundleId) && safeStatus === 2,
         branchId: targetBranchId,
       });
+
+      const rawClassIds = Array.isArray(payload.class_ids)
+        ? payload.class_ids
+        : payload.class_id !== undefined && payload.class_id !== null && payload.class_id !== ''
+        ? [payload.class_id]
+        : [];
+      const normalizedClassIds = Array.from(
+        new Set(rawClassIds.map((cid) => Number(cid)).filter((cid) => Number.isInteger(cid) && cid > 0))
+      );
+
+      if (normalizedClassIds.length > 0) {
+        const [validClassRows] = await conn.query(
+          `SELECT id FROM class_master WHERE school_id = ? AND status != 4 AND id IN (?)`,
+          [schoolId, normalizedClassIds]
+        );
+        const validSet = new Set((validClassRows || []).map((r) => Number(r.id)));
+        const invalidId = normalizedClassIds.find((cid) => !validSet.has(cid));
+        if (invalidId) {
+          const err = new Error('One or more selected classes are invalid.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+      const primaryClassId = normalizedClassIds.length > 0 ? normalizedClassIds[0] : null;
 
       let applicableGenderId = null;
       if (
@@ -2525,18 +2623,15 @@ class InventoryCatalogModel {
         const [upd] = await conn.query(
           `UPDATE inv_kit_bundles
            SET bundle_code = ?, bundle_name = ?, academic_year_id = ?, class_id = ?,
-               section_id = ?, applicable_gender_id = ?, bundle_selling_price = ?, fee_component_id = ?,
-               description = ?, status = ?
+               section_id = ?, applicable_gender_id = ?, description = ?, status = ?
            WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
           [
             bundleCode,
             bundleName,
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
-            payload.class_id ? Number(payload.class_id) : null,
+            primaryClassId,
             payload.section_id ? Number(payload.section_id) : null,
             applicableGenderId,
-            sellingPrice,
-            payload.fee_component_id ? Number(payload.fee_component_id) : null,
             payload.description || null,
             safeStatus,
             bundleId,
@@ -2549,6 +2644,10 @@ class InventoryCatalogModel {
           err.statusCode = 404;
           throw err;
         }
+        await conn.query(`DELETE FROM inv_kit_bundle_classes WHERE bundle_id = ? AND school_id = ?`, [
+          bundleId,
+          schoolId,
+        ]);
         await conn.query(`DELETE FROM inv_kit_bundle_items WHERE bundle_id = ? AND school_id = ?`, [
           bundleId,
           schoolId,
@@ -2557,24 +2656,30 @@ class InventoryCatalogModel {
         const [ins] = await conn.query(
           `INSERT INTO inv_kit_bundles (
             school_id, branch_id, bundle_code, bundle_name, academic_year_id, class_id,
-            section_id, applicable_gender_id, bundle_selling_price, fee_component_id, description, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            section_id, applicable_gender_id, description, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             schoolId,
             targetBranchId,
             bundleCode,
             bundleName,
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
-            payload.class_id ? Number(payload.class_id) : null,
+            primaryClassId,
             payload.section_id ? Number(payload.section_id) : null,
             applicableGenderId,
-            sellingPrice,
-            payload.fee_component_id ? Number(payload.fee_component_id) : null,
             payload.description || null,
             safeStatus,
           ]
         );
         bundleId = ins.insertId;
+      }
+
+      for (const cid of normalizedClassIds) {
+        await conn.query(
+          `INSERT INTO inv_kit_bundle_classes (school_id, bundle_id, class_id)
+           VALUES (?, ?, ?)`,
+          [schoolId, bundleId, cid]
+        );
       }
 
       for (const it of items) {

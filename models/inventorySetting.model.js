@@ -241,8 +241,6 @@ class InventorySettingModel {
           class_id INT(11) DEFAULT NULL,
           section_id INT(11) DEFAULT NULL,
           applicable_gender_id INT(11) DEFAULT NULL,
-          bundle_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-          fee_component_id INT(11) DEFAULT NULL,
           description TEXT DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -254,8 +252,22 @@ class InventorySettingModel {
           CONSTRAINT fk_inv_kit_ay FOREIGN KEY (academic_year_id) REFERENCES academic_year_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_class FOREIGN KEY (class_id) REFERENCES class_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_section FOREIGN KEY (section_id) REFERENCES section_master(id) ON DELETE SET NULL,
-          CONSTRAINT fk_inv_kit_gender FOREIGN KEY (applicable_gender_id) REFERENCES gender_master(id) ON DELETE SET NULL,
-          CONSTRAINT fk_inv_kit_fee_comp FOREIGN KEY (fee_component_id) REFERENCES fee_components(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_kit_gender FOREIGN KEY (applicable_gender_id) REFERENCES gender_master(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      // 8b. inv_kit_bundle_classes (M:N Bundle <-> Classes mapping)
+      await conn.query(`
+        CREATE TABLE IF NOT EXISTS inv_kit_bundle_classes (
+          id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          school_id INT(11) NOT NULL,
+          bundle_id INT(11) NOT NULL,
+          class_id INT(11) NOT NULL,
+          UNIQUE KEY uq_inv_kit_bundle_class (bundle_id, class_id),
+          INDEX idx_inv_kbc_school_class (school_id, class_id),
+          CONSTRAINT fk_inv_kbc_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_kbc_bundle FOREIGN KEY (bundle_id) REFERENCES inv_kit_bundles(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_kbc_class FOREIGN KEY (class_id) REFERENCES class_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -854,6 +866,38 @@ class InventorySettingModel {
           `ALTER TABLE inv_items ADD COLUMN warranty_expiry_date DATE DEFAULT NULL AFTER min_reorder_level`
         );
       }
+
+      // Idempotent migration: remove deprecated bundle_selling_price and fee_component_id from inv_kit_bundles
+      const [kitFeeFks] = await conn.query(
+        `SELECT CONSTRAINT_NAME
+         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'inv_kit_bundles'
+           AND COLUMN_NAME = 'fee_component_id'
+           AND REFERENCED_TABLE_NAME IS NOT NULL`
+      );
+      for (const fk of kitFeeFks || []) {
+        await conn.query(`ALTER TABLE inv_kit_bundles DROP FOREIGN KEY \`${fk.CONSTRAINT_NAME}\``);
+      }
+      const [deprecatedKitCols] = await conn.query(
+        `SELECT COLUMN_NAME
+         FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'inv_kit_bundles'
+           AND COLUMN_NAME IN ('bundle_selling_price', 'fee_component_id')`
+      );
+      for (const col of deprecatedKitCols || []) {
+        await conn.query(`ALTER TABLE inv_kit_bundles DROP COLUMN \`${col.COLUMN_NAME}\``);
+      }
+
+      // Idempotent backfill: ensure existing inv_kit_bundles.class_id rows exist in inv_kit_bundle_classes
+      await conn.query(
+        `INSERT IGNORE INTO inv_kit_bundle_classes (school_id, bundle_id, class_id)
+         SELECT kb.school_id, kb.id, kb.class_id
+         FROM inv_kit_bundles kb
+         INNER JOIN class_master cm ON cm.id = kb.class_id
+         WHERE kb.class_id IS NOT NULL`
+      );
 
       // Ensure 1:1 inv_tenant_settings exists for every active school branch
       const [settingsBranchCol] = await conn.query(
