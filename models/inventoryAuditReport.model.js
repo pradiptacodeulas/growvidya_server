@@ -41,8 +41,8 @@ class InventoryAuditReportModel {
     }
     if (search && String(search).trim()) {
       const q = `%${String(search).trim()}%`;
-      whereSql += ` AND (a.audit_number LIKE ? OR s.store_name LIKE ? OR s.store_code LIKE ?)`;
-      params.push(q, q, q);
+      whereSql += ` AND (a.audit_number LIKE ? OR s.store_name LIKE ? OR s.store_code LIKE ? OR bm.branch_name LIKE ?)`;
+      params.push(q, q, q, q);
     }
 
     let total = 0;
@@ -52,6 +52,7 @@ class InventoryAuditReportModel {
         `SELECT COUNT(*) AS total
          FROM inv_stock_audits a
          INNER JOIN inv_stores s ON a.store_id = s.id
+         LEFT JOIN branch_master bm ON a.branch_id = bm.id
          ${whereSql}`,
         params
       );
@@ -113,13 +114,7 @@ class InventoryAuditReportModel {
         err.statusCode = 400;
         throw err;
       }
-      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
-      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
-        const err = new Error('Selected store does not belong to your campus branch.');
-        err.statusCode = 403;
-        throw err;
-      }
-      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
+      const branchId = Number(storeRows[0].branch_id);
 
       const customCounts = Array.isArray(payload.items) ? payload.items : [];
       if (customCounts.length > 0) {
@@ -128,11 +123,11 @@ class InventoryAuditReportModel {
         ];
         if (auditItemIds.length > 0) {
           const [activeAuditItems] = await conn.query(
-            `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
-            [auditItemIds, schoolId, branchId]
+            `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+            [auditItemIds, schoolId]
           );
           if (activeAuditItems.length !== auditItemIds.length) {
-            const err = new Error('One or more audited catalog items are invalid, inactive, or do not belong to this campus.');
+            const err = new Error('One or more audited catalog items are invalid, inactive, or do not belong to this school.');
             err.statusCode = 400;
             throw err;
           }
@@ -227,21 +222,17 @@ class InventoryAuditReportModel {
   /**
    * Approve & Post Physical Stock Audit: Reconciles variances into inv_stock_balances and inv_stock_ledger
    */
-  static async approveAndPostAudit(id, schoolId, approverUserId, isSuperAdmin, scopedBranchId = null) {
-    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
-    const branchClauseSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
-    const branchClauseParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
-
+  static async approveAndPostAudit(id, schoolId, approverUserId, isSuperAdmin) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [aRows] = await conn.query(
-        `SELECT * FROM inv_stock_audits WHERE id = ? AND school_id = ? AND status != 4${branchClauseSql} LIMIT 1 FOR UPDATE`,
-        [id, schoolId, ...branchClauseParams]
+        `SELECT * FROM inv_stock_audits WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
+        [id, schoolId]
       );
       if (aRows.length === 0) {
-        const err = new Error('Stock audit not found or does not belong to your campus branch.');
+        const err = new Error('Stock audit not found.');
         err.statusCode = 404;
         throw err;
       }
@@ -297,8 +288,8 @@ class InventoryAuditReportModel {
       await conn.query(
         `UPDATE inv_stock_audits
          SET audit_status = 'POSTED', approved_by = ?, posted_at = NOW()
-         WHERE id = ? AND school_id = ?${branchClauseSql}`,
-        [approverUserId || null, id, schoolId, ...branchClauseParams]
+         WHERE id = ? AND school_id = ?`,
+        [approverUserId || null, id, schoolId]
       );
 
       await conn.commit();

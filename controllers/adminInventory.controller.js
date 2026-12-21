@@ -912,7 +912,7 @@ class AdminInventoryController {
   static async getAudits(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      const list = await InventoryAuditReportModel.getAudits(scope.schoolId, scope.branchId, req.query);
+      const list = await InventoryAuditReportModel.getAudits(scope.schoolId, null, req.query);
       return ApiResponse.success(res, 'Physical stock audits fetched successfully.', list);
     } catch (err) {
       next(err);
@@ -922,10 +922,9 @@ class AdminInventoryController {
   static async createAudit(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const result = await InventoryAuditReportModel.createAudit(
         scope.schoolId,
-        resolvedBranchId,
+        null,
         getActorUserId(req),
         req.body
       );
@@ -942,8 +941,7 @@ class AdminInventoryController {
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
-        scope.isSuperAdmin,
-        scope.branchId
+        scope.isSuperAdmin
       );
       return ApiResponse.success(res, 'Physical stock audit approved and reconciled to ledger.', result);
     } catch (err) {
