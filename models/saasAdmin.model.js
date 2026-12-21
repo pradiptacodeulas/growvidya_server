@@ -1090,6 +1090,10 @@ class SaasAdminModel {
 
   static async getSubscriptionById(id) {
     await SubscriptionSchemaModel.initTable();
+    const numericId = Number(id);
+    if (!Number.isInteger(numericId) || numericId <= 0) {
+      return null;
+    }
     const [rows] = await pool.query(
       `SELECT ss.*,
               s.school_name, s.school_code, s.email AS school_email, s.phone_number AS school_phone, s.address AS school_address,
@@ -1114,7 +1118,7 @@ class SaasAdminModel {
        LEFT JOIN coupons c ON ss.coupon_id = c.id
        LEFT JOIN saas_admin_users sau ON ss.verified_by = sau.id
        WHERE ss.id = ? LIMIT 1`,
-      [id]
+      [numericId]
     );
     if (!rows[0]) return null;
     const sub = enrichSubscriptionRow(rows[0], getTodayIST());
@@ -1161,7 +1165,7 @@ class SaasAdminModel {
       };
     });
 
-    // Fetch complete live school resource usage summary (storage, students, branches, faculty, staff, classes, parents, SMS wallet)
+    // Fetch complete live school resource usage summary & school renewal history
     const [
       storageQuota,
       studentStatsResult,
@@ -1173,6 +1177,7 @@ class SaasAdminModel {
       branchesResult,
       schoolAdminResult,
       smsWalletResult,
+      schoolHistoryResult,
     ] = await Promise.all([
       StorageQuotaService.getSchoolStorageQuota(sub.school_id),
       pool.query(
@@ -1259,6 +1264,41 @@ class SaasAdminModel {
          FROM school_notification_wallets
          WHERE school_id = ?
          LIMIT 1`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT ss.id,
+                ss.plan_id,
+                sp.plan_name,
+                sp.plan_code,
+                COALESCE(ss.snapshot_billing_cycle, sp.billing_cycle) AS billing_cycle,
+                ss.action_type,
+                ss.status,
+                ss.payment_status,
+                ss.plan_amount,
+                ss.addons_amount,
+                ss.amount_paid,
+                ss.original_amount,
+                ss.discount_amount,
+                c.code AS coupon_code,
+                ss.payment_gateway,
+                ss.payment_transaction_id,
+                ss.invoice_no,
+                o.order_no,
+                bam.bank_name AS company_bank_name,
+                bam.account_number AS company_account_number,
+                bam.ifsc_code AS company_ifsc_code,
+                ss.start_date,
+                ss.end_date,
+                ss.verified_at,
+                ss.created_at
+         FROM school_subscriptions ss
+         LEFT JOIN subscription_plans sp ON ss.plan_id = sp.id
+         LEFT JOIN subscription_payment_orders o ON ss.payment_order_id = o.id
+         LEFT JOIN bank_account_master bam ON o.bank_account_id = bam.id
+         LEFT JOIN coupons c ON ss.coupon_id = c.id
+         WHERE ss.school_id = ?
+         ORDER BY ss.created_at ASC, ss.id ASC`,
         [sub.school_id]
       ),
     ]);
@@ -1488,6 +1528,91 @@ class SaasAdminModel {
         total_sms_purchased: Number(walletRow?.total_sms_purchased || 0),
         total_sms_used: Number(walletRow?.total_sms_used || 0),
       },
+    };
+
+    const rawHistoryRows = schoolHistoryResult[0] || [];
+    let completedRenewalSeq = 0;
+    const completedRenewals = [];
+    let pendingRenewalsCount = 0;
+
+    sub.subscription_history = rawHistoryRows.map((r) => {
+      const normalizedStatus = String(r.status || '').toLowerCase();
+      const isRenewalAction = r.action_type === 'renewal';
+      const isCompletedRenewal =
+        isRenewalAction &&
+        r.payment_status === 'completed' &&
+        !['pending', 'rejected'].includes(normalizedStatus);
+
+      if (isRenewalAction && normalizedStatus === 'pending') {
+        pendingRenewalsCount += 1;
+      }
+
+      let renewalNumber = null;
+      if (isCompletedRenewal) {
+        completedRenewalSeq += 1;
+        renewalNumber = completedRenewalSeq;
+      }
+
+      const entry = {
+        id: Number(r.id),
+        plan_id: Number(r.plan_id),
+        plan_name: r.plan_name || null,
+        plan_code: r.plan_code || null,
+        billing_cycle: r.billing_cycle || null,
+        action_type: r.action_type || null,
+        renewal_number: renewalNumber,
+        status: r.status,
+        payment_status: r.payment_status,
+        plan_amount: r.plan_amount,
+        addons_amount: r.addons_amount,
+        amount_paid: r.amount_paid,
+        original_amount: r.original_amount,
+        discount_amount: r.discount_amount,
+        coupon_code: r.coupon_code || null,
+        payment_gateway: r.payment_gateway || null,
+        payment_transaction_id: r.payment_transaction_id || null,
+        invoice_no: r.invoice_no || null,
+        order_no: r.order_no || null,
+        company_bank_name: r.company_bank_name || null,
+        company_account_number: r.company_account_number || null,
+        company_ifsc_code: r.company_ifsc_code || null,
+        start_date: r.start_date ? normalizeSubDateStr(r.start_date) : null,
+        end_date: r.end_date ? normalizeSubDateStr(r.end_date) : null,
+        purchase_date: r.created_at || null,
+        renewal_date: isRenewalAction ? (r.verified_at || r.created_at || null) : null,
+        verified_at: r.verified_at || null,
+        created_at: r.created_at || null,
+      };
+
+      if (isCompletedRenewal) {
+        completedRenewals.push(entry);
+      }
+
+      return entry;
+    });
+
+    const latestRenewal = completedRenewals.length > 0 ? completedRenewals[completedRenewals.length - 1] : null;
+    sub.renewal_count = completedRenewals.length;
+    sub.renewal_summary = {
+      renewal_count: completedRenewals.length,
+      pending_renewal_count: pendingRenewalsCount,
+      last_renewed_at: latestRenewal ? latestRenewal.renewal_date || latestRenewal.created_at || null : null,
+      renewals: [...completedRenewals].reverse().map((r) => ({
+        id: r.id,
+        plan_id: r.plan_id,
+        plan_name: r.plan_name,
+        plan_code: r.plan_code,
+        billing_cycle: r.billing_cycle,
+        status: r.status,
+        payment_status: r.payment_status,
+        amount_paid: r.amount_paid,
+        start_date: r.start_date,
+        end_date: r.end_date,
+        invoice_no: r.invoice_no,
+        payment_gateway: r.payment_gateway,
+        renewed_at: r.renewal_date,
+        created_at: r.created_at,
+      })),
     };
 
     return sub;
