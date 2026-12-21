@@ -76,9 +76,17 @@ class InventoryProcurementModel {
     if (reqs.length > 0) {
       const reqIds = reqs.map((r) => r.id);
       const [items] = await pool.query(
-        `SELECT ri.*, i.item_name, i.sku_code, u.unit_symbol
+        `SELECT ri.*,
+                i.item_name,
+                i.sku_code,
+                i.category_id,
+                c.category_name,
+                i.standard_purchase_price,
+                i.tax_rate_pct,
+                u.unit_symbol
          FROM inv_requisition_items ri
          INNER JOIN inv_items i ON ri.item_id = i.id
+         LEFT JOIN inv_categories c ON i.category_id = c.id
          LEFT JOIN inv_units u ON i.base_unit_id = u.id
          WHERE ri.requisition_id IN (?)`,
         [reqIds]
