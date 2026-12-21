@@ -341,7 +341,12 @@ class AdminInventoryController {
   static async getStores(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      const list = await InventoryCatalogModel.getStores(scope.schoolId, scope.branchId, req.query);
+      const isSchoolScope = String(req.query?.scope || '').toLowerCase() === 'school';
+      const list = await InventoryCatalogModel.getStores(
+        scope.schoolId,
+        isSchoolScope ? null : scope.branchId,
+        req.query
+      );
       return ApiResponse.success(res, 'Stores fetched successfully.', list);
     } catch (err) {
       next(err);
@@ -389,7 +394,12 @@ class AdminInventoryController {
   static async getItems(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      const list = await InventoryCatalogModel.getItems(scope.schoolId, scope.branchId, req.query);
+      const isSchoolScope = String(req.query?.scope || '').toLowerCase() === 'school';
+      const list = await InventoryCatalogModel.getItems(
+        scope.schoolId,
+        isSchoolScope ? null : scope.branchId,
+        req.query
+      );
       return ApiResponse.success(res, 'Items catalog fetched successfully.', list);
     } catch (err) {
       next(err);
@@ -839,7 +849,7 @@ class AdminInventoryController {
   static async getTransfers(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      const list = await InventoryTransferModel.getTransfers(scope.schoolId, scope.branchId, req.query);
+      const list = await InventoryTransferModel.getTransfers(scope.schoolId, null, req.query);
       return ApiResponse.success(res, 'Stock transfers fetched successfully.', list);
     } catch (err) {
       next(err);

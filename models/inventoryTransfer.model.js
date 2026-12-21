@@ -32,7 +32,7 @@ class InventoryTransferModel {
     const params = [schoolId];
 
     if (branchId) {
-      whereSql += ` AND t.from_branch_id = ? AND t.to_branch_id = ?`;
+      whereSql += ` AND (t.from_branch_id = ? OR t.to_branch_id = ?)`;
       params.push(Number(branchId), Number(branchId));
     }
     if (transferStatus) {
@@ -96,11 +96,10 @@ class InventoryTransferModel {
   /**
    * Create Transfer Request (REQUESTED or auto-APPROVED + reserved)
    */
-  static async createTransfer(schoolId, actorUserId, payload, scopedBranchId = null, isSuperAdmin = false) {
+  static async createTransfer(schoolId, actorUserId, payload) {
     const fromStoreId = Number(payload.from_store_id);
     const toStoreId = Number(payload.to_store_id);
     const rawItems = Array.isArray(payload.items) ? payload.items : [];
-    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
 
     if (!fromStoreId || !toStoreId || rawItems.length === 0) {
       const err = new Error('Source store, destination store, and at least one item are required.');
@@ -130,20 +129,6 @@ class InventoryTransferModel {
         throw err;
       }
 
-      if (Number(fromStore.branch_id) !== Number(toStore.branch_id)) {
-        const err = new Error(
-          'Stock transfers are only allowed between stores within the same campus branch.'
-        );
-        err.statusCode = 400;
-        throw err;
-      }
-
-      if (!isSuperAdmin && (!parsedScopedBranchId || Number(fromStore.branch_id) !== parsedScopedBranchId)) {
-        const err = new Error('You can only initiate stock transfers from stores belonging to your campus branch.');
-        err.statusCode = 403;
-        throw err;
-      }
-
       const transferItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
       if (transferItemIds.length === 0) {
         const err = new Error('At least one valid transfer item is required.');
@@ -151,11 +136,11 @@ class InventoryTransferModel {
         throw err;
       }
       const [activeTransferItems] = await conn.query(
-        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
-        [transferItemIds, schoolId, fromStore.branch_id]
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
+        [transferItemIds, schoolId]
       );
       if (activeTransferItems.length !== transferItemIds.length) {
-        const err = new Error('One or more transfer catalog items are invalid, inactive, or do not belong to this campus.');
+        const err = new Error('One or more transfer catalog items are invalid, inactive, or do not belong to this school.');
         err.statusCode = 400;
         throw err;
       }
@@ -272,8 +257,7 @@ class InventoryTransferModel {
   /**
    * Phase 1 Dispatch (IN_TRANSIT): Deduct source on_hand_qty & reserved_qty, increment destination in_transit_qty
    */
-  static async dispatchTransfer(id, schoolId, actorUserId, payload = {}, scopedBranchId = null, isSuperAdmin = false) {
-    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+  static async dispatchTransfer(id, schoolId, actorUserId, payload = {}) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -288,11 +272,6 @@ class InventoryTransferModel {
         throw err;
       }
       const trf = tRows[0];
-      if (!isSuperAdmin && (!parsedScopedBranchId || Number(trf.from_branch_id) !== parsedScopedBranchId)) {
-        const err = new Error('Only the dispatching campus branch or Super Admin can dispatch this transfer.');
-        err.statusCode = 403;
-        throw err;
-      }
       if (!['REQUESTED', 'APPROVED'].includes(trf.transfer_status)) {
         const err = new Error(`Cannot dispatch transfer from status "${trf.transfer_status}".`);
         err.statusCode = 400;
@@ -378,8 +357,7 @@ class InventoryTransferModel {
    * Phase 2 Receive (RECEIVED / PARTIALLY_RECEIVED): Deduct destination in_transit_qty,
    * add received_qty to destination on_hand_qty (updating weighted avg cost), log TRANSIT_LOSS_OUT if shortage.
    */
-  static async receiveTransfer(id, schoolId, actorUserId, payload = {}, scopedBranchId = null, isSuperAdmin = false) {
-    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+  static async receiveTransfer(id, schoolId, actorUserId, payload = {}) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -394,11 +372,6 @@ class InventoryTransferModel {
         throw err;
       }
       const trf = tRows[0];
-      if (!isSuperAdmin && (!parsedScopedBranchId || Number(trf.to_branch_id) !== parsedScopedBranchId)) {
-        const err = new Error('Only the destination campus branch or Super Admin can receive this transfer.');
-        err.statusCode = 403;
-        throw err;
-      }
       if (trf.transfer_status !== 'IN_TRANSIT') {
         const err = new Error(`Only IN_TRANSIT transfers can be received (current: ${trf.transfer_status}).`);
         err.statusCode = 400;
