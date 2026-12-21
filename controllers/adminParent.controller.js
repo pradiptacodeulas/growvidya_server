@@ -1,20 +1,12 @@
 const ParentModel = require('../models/parent.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminParentController {
-  static getSchoolId(req) {
-    const schoolId = req.user?.schoolId || req.user?.school_id;
-    if (!schoolId) {
-      const err = new Error('School context required. Please log in again.');
-      err.statusCode = 401;
-      throw err;
-    }
-    return Number(schoolId);
-  }
-
   static async getAllParents(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const paramsSrc = { ...req.query, ...req.body };
 
       const search = paramsSrc.search || '';
@@ -27,7 +19,7 @@ class AdminParentController {
       const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
       const offset = (page - 1) * limit;
 
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
+      const branchId = scope.branchId;
 
       const { parents, total } = await ParentModel.getAll(schoolId, {
         search: String(search).trim(),
@@ -60,8 +52,9 @@ class AdminParentController {
 
   static async getParentById(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const parentId = req.params.id;
 
       const parent = await ParentModel.getById(parentId, schoolId, branchId);
@@ -78,7 +71,7 @@ class AdminParentController {
 
   static async checkDuplicate(req, res, next) {
     try {
-      AdminParentController.getSchoolId(req);
+      DataScope.getDataScope(req);
       const email = req.body?.email || req.query?.email || '';
       const existingAccount = email ? await ParentModel.findAccountByEmail(email) : null;
 
@@ -95,7 +88,7 @@ class AdminParentController {
 
   static async checkEmail(req, res, next) {
     try {
-      AdminParentController.getSchoolId(req);
+      DataScope.getDataScope(req);
       const email = req.body?.email || req.query?.email || '';
       const existingAccount = email ? await ParentModel.findAccountByEmail(email) : null;
       return ApiResponse.success(res, 'Email is available.', {
@@ -110,7 +103,7 @@ class AdminParentController {
 
   static async checkPhone(req, res, next) {
     try {
-      AdminParentController.getSchoolId(req);
+      DataScope.getDataScope(req);
       return ApiResponse.success(res, 'Mobile number is available.', {
         exists: false,
         message: '',
@@ -122,14 +115,15 @@ class AdminParentController {
 
   static async createParent(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const { first_name } = req.body || {};
 
       if (!first_name) {
         return ApiResponse.error(res, 'First name is required.', null, 400);
       }
 
-      const branchId = req.branchId || req.body?.branch_id || req.body?.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id || req.body?.branchId);
       const insertId = await ParentModel.create(schoolId, { ...(req.body || {}), branch_id: branchId }, branchId);
 
       return ApiResponse.success(res, 'Parent registered successfully.', { id: insertId }, 201);
@@ -140,8 +134,9 @@ class AdminParentController {
 
   static async updateParent(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || req.body?.branch_id || req.body?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const parentId = req.params.id;
       const { first_name } = req.body || {};
 
@@ -152,7 +147,7 @@ class AdminParentController {
       const updated = await ParentModel.update(parentId, schoolId, req.body, branchId);
 
       if (!updated) {
-        return ApiResponse.error(res, 'Parent record update failed or not found.', null, 400);
+        return ApiResponse.error(res, 'Parent record update failed or not found.', null, 404);
       }
 
       return ApiResponse.success(res, 'Parent profile updated successfully.');
@@ -163,14 +158,15 @@ class AdminParentController {
 
   static async deleteParent(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const parentId = req.params.id;
 
       const deleted = await ParentModel.delete(parentId, schoolId, branchId);
 
       if (!deleted) {
-        return ApiResponse.error(res, 'Parent record delete failed or not found.', null, 400);
+        return ApiResponse.error(res, 'Parent record delete failed or not found.', null, 404);
       }
 
       return ApiResponse.success(res, 'Parent record deleted successfully.');
@@ -181,9 +177,10 @@ class AdminParentController {
 
   static async linkStudentParent(req, res, next) {
     try {
-      const schoolId = AdminParentController.getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || req.body?.branchId || null;
-      const { student_id, father_id, mother_id, guardian_id } = req.body;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
+      const { student_id, father_id, mother_id, guardian_id } = req.body || {};
 
       if (!student_id) {
         return ApiResponse.error(res, 'Student selection is required.', null, 400);

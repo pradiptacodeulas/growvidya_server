@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const {
   normalizeNoticeRoles,
   mapRoleToLegacyMessageToCode,
@@ -104,9 +105,10 @@ const AnnouncementModel = {
     if (onlyActive) {
       query += ` AND n.status = 1`;
     }
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND (n.branch_id = ? OR n.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     query += ` ORDER BY COALESCE(n.publish_on, n.notice_date, n.created_at) DESC, n.id DESC`;
     const [notices] = await pool.query(query, params);
@@ -138,9 +140,10 @@ const AnnouncementModel = {
     // Base school + branch scope (for summary counts)
     let baseWhere = `WHERE n.school_id = ? AND n.status != 4`;
     const baseParams = [schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       baseWhere += ` AND (n.branch_id = ? OR n.branch_id IS NULL)`;
-      baseParams.push(Number(branchId));
+      baseParams.push(cleanBranchId);
     }
 
     // Filtered WHERE clause
@@ -292,9 +295,10 @@ const AnnouncementModel = {
       WHERE n.id = ? AND n.school_id = ? AND n.status != 4
     `;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (n.branch_id = ? OR n.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     if (!rows[0]) return null;
@@ -317,7 +321,7 @@ const AnnouncementModel = {
     target_roles = [],
     target_user_ids = [],
   }) {
-    const branchVal = branch_id !== undefined && branch_id !== null ? Number(branch_id) : null;
+    const branchVal = DataScope.parseBranchId(branch_id);
     const normalizedType = ['all', 'class_section', 'specific_users'].includes(target_type)
       ? target_type
       : 'all';
@@ -390,7 +394,9 @@ const AnnouncementModel = {
     },
     branchId = null
   ) {
-    const branchVal = branch_id !== undefined && branch_id !== null ? Number(branch_id) : null;
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    const branchVal = DataScope.parseBranchId(branch_id);
+    const allowBranchUpdate = Boolean(update_branch) && !cleanScopeBranch;
     const normalizedType = ['all', 'class_section', 'specific_users'].includes(target_type)
       ? target_type
       : 'all';
@@ -406,15 +412,11 @@ const AnnouncementModel = {
         : [];
     const cleanRoles = normalizedType === 'specific_users' ? [] : normalizeNoticeRoles(rawCombinedRoles);
 
-    // Allow explicit branch_id updates (including setting NULL for "All Campuses" on multi-branch schools)
-    const branchSetClause = update_branch ? 'branch_id = ?' : 'branch_id = COALESCE(?, branch_id)';
-
-    let sql = `UPDATE notice 
-       SET ${branchSetClause}, title = ?, notice_date = ?, publish_on = ?, message = ?, status = ?,
-           target_type = ?, target_classes = ?, target_sections = ?, target_roles = ?, target_user_ids = ?
-       WHERE id = ? AND school_id = ?`;
+    // Only SuperAdmin (no caller branch scope) may change branch_id (including setting NULL for All Campuses)
+    let sql = `UPDATE notice
+       SET title = ?, notice_date = ?, publish_on = ?, message = ?, status = ?,
+           target_type = ?, target_classes = ?, target_sections = ?, target_roles = ?, target_user_ids = ?`;
     const params = [
-      branchVal,
       title,
       notice_date || null,
       publish_on || null,
@@ -425,23 +427,32 @@ const AnnouncementModel = {
       JSON.stringify(cleanSections),
       JSON.stringify(cleanRoles),
       JSON.stringify(cleanUsers),
-      id,
-      schoolId,
     ];
 
-    // Scope WHERE clause to the caller's branch restriction (only non-superadmins have branchId forced)
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (allowBranchUpdate) {
+      sql += `, branch_id = ?`;
+      params.push(branchVal);
     }
 
-    await pool.query(sql, params);
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
+    params.push(id, schoolId);
+
+    // Strict branch ownership check on UPDATE: blocks non-SuperAdmins from editing NULL (All Campuses) notices
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
+    }
+
+    const [result] = await pool.query(sql, params);
+    if (!result || result.affectedRows === 0) {
+      return false;
+    }
 
     await pool.query(`DELETE FROM notice_message WHERE notice_id = ?`, [id]);
-    let msgBranchId = update_branch ? branchVal : (branchId || branchVal);
-    if (!update_branch && !msgBranchId) {
-      const [nRows] = await pool.query(`SELECT branch_id FROM notice WHERE id = ?`, [id]);
-      msgBranchId = nRows[0]?.branch_id || null;
+    let msgBranchId = allowBranchUpdate ? branchVal : cleanScopeBranch;
+    if (!allowBranchUpdate && !msgBranchId) {
+      const [nRows] = await pool.query(`SELECT branch_id FROM notice WHERE id = ? AND school_id = ? LIMIT 1`, [id, schoolId]);
+      msgBranchId = DataScope.parseBranchId(nRows?.[0]?.branch_id);
     }
 
     const legacyCodes = Array.from(
@@ -450,21 +461,23 @@ const AnnouncementModel = {
     for (const code of legacyCodes) {
       await pool.query(
         `INSERT INTO notice_message (branch_id, notice_id, message_to) VALUES (?, ?, ?)`,
-        [msgBranchId ? Number(msgBranchId) : null, id, code]
+        [msgBranchId, id, code]
       );
     }
     return true;
   },
 
   async deleteNotice(id, schoolId, branchId = null) {
-    let sql = `UPDATE notice SET status = 4 WHERE id = ? AND school_id = ?`;
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    let sql = `UPDATE notice SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    // Strict branch ownership check on DELETE: blocks non-SuperAdmins from deleting NULL (All Campuses) notices
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Boolean(result && result.affectedRows > 0);
   },
 
   // --- Event Operations ---
@@ -479,9 +492,10 @@ const AnnouncementModel = {
       WHERE e.school_id = ? AND e.status != 4
     `;
     const params = [schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND (e.branch_id = ? OR e.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     query += ` ORDER BY e.from_date DESC, e.id DESC`;
     const [rows] = await pool.query(query, params);
@@ -513,9 +527,10 @@ const AnnouncementModel = {
 
     let baseWhere = `WHERE e.school_id = ? AND e.status != 4`;
     const baseParams = [schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       baseWhere += ` AND (e.branch_id = ? OR e.branch_id IS NULL)`;
-      baseParams.push(Number(branchId));
+      baseParams.push(cleanBranchId);
     }
 
     let filterWhere = baseWhere;
@@ -619,16 +634,17 @@ const AnnouncementModel = {
       WHERE e.id = ? AND e.school_id = ? AND e.status != 4
     `;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (e.branch_id = ? OR e.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
   },
 
   async createEvent({ school_id, branch_id = null, title, from_date, to_date, details, status }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const [result] = await pool.query(
       `INSERT INTO event (school_id, branch_id, title, from_date, to_date, details, status)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -645,41 +661,50 @@ const AnnouncementModel = {
     return result.insertId;
   },
 
-  async updateEvent(id, schoolId, { branch_id, title, from_date, to_date, details, status }, branchId = null) {
-    const resolvedBranchId = branch_id !== undefined ? (branch_id ? Number(branch_id) : null) : null;
-    let sql = `UPDATE event 
-       SET title = ?, from_date = ?, to_date = ?, details = ?, status = ?, branch_id = COALESCE(?, branch_id)
-       WHERE id = ? AND school_id = ?`;
+  async updateEvent(id, schoolId, { branch_id, update_branch = false, title, from_date, to_date, details, status }, branchId = null) {
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
+    const allowBranchUpdate = Boolean(update_branch) && !cleanScopeBranch;
+
+    let sql = `UPDATE event
+       SET title = ?, from_date = ?, to_date = ?, details = ?, status = ?`;
     const params = [
       title,
       from_date || null,
       to_date || null,
       details || null,
       normalizeStatus(status),
-      resolvedBranchId,
-      id,
-      schoolId,
     ];
 
-    const effectiveBranchId = branchId || resolvedBranchId;
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (allowBranchUpdate) {
+      sql += `, branch_id = ?`;
+      params.push(resolvedBranchId);
     }
 
-    await pool.query(sql, params);
-    return true;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
+    params.push(id, schoolId);
+
+    // Strict branch ownership check on UPDATE: blocks non-SuperAdmins from editing NULL (All Campuses) events
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
+    }
+
+    const [result] = await pool.query(sql, params);
+    return Boolean(result && result.affectedRows > 0);
   },
 
   async deleteEvent(id, schoolId, branchId = null) {
-    let sql = `UPDATE event SET status = 4 WHERE id = ? AND school_id = ?`;
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    let sql = `UPDATE event SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    // Strict branch ownership check on DELETE: blocks non-SuperAdmins from deleting NULL (All Campuses) events
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Boolean(result && result.affectedRows > 0);
   },
 
   // --- Holiday Operations ---
@@ -694,9 +719,10 @@ const AnnouncementModel = {
       WHERE h.school_id = ? AND h.status != 4
     `;
     const params = [schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND (h.branch_id = ? OR h.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     query += ` ORDER BY h.from_date DESC, h.id DESC`;
     const [rows] = await pool.query(query, params);
@@ -714,16 +740,17 @@ const AnnouncementModel = {
       WHERE h.id = ? AND h.school_id = ? AND h.status != 4
     `;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (h.branch_id = ? OR h.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
   },
 
   async createHoliday({ school_id, branch_id = null, title, from_date, to_date, details, status }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const [result] = await pool.query(
       `INSERT INTO holiday (school_id, branch_id, title, from_date, to_date, details, status)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -740,41 +767,50 @@ const AnnouncementModel = {
     return result.insertId;
   },
 
-  async updateHoliday(id, schoolId, { branch_id, title, from_date, to_date, details, status }, branchId = null) {
-    const resolvedBranchId = branch_id !== undefined ? (branch_id ? Number(branch_id) : null) : null;
-    let sql = `UPDATE holiday 
-       SET title = ?, from_date = ?, to_date = ?, details = ?, status = ?, branch_id = COALESCE(?, branch_id)
-       WHERE id = ? AND school_id = ?`;
+  async updateHoliday(id, schoolId, { branch_id, update_branch = false, title, from_date, to_date, details, status }, branchId = null) {
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
+    const allowBranchUpdate = Boolean(update_branch) && !cleanScopeBranch;
+
+    let sql = `UPDATE holiday
+       SET title = ?, from_date = ?, to_date = ?, details = ?, status = ?`;
     const params = [
       title,
       from_date || null,
       to_date || null,
       details || null,
       normalizeStatus(status),
-      resolvedBranchId,
-      id,
-      schoolId,
     ];
 
-    const effectiveBranchId = branchId || resolvedBranchId;
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (allowBranchUpdate) {
+      sql += `, branch_id = ?`;
+      params.push(resolvedBranchId);
     }
 
-    await pool.query(sql, params);
-    return true;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
+    params.push(id, schoolId);
+
+    // Strict branch ownership check on UPDATE: blocks non-SuperAdmins from editing NULL (All Campuses) holidays
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
+    }
+
+    const [result] = await pool.query(sql, params);
+    return Boolean(result && result.affectedRows > 0);
   },
 
   async deleteHoliday(id, schoolId, branchId = null) {
-    let sql = `UPDATE holiday SET status = 4 WHERE id = ? AND school_id = ?`;
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    let sql = `UPDATE holiday SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    // Strict branch ownership check on DELETE: blocks non-SuperAdmins from deleting NULL (All Campuses) holidays
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Boolean(result && result.affectedRows > 0);
   },
 };
 

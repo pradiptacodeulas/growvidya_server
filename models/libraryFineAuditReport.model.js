@@ -247,17 +247,29 @@ class LibraryFineAuditReportModel {
       dueDate = null,
     }
   ) {
+    const stuParams = [Number(studentId), Number(schoolId)];
+    let stuBranchSql = '';
+    if (branchId) {
+      stuBranchSql = ' AND branch_id = ?';
+      stuParams.push(Number(branchId));
+    }
     const [[stuRow]] = await conn.query(
-      `SELECT class, section FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-      [Number(studentId), Number(schoolId)]
+      `SELECT class, section FROM student_master WHERE id = ? AND school_id = ?${stuBranchSql} AND status != 4 LIMIT 1`,
+      stuParams
     );
     if (!stuRow?.class) return null;
 
     let ayId = academicYearId ? Number(academicYearId) : null;
     if (!ayId) {
+      const ayParams = [Number(schoolId)];
+      let ayBranchSql = '';
+      if (branchId) {
+        ayBranchSql = ' AND branch_id = ?';
+        ayParams.push(Number(branchId));
+      }
       const [[ayRow]] = await conn.query(
-        `SELECT id FROM academic_year_master WHERE school_id = ? AND status = 1 ORDER BY is_current DESC, id DESC LIMIT 1`,
-        [Number(schoolId)]
+        `SELECT id FROM academic_year_master WHERE school_id = ? AND status = 1${ayBranchSql} ORDER BY is_current DESC, id DESC LIMIT 1`,
+        ayParams
       );
       ayId = ayRow?.id || null;
     }
@@ -269,7 +281,7 @@ class LibraryFineAuditReportModel {
       const compParams = [Number(settings.default_fine_fee_component_id), Number(schoolId)];
       let compBranchSql = '';
       if (branchId) {
-        compBranchSql = ' AND (branch_id = ? OR branch_id IS NULL)';
+        compBranchSql = ' AND branch_id = ?';
         compParams.push(Number(branchId));
       }
       const [[configuredComp]] = await conn.query(
@@ -282,16 +294,15 @@ class LibraryFineAuditReportModel {
       const fbParams = [Number(schoolId)];
       let fbBranchSql = '';
       if (branchId) {
-        fbBranchSql = ' AND (branch_id = ? OR branch_id IS NULL)';
+        fbBranchSql = ' AND branch_id = ?';
         fbParams.push(Number(branchId));
       }
-      fbParams.push(branchId ? Number(branchId) : 0);
       const [[fallbackComp]] = await conn.query(
         `SELECT id, name
          FROM fee_components
          WHERE school_id = ? AND status = 1 ${fbBranchSql}
            AND (UPPER(code) = 'LF' OR LOWER(name) LIKE '%library%')
-         ORDER BY (branch_id = ?) DESC, id ASC
+         ORDER BY id ASC
          LIMIT 1`,
         fbParams
       );
@@ -736,7 +747,7 @@ class LibraryFineAuditReportModel {
       const whereParts = ['t.school_id = ?', 't.status = 1'];
       const params = [Number(schoolId)];
       if (branchId) {
-        whereParts.push('(t.branch_id = ? OR t.branch_id IS NULL)');
+        whereParts.push('t.branch_id = ?');
         params.push(Number(branchId));
       }
       if (like) {
@@ -768,7 +779,7 @@ class LibraryFineAuditReportModel {
     const whereParts = ['u.school_id = ?', 'u.status = 1'];
     const params = [Number(schoolId)];
     if (branchId) {
-      whereParts.push('(u.branch_id = ? OR u.branch_id IS NULL)');
+      whereParts.push('u.branch_id = ?');
       params.push(Number(branchId));
     }
     if (like) {
@@ -853,7 +864,7 @@ class LibraryFineAuditReportModel {
       const tcParams = [parsedRefId, Number(schoolId)];
       let tcBranchSql = '';
       if (parsedScopedBranchId) {
-        tcBranchSql = ' AND (t.branch_id = ? OR t.branch_id IS NULL)';
+        tcBranchSql = ' AND t.branch_id = ?';
         tcParams.push(parsedScopedBranchId);
       }
       const [[tc]] = await pool.query(
@@ -883,7 +894,7 @@ class LibraryFineAuditReportModel {
       const uParams = [parsedRefId, Number(schoolId)];
       let uBranchSql = '';
       if (parsedScopedBranchId) {
-        uBranchSql = ' AND (u.branch_id = ? OR u.branch_id IS NULL)';
+        uBranchSql = ' AND u.branch_id = ?';
         uParams.push(parsedScopedBranchId);
       }
       const [[u]] = await pool.query(
@@ -1206,19 +1217,19 @@ class LibraryFineAuditReportModel {
           throw createHttpError('Invalid academic_year_id.');
         }
         const [[ayValid]] = await conn.query(
-          `SELECT id FROM academic_year_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-          [parsedAy, Number(schoolId)]
+          `SELECT id FROM academic_year_master WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+          [parsedAy, Number(schoolId), branchId]
         );
         if (!ayValid) {
-          throw createHttpError('Selected academic year was not found in this school.', 400);
+          throw createHttpError('Selected academic year was not found in this branch.', 400);
         }
         academicYearId = Number(ayValid.id);
       } else {
         const [[ayRow]] = await conn.query(
           `SELECT id FROM academic_year_master
-           WHERE school_id = ? AND status = 1
+           WHERE school_id = ? AND branch_id = ? AND status = 1
            ORDER BY is_current DESC, id DESC LIMIT 1`,
-          [Number(schoolId)]
+          [Number(schoolId), branchId]
         );
         academicYearId = ayRow?.id || null;
       }

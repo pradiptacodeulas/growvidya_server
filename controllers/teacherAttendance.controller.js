@@ -1,3 +1,5 @@
+const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const AttendanceModel = require('../models/attendance.model');
 const ApiResponse = require('../utils/api.response');
 const { nowInTz } = require('../utils/schoolTime.util');
@@ -17,12 +19,30 @@ class TeacherAttendanceController {
     return Number(schoolId);
   }
 
+  static async resolveTeacherBranchId(req, schoolId) {
+    let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+    if (!branchId) {
+      const teacherId = Number(TeacherAttendanceController.getTeacherId(req));
+      if (teacherId && schoolId) {
+        try {
+          const [rows] = await pool.query(
+            'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+            [teacherId, schoolId]
+          );
+          if (rows && rows[0]?.branch_id) {
+            branchId = DataScope.parseBranchId(rows[0].branch_id);
+          }
+        } catch (_) {}
+      }
+    }
+    return branchId;
+  }
+
   static async getMetaOptions(req, res, next) {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const teacherId = TeacherAttendanceController.getTeacherId(req);
-      const rawBranch = req.branchId || req.user?.branch_id || req.query?.branch_id || req.query?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
       const options = await AttendanceModel.getMetaOptions(schoolId, teacherId, branchId);
       return ApiResponse.success(res, 'Teacher attendance options fetched successfully.', options);
     } catch (error) {
@@ -34,8 +54,7 @@ class TeacherAttendanceController {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const { class_id, section_id, academic_year, date, page = 1, limit = 10, search = '' } = req.query;
-      const rawBranch = req.branchId || req.user?.branch_id || req.query?.branch_id || req.query?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { students, total, page: curPage, limit: curLimit, totalPages } =
@@ -69,8 +88,7 @@ class TeacherAttendanceController {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const { class_id, section_id, academic_year, date, page = 1, limit = 10, search = '' } = req.query;
-      const rawBranch = req.branchId || req.user?.branch_id || req.query?.branch_id || req.query?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { students, total, page: curPage, limit: curLimit, totalPages } =
@@ -136,8 +154,7 @@ class TeacherAttendanceController {
         return ApiResponse.error(res, 'No student attendance records provided.', null, 400);
       }
 
-      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
 
       await AttendanceModel.saveStudentAttendance(schoolId, {
         attendanceDate: formattedAttendanceDate,
@@ -160,8 +177,7 @@ class TeacherAttendanceController {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const teacherId = TeacherAttendanceController.getTeacherId(req);
-      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
       const { admission_number, notes, mode } = req.body;
 
       if (!admission_number || !String(admission_number).trim()) {
@@ -210,8 +226,7 @@ class TeacherAttendanceController {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const teacherId = Number(TeacherAttendanceController.getTeacherId(req)) || null;
-      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || req.body?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
 
       const body = req.body || {};
       const entityId = body.student_id ?? body.studentId ?? body.entity_id ?? body.id;
@@ -279,8 +294,7 @@ class TeacherAttendanceController {
     try {
       const schoolId = TeacherAttendanceController.getSchoolId(req);
       const teacherId = Number(TeacherAttendanceController.getTeacherId(req)) || null;
-      const rawBranch = req.branchId || req.user?.branch_id || req.body?.branch_id || req.body?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
+      const branchId = await TeacherAttendanceController.resolveTeacherBranchId(req, schoolId);
 
       const body = req.body || {};
       const studentIds = body.student_ids || body.studentIds || body.entity_ids || body.ids || [];

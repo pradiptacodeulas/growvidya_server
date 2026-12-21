@@ -71,17 +71,24 @@ class AutoAbsentJob {
     return Number(rows?.[0]?.total_records || 0) > 0;
   }
 
-  static async getDefaultAcademicYearId(schoolId, cache) {
-    if (cache.has(schoolId)) return cache.get(schoolId);
-    const [rows] = await pool.query(
-      `SELECT id FROM academic_year_master
-       WHERE school_id = ?
-       ORDER BY is_current DESC, id DESC
-       LIMIT 1`,
-      [schoolId]
-    );
+  static async getDefaultAcademicYearId(schoolId, branchId, cache) {
+    const cleanBranchId = Number(branchId) || 0;
+    const cacheKey = `${Number(schoolId)}:${cleanBranchId}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+    let sql = `
+      SELECT id FROM academic_year_master
+      WHERE school_id = ?
+        AND (status != 4 OR status IS NULL)
+    `;
+    const params = [schoolId];
+    if (cleanBranchId > 0) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    sql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
+    const [rows] = await pool.query(sql, params);
     const id = rows && rows[0] ? Number(rows[0].id) : 0;
-    cache.set(schoolId, id);
+    cache.set(cacheKey, id);
     return id;
   }
 
@@ -138,6 +145,7 @@ class AutoAbsentJob {
 
       const defaultAcademicYearId = await AutoAbsentJob.getDefaultAcademicYearId(
         schoolId,
+        branchId,
         academicYearCache
       );
 
@@ -162,6 +170,7 @@ class AutoAbsentJob {
            AND NOT EXISTS (
              SELECT 1 FROM student_attendance sa
              WHERE sa.school_id = s.school_id
+               AND sa.branch_id = s.branch_id
                AND sa.student_id = s.id
                AND (sa.date = ? OR DATE(sa.date) = ?)
                AND sa.status = 1
@@ -185,8 +194,11 @@ class AutoAbsentJob {
                FROM leaves l
                INNER JOIN leaves_date ld ON ld.staff_leave_id = l.id
                WHERE l.school_id = t.school_id
+                 AND l.branch_id = t.branch_id
+                 AND l.status NOT IN (0, 4)
                  AND l.role = 2
                  AND l.staff_id = t.id
+                 AND ld.school_id = l.school_id
                  AND DATE(ld.date) = ?
                  AND ld.status = 2
              ) THEN 'Auto-marked absent (Approved leave)'
@@ -202,6 +214,7 @@ class AutoAbsentJob {
            AND NOT EXISTS (
              SELECT 1 FROM teacher_attendance ta
              WHERE ta.school_id = t.school_id
+               AND ta.branch_id = t.branch_id
                AND ta.teacher_id = t.id
                AND (ta.date = ? OR DATE(ta.date) = ?)
                AND ta.status = 1
@@ -225,8 +238,11 @@ class AutoAbsentJob {
                FROM leaves l
                INNER JOIN leaves_date ld ON ld.staff_leave_id = l.id
                WHERE l.school_id = u.school_id
+                 AND l.branch_id = u.branch_id
+                 AND l.status NOT IN (0, 4)
                  AND l.role = 1
                  AND l.staff_id = u.id
+                 AND ld.school_id = l.school_id
                  AND DATE(ld.date) = ?
                  AND ld.status = 2
              ) THEN 'Auto-marked absent (Approved leave)'
@@ -242,6 +258,7 @@ class AutoAbsentJob {
            AND NOT EXISTS (
              SELECT 1 FROM user_master_attendance uma
              WHERE uma.school_id = u.school_id
+               AND uma.branch_id = u.branch_id
                AND uma.user_master_id = u.id
                AND (uma.date = ? OR DATE(uma.date) = ?)
                AND uma.status = 1

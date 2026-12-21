@@ -1093,6 +1093,9 @@ class SaasAdminModel {
     const [rows] = await pool.query(
       `SELECT ss.*,
               s.school_name, s.school_code, s.email AS school_email, s.phone_number AS school_phone, s.address AS school_address,
+              s.registration_type, s.status AS school_status, s.website AS school_website,
+              s.school_type, s.affiliation_board, s.medium_of_instruction, s.established_year,
+              s.created_at AS school_created_at,
               sp.plan_name, sp.plan_code, sp.tier_rank,
               COALESCE(ss.snapshot_storage_gb, sp.included_storage_gb) AS included_storage_gb,
               sp.price AS plan_price, sp.billing_cycle, sp.free_trial_days,
@@ -1158,8 +1161,19 @@ class SaasAdminModel {
       };
     });
 
-    // Fetch live school resource usage summary (storage quota + registered student count/capacity)
-    const [storageQuota, studentStatsResult] = await Promise.all([
+    // Fetch complete live school resource usage summary (storage, students, branches, faculty, staff, classes, parents, SMS wallet)
+    const [
+      storageQuota,
+      studentStatsResult,
+      branchStudentsResult,
+      branchTeachersResult,
+      branchStaffResult,
+      branchClassesResult,
+      parentStatsResult,
+      branchesResult,
+      schoolAdminResult,
+      smsWalletResult,
+    ] = await Promise.all([
       StorageQuotaService.getSchoolStorageQuota(sub.school_id),
       pool.query(
         `SELECT
@@ -1169,12 +1183,206 @@ class SaasAdminModel {
          WHERE school_id = ? AND status IN (1, 2)`,
         [sub.school_id]
       ),
+      pool.query(
+        `SELECT
+           branch_id,
+           COUNT(DISTINCT COALESCE(NULLIF(LOWER(TRIM(admission_number)), ''), CAST(id AS CHAR))) AS student_count,
+           COUNT(DISTINCT CASE WHEN status = 1 THEN COALESCE(NULLIF(LOWER(TRIM(admission_number)), ''), CAST(id AS CHAR)) END) AS active_students
+         FROM student_master
+         WHERE school_id = ? AND status IN (1, 2)
+         GROUP BY branch_id`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT
+           branch_id,
+           COUNT(*) AS teacher_count,
+           SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS active_teachers
+         FROM teacher_master
+         WHERE school_id = ? AND status IN (1, 2)
+         GROUP BY branch_id`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT
+           branch_id,
+           COUNT(*) AS staff_count,
+           SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS active_staff
+         FROM user_master
+         WHERE school_id = ? AND COALESCE(admin_type, 2) != 1 AND status IN (1, 2)
+         GROUP BY branch_id`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT
+           branch_id,
+           COUNT(*) AS class_count,
+           SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS active_classes
+         FROM class_master
+         WHERE school_id = ? AND status IN (1, 2)
+         GROUP BY branch_id`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT
+           COUNT(DISTINCT COALESCE(parent_id, id)) AS total_count,
+           COUNT(DISTINCT CASE WHEN status = 1 THEN COALESCE(parent_id, id) END) AS active_count
+         FROM parent_info
+         WHERE school_id = ? AND status IN (1, 2)`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT
+           bm.id, bm.branch_name, bm.branch_code, bm.head_user_id,
+           bm.principal_name, bm.phone, bm.email, bm.address,
+           bm.is_main_branch, bm.status, bm.created_at,
+           hu.first_name AS head_first_name,
+           hu.last_name AS head_last_name,
+           hu.email AS head_email,
+           hu.phone AS head_phone
+         FROM branch_master bm
+         LEFT JOIN user_master hu ON bm.head_user_id = hu.id AND hu.status != 4
+         WHERE bm.school_id = ? AND bm.status != 4
+         ORDER BY bm.is_main_branch DESC, bm.id ASC`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT id, first_name, last_name, email, phone, status
+         FROM user_master
+         WHERE school_id = ? AND admin_type = 1 AND status != 4
+         ORDER BY id ASC
+         LIMIT 1`,
+        [sub.school_id]
+      ),
+      pool.query(
+        `SELECT sms_balance, total_sms_purchased, total_sms_used
+         FROM school_notification_wallets
+         WHERE school_id = ?
+         LIMIT 1`,
+        [sub.school_id]
+      ),
     ]);
 
     const studentStatsRow = studentStatsResult[0]?.[0] || {};
     const registeredStudents = Number(studentStatsRow.registered_count || 0);
     const activeStudents = Number(studentStatsRow.active_count || 0);
+    const inactiveStudents = Math.max(0, registeredStudents - activeStudents);
     const maxStudents = Math.max(0, Number(sub.max_students || 0));
+
+    // Per-branch lookup maps & school-wide totals
+    const branchStudentMap = new Map();
+    for (const r of branchStudentsResult[0] || []) {
+      branchStudentMap.set(Number(r.branch_id || 0), {
+        student_count: Number(r.student_count || 0),
+        active_students: Number(r.active_students || 0),
+      });
+    }
+
+    let totalTeachers = 0;
+    let activeTeachers = 0;
+    const branchTeacherMap = new Map();
+    for (const r of branchTeachersResult[0] || []) {
+      const tc = Number(r.teacher_count || 0);
+      const at = Number(r.active_teachers || 0);
+      totalTeachers += tc;
+      activeTeachers += at;
+      branchTeacherMap.set(Number(r.branch_id || 0), { teacher_count: tc, active_teachers: at });
+    }
+
+    let totalStaff = 0;
+    let activeStaff = 0;
+    const branchStaffMap = new Map();
+    for (const r of branchStaffResult[0] || []) {
+      const sc = Number(r.staff_count || 0);
+      const as = Number(r.active_staff || 0);
+      totalStaff += sc;
+      activeStaff += as;
+      branchStaffMap.set(Number(r.branch_id || 0), { staff_count: sc, active_staff: as });
+    }
+
+    let totalClasses = 0;
+    let activeClasses = 0;
+    const branchClassMap = new Map();
+    for (const r of branchClassesResult[0] || []) {
+      const cc = Number(r.class_count || 0);
+      const ac = Number(r.active_classes || 0);
+      totalClasses += cc;
+      activeClasses += ac;
+      branchClassMap.set(Number(r.branch_id || 0), { class_count: cc, active_classes: ac });
+    }
+
+    const parentStatsRow = parentStatsResult[0]?.[0] || {};
+    const totalParents = Number(parentStatsRow.total_count || 0);
+    const activeParents = Number(parentStatsRow.active_count || 0);
+
+    const branchStorageMap = new Map();
+    for (const bs of storageQuota.branchesUsage || []) {
+      branchStorageMap.set(Number(bs.branch_id || 0), bs);
+    }
+
+    const rawBranches = branchesResult[0] || [];
+    const branchItems = rawBranches.map((b) => {
+      const bId = Number(b.id);
+      const st = branchStudentMap.get(bId) || { student_count: 0, active_students: 0 };
+      const tc = branchTeacherMap.get(bId) || { teacher_count: 0, active_teachers: 0 };
+      const sf = branchStaffMap.get(bId) || { staff_count: 0, active_staff: 0 };
+      const cl = branchClassMap.get(bId) || { class_count: 0, active_classes: 0 };
+      const stor = branchStorageMap.get(bId) || {
+        bytes: 0,
+        formatted: '0 B',
+        mbFormatted: '0.00 MB',
+        files_count: 0,
+        materials_count: 0,
+        documents_count: 0,
+      };
+      const headFullName = [b.head_first_name, b.head_last_name].filter(Boolean).join(' ').trim();
+      return {
+        id: bId,
+        branch_name: b.branch_name,
+        branch_code: b.branch_code || '',
+        is_main_branch: Number(b.is_main_branch || 0),
+        status: Number(b.status || 1),
+        principal_name: b.principal_name || null,
+        head_name: headFullName || b.principal_name || null,
+        head_email: b.head_email || b.email || null,
+        head_phone: b.head_phone || b.phone || null,
+        phone: b.phone || null,
+        email: b.email || null,
+        address: b.address || null,
+        created_at: b.created_at || null,
+        student_count: st.student_count,
+        active_students: st.active_students,
+        teacher_count: tc.teacher_count,
+        active_teachers: tc.active_teachers,
+        staff_count: sf.staff_count,
+        active_staff: sf.active_staff,
+        class_count: cl.class_count,
+        active_classes: cl.active_classes,
+        used_storage_bytes: Number(stor.bytes || 0),
+        used_storage_formatted: stor.formatted || FileStorageLedgerModel.formatBytes(stor.bytes || 0),
+        used_storage_mb_formatted: stor.mbFormatted || FileStorageLedgerModel.formatMB(stor.bytes || 0),
+        files_count: Number(stor.files_count || 0),
+        materials_count: Number(stor.materials_count || 0),
+        documents_count: Number(stor.documents_count || 0),
+      };
+    });
+
+    const totalBranches = branchItems.length;
+    const activeBranches = branchItems.filter((b) => b.status === 1).length;
+    const inactiveBranches = Math.max(0, totalBranches - activeBranches);
+
+    const adminRow = schoolAdminResult[0]?.[0] || null;
+    sub.school_admin = adminRow
+      ? {
+          id: Number(adminRow.id),
+          name: [adminRow.first_name, adminRow.last_name].filter(Boolean).join(' ').trim(),
+          email: adminRow.email || null,
+          phone: adminRow.phone || null,
+          status: Number(adminRow.status || 1),
+        }
+      : null;
+
+    const walletRow = smsWalletResult[0]?.[0] || null;
 
     const planStorageGb = Math.max(0, parseInt(sub.included_storage_gb, 10) || 0);
     const effectiveBaseStorageGb =
@@ -1197,10 +1405,28 @@ class SaasAdminModel {
         ? Math.min(100, Number(((registeredStudents / maxStudents) * 100).toFixed(1)))
         : null;
 
+    const schoolWideUsage = storageQuota.schoolWideUsage || {
+      bytes: 0,
+      files_count: 0,
+      materials_count: 0,
+      documents_count: 0,
+      mb: 0,
+      mbFormatted: '0.00 MB',
+      formatted: '0 B',
+    };
+
     sub.usage_summary = {
+      registration_type: sub.registration_type || (totalBranches > 1 ? 'multiple' : 'single'),
+      branches: {
+        total_count: totalBranches,
+        active_count: activeBranches,
+        inactive_count: inactiveBranches,
+        items: branchItems,
+      },
       storage: {
         base_storage_gb: effectiveBaseStorageGb,
         addon_storage_gb: addonStorageGb,
+        addon_storage_mb: addonStorageMb,
         allocated_gb: totalAllocatedGb,
         allocated_bytes: allocatedBytes,
         allocated_formatted:
@@ -1217,16 +1443,50 @@ class SaasAdminModel {
               : '0 GB',
         usage_percent: storageUsagePercent,
         is_over_limit: allocatedBytes > 0 && usedBytes > allocatedBytes,
+        total_files_count: Number(storageQuota.totalFilesCount || 0),
         active_addons: Array.isArray(storageQuota.activeAddons) ? storageQuota.activeAddons : [],
+        categories_breakdown: Array.isArray(storageQuota.categoriesBreakdown)
+          ? storageQuota.categoriesBreakdown
+          : [],
+        school_wide_usage: {
+          bytes: Number(schoolWideUsage.bytes || 0),
+          formatted: schoolWideUsage.formatted || '0 B',
+          mb_formatted: schoolWideUsage.mbFormatted || '0.00 MB',
+          files_count: Number(schoolWideUsage.files_count || 0),
+          materials_count: Number(schoolWideUsage.materials_count || 0),
+          documents_count: Number(schoolWideUsage.documents_count || 0),
+        },
       },
       students: {
         registered_count: registeredStudents,
         active_count: activeStudents,
+        inactive_count: inactiveStudents,
         max_limit: maxStudents,
         is_unlimited: maxStudents <= 0,
         remaining_slots: maxStudents > 0 ? Math.max(0, maxStudents - registeredStudents) : null,
         usage_percent: studentUsagePercent,
         is_over_limit: maxStudents > 0 && registeredStudents >= maxStudents,
+      },
+      teachers: {
+        total_count: totalTeachers,
+        active_count: activeTeachers,
+      },
+      staff: {
+        total_count: totalStaff,
+        active_count: activeStaff,
+      },
+      classes: {
+        total_count: totalClasses,
+        active_count: activeClasses,
+      },
+      parents: {
+        total_count: totalParents,
+        active_count: activeParents,
+      },
+      sms_wallet: {
+        sms_balance: Number(walletRow?.sms_balance || 0),
+        total_sms_purchased: Number(walletRow?.total_sms_purchased || 0),
+        total_sms_used: Number(walletRow?.total_sms_used || 0),
       },
     };
 

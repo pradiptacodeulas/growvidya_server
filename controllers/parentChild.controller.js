@@ -29,6 +29,24 @@ class ParentChildController {
     return children[0].id;
   }
 
+  static async resolveActiveChildBranchId(req, schoolId) {
+    const { pool } = require('../config/db.config');
+    let branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+    const studentId = await ParentChildController.getActiveStudentId(req);
+    if (studentId && schoolId) {
+      const [studentRows] = await pool
+        .query(`SELECT branch_id FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`, [
+          studentId,
+          schoolId,
+        ])
+        .catch(() => [[]]);
+      if (studentRows && studentRows[0]?.branch_id) {
+        branchId = Number(studentRows[0].branch_id);
+      }
+    }
+    return branchId ? Number(branchId) : null;
+  }
+
   /**
    * Get Academic Years for Parent
    */
@@ -36,7 +54,8 @@ class ParentChildController {
     try {
       const AcademicModel = require('../models/academic.model');
       const schoolId = req.user?.schoolId;
-      const data = await AcademicModel.getAcademicYears(schoolId);
+      const childBranchId = await ParentChildController.resolveActiveChildBranchId(req, schoolId);
+      const data = await AcademicModel.getAcademicYears(schoolId, childBranchId);
       return ApiResponse.success(res, 'Academic years fetched successfully.', data);
     } catch (error) {
       next(error);
@@ -302,19 +321,21 @@ class ParentChildController {
 
       const student = await ParentModel.getChildFullProfile(studentId, req.user.schoolId);
       const classId = student ? (student.class || student.class_id || student.classId) : null;
+      const branchId = student ? (student.branch_id || student.branchId || null) : null;
 
       const hasPagination =
         (req.query.page !== undefined && req.query.page !== '') ||
         (req.query.limit !== undefined && req.query.limit !== '');
       const options = hasPagination
         ? {
+            branchId,
             page: req.query.page,
             limit: req.query.limit,
             search: req.query.search || '',
             materialTypeId: req.query.material_type_id ?? req.query.materialTypeId ?? '',
             subjectId: req.query.subject_id ?? req.query.subjectId ?? '',
           }
-        : {};
+        : { branchId };
 
       const data = await ParentModel.getChildStudyMaterials(studentId, req.user.schoolId, classId, options);
       return ApiResponse.success(res, 'Child study materials fetched successfully.', data);
@@ -330,7 +351,8 @@ class ParentChildController {
     try {
       const AcademicModel = require('../models/academic.model');
       const schoolId = req.user?.schoolId;
-      const data = await AcademicModel.getMaterialTypes(schoolId);
+      const childBranchId = await ParentChildController.resolveActiveChildBranchId(req, schoolId);
+      const data = await AcademicModel.getMaterialTypes(schoolId, { branchId: childBranchId });
       return ApiResponse.success(res, 'Material types fetched successfully.', data?.material_types || data || []);
     } catch (error) {
       next(error);
@@ -349,27 +371,23 @@ class ParentChildController {
 
       const schoolId = req.user.schoolId;
       const student = await ParentModel.getChildFullProfile(studentId, schoolId);
-      const classId = req.query.class_id || (student ? student.class : null);
-      const sectionId = req.query.section_id || (student ? student.section : null);
+      const classId = student ? student.class : null;
+      const sectionId = student ? student.section : null;
       const branchId = student ? student.branch_id : null;
 
-      let data = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId);
+      let data = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId, branchId);
 
       // If no routines found for specific section, try class-level routines
       if ((!data || data.length === 0) && classId && sectionId) {
-        const classRoutines = await ParentModel.getChildTimetable(studentId, schoolId, classId, null);
+        const classRoutines = await ParentModel.getChildTimetable(studentId, schoolId, classId, null, branchId);
         if (classRoutines && classRoutines.length > 0) {
           data = classRoutines;
         }
       }
 
       const AcademicModel = require('../models/academic.model');
-      let rawDays = await AcademicModel.getDays(schoolId, branchId);
-      let days = (rawDays || []).filter((d) => Number(d.status) === 1);
-      if (days.length === 0 && branchId) {
-        const schoolDays = await AcademicModel.getDays(schoolId, null);
-        days = (schoolDays || []).filter((d) => Number(d.status) === 1);
-      }
+      const rawDays = await AcademicModel.getDays(schoolId, branchId);
+      const days = (rawDays || []).filter((d) => Number(d.status) === 1);
 
       return ApiResponse.success(res, 'Child timetable fetched successfully.', {
         routines: data || [],
@@ -478,10 +496,14 @@ class ParentChildController {
   static async getEvents(req, res, next) {
     try {
       const AnnouncementModel = require('../models/announcement.model');
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.user?.branch_id || null;
-      const data = await AnnouncementModel.getAllEvents(schoolId, branchId);
-      return ApiResponse.success(res, 'School events fetched successfully.', data || []);
+      const schoolId = req.user?.schoolId || req.user?.school_id;
+      if (!schoolId) {
+        return ApiResponse.error(res, 'Authentication required: school ID missing.', null, 401);
+      }
+      const childBranchId = await ParentChildController.resolveActiveChildBranchId(req, schoolId);
+      const data = await AnnouncementModel.getAllEvents(schoolId, childBranchId);
+      const activeEvents = (data || []).filter((e) => Number(e.status ?? 1) === 1);
+      return ApiResponse.success(res, 'School events fetched successfully.', activeEvents);
     } catch (error) {
       next(error);
     }

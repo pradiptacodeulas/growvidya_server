@@ -87,7 +87,22 @@ class AttendanceModel {
       const cleanYear = String(academicYear).trim();
       if (/^\d+$/.test(cleanYear)) {
         const parsedId = Number(cleanYear);
-        return parsedId > 0 ? parsedId : null;
+        if (parsedId <= 0) return null;
+        let idSql = `
+          SELECT id
+          FROM academic_year_master
+          WHERE id = ?
+            AND school_id = ?
+            AND (status != 4 OR status IS NULL)
+        `;
+        const idParams = [parsedId, schoolId];
+        if (cleanBranch) {
+          idSql += ` AND branch_id = ?`;
+          idParams.push(cleanBranch);
+        }
+        idSql += ` LIMIT 1`;
+        const [idRows] = await pool.query(idSql, idParams);
+        return idRows && idRows.length > 0 ? Number(idRows[0].id) : null;
       }
 
       let lookupSql = `
@@ -99,8 +114,8 @@ class AttendanceModel {
       `;
       const lookupParams = [schoolId, cleanYear];
       if (cleanBranch) {
-        lookupSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`;
-        lookupParams.push(cleanBranch, cleanBranch);
+        lookupSql += ` AND branch_id = ? ORDER BY id DESC LIMIT 1`;
+        lookupParams.push(cleanBranch);
       } else {
         lookupSql += ` ORDER BY id DESC LIMIT 1`;
       }
@@ -120,8 +135,8 @@ class AttendanceModel {
     `;
     const currentParams = [schoolId];
     if (cleanBranch) {
-      currentSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY is_current DESC, (branch_id = ?) DESC, id DESC LIMIT 1`;
-      currentParams.push(cleanBranch, cleanBranch);
+      currentSql += ` AND branch_id = ? ORDER BY is_current DESC, id DESC LIMIT 1`;
+      currentParams.push(cleanBranch);
     } else {
       currentSql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
     }
@@ -138,7 +153,7 @@ class AttendanceModel {
     let classSql = `SELECT id, class_name FROM class_master c WHERE c.school_id = ? AND c.status = 1`;
     const classParams = [schoolId];
     if (cleanBranch) {
-      classSql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
+      classSql += ` AND c.branch_id = ?`;
       classParams.push(cleanBranch);
     }
     if (teacherId) {
@@ -155,7 +170,7 @@ class AttendanceModel {
     let secSql = `SELECT id, class_id, section_name FROM section_master WHERE school_id = ? AND status = 1`;
     const secParams = [schoolId];
     if (cleanBranch) {
-      secSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      secSql += ` AND branch_id = ?`;
       secParams.push(cleanBranch);
     }
     secSql += ` ORDER BY sort_order ASC, id ASC`;
@@ -164,7 +179,7 @@ class AttendanceModel {
     let yearSql = `SELECT id, academic_year, start_date, end_date, is_current FROM academic_year_master WHERE school_id = ? AND (status = 1 OR status IS NULL)`;
     const yearParams = [schoolId];
     if (cleanBranch) {
-      yearSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      yearSql += ` AND branch_id = ?`;
       yearParams.push(cleanBranch);
     }
     yearSql += ` ORDER BY id ASC`;
@@ -559,7 +574,7 @@ class AttendanceModel {
       const attendance = Number(record.attendance) === 0 ? 0 : 1;
       const notes = record.notes || '';
 
-      // Verify student belongs to this school, is active, and matches the selected academic year
+      // Verify student belongs to this school, is active, and matches branch & academic year
       const [stRows] = await pool.query(
         `SELECT id, branch_id, academic_year, status FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
         [studentId, schoolId]
@@ -568,19 +583,26 @@ class AttendanceModel {
       if (!studentRow || Number(studentRow.status) !== 1) {
         continue;
       }
+      const studentBranchId = studentRow.branch_id ? Number(studentRow.branch_id) : null;
+      if (cleanBranch && studentBranchId !== cleanBranch) {
+        continue;
+      }
       const studentYearId = studentRow.academic_year ? Number(studentRow.academic_year) : null;
       if (resolvedYearId && studentYearId && studentYearId !== resolvedYearId) {
         continue;
       }
 
-      const recBranchId = cleanBranch || (studentRow.branch_id ? Number(studentRow.branch_id) : null);
+      const recBranchId = studentBranchId || cleanBranch || null;
       const effectiveAcademicYear = studentYearId || resolvedYearId || null;
 
-      // Check existing record
-      const [existing] = await pool.query(
-        `SELECT id, attendance, notes, source, check_in_time FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`,
-        [studentId, validDate, schoolId]
-      );
+      // Check existing record scoped to school & branch
+      let existSql = `SELECT id, attendance, notes, source, check_in_time FROM student_attendance WHERE student_id = ? AND date = ? AND school_id = ?`;
+      const existParams = [studentId, validDate, schoolId];
+      if (recBranchId) {
+        existSql += ` AND branch_id = ?`;
+        existParams.push(recBranchId);
+      }
+      const [existing] = await pool.query(existSql, existParams);
 
       if (existing && existing.length > 0) {
         const prev = existing[0];
@@ -600,8 +622,8 @@ class AttendanceModel {
                  check_out_source = NULL,
                  check_out_marked_by = NULL,
                  branch_id = COALESCE(?, branch_id)
-             WHERE id = ?`,
-            [notes, effectiveAcademicYear, recBranchId, prev.id]
+             WHERE id = ? AND school_id = ?`,
+            [notes, effectiveAcademicYear, recBranchId, prev.id, schoolId]
           );
         } else {
           const fallbackCheckIn = !prev.check_in_time && isToday ? now.dateTimeStr : null;
@@ -611,8 +633,8 @@ class AttendanceModel {
                  source = ${shouldSetAdminSource ? "'admin'" : 'source'},
                  check_in_time = COALESCE(check_in_time, ?),
                  branch_id = COALESCE(?, branch_id)
-             WHERE id = ?`,
-            [notes, effectiveAcademicYear, fallbackCheckIn, recBranchId, prev.id]
+             WHERE id = ? AND school_id = ?`,
+            [notes, effectiveAcademicYear, fallbackCheckIn, recBranchId, prev.id, schoolId]
           );
         }
       } else {
@@ -842,24 +864,34 @@ class AttendanceModel {
    */
   static async saveTeacherAttendance(schoolId, { attendanceDate, attendanceRecords = [], branch_id = null, marked_by = null }) {
     const validDate = AttendanceModel.validateAttendanceDate(attendanceDate, 'teacher');
+    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
 
     for (const record of attendanceRecords) {
-      const teacherId = record.teacher_id;
+      const teacherId = AttendanceModel.decodeNumericId(record.teacher_id);
+      if (!teacherId) continue;
       const attendance = record.attendance !== undefined ? Number(record.attendance) : 1;
       const notes = record.notes || '';
 
-      let recBranchId = AttendanceModel.cleanBranchId(branch_id);
-      if (!recBranchId) {
-        try {
-          const [tm] = await pool.query(`SELECT branch_id FROM teacher_master WHERE id = ? LIMIT 1`, [teacherId]);
-          if (tm && tm[0]?.branch_id) recBranchId = tm[0].branch_id;
-        } catch (e) {}
+      // Strictly verify teacher exists in this school (& branch when scoped)
+      let tmSql = `SELECT id, branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4`;
+      const tmParams = [teacherId, schoolId];
+      if (cleanBranch) {
+        tmSql += ` AND branch_id = ?`;
+        tmParams.push(cleanBranch);
       }
+      const [tmRows] = await pool.query(`${tmSql} LIMIT 1`, tmParams);
+      if (!tmRows || tmRows.length === 0) {
+        continue;
+      }
+      const recBranchId = tmRows[0].branch_id ? Number(tmRows[0].branch_id) : cleanBranch;
 
-      const [existing] = await pool.query(
-        `SELECT id, attendance, notes, status FROM teacher_attendance WHERE teacher_id = ? AND date = ? AND school_id = ?`,
-        [teacherId, validDate, schoolId]
-      );
+      let existSql = `SELECT id, attendance, notes, status FROM teacher_attendance WHERE teacher_id = ? AND date = ? AND school_id = ?`;
+      const existParams = [teacherId, validDate, schoolId];
+      if (recBranchId) {
+        existSql += ` AND branch_id = ?`;
+        existParams.push(recBranchId);
+      }
+      const [existing] = await pool.query(existSql, existParams);
 
       if (existing && existing.length > 0) {
         const prev = existing[0];
@@ -868,10 +900,13 @@ class AttendanceModel {
         const changed =
           Number(prev.attendance) !== attendance || String(prev.notes || '') !== String(notes) || Number(prev.status) !== 1;
         if (changed) {
-          await pool.query(
-            `UPDATE teacher_attendance SET attendance = ?, notes = ?, status = 1, branch_id = COALESCE(?, branch_id), source = 'admin', marked_by = ? WHERE id = ?`,
-            [attendance, notes, recBranchId, marked_by, prev.id]
-          );
+          let updSql = `UPDATE teacher_attendance SET attendance = ?, notes = ?, status = 1, branch_id = COALESCE(?, branch_id), source = 'admin', marked_by = ? WHERE id = ? AND school_id = ?`;
+          const updParams = [attendance, notes, recBranchId, marked_by, prev.id, schoolId];
+          if (cleanBranch) {
+            updSql += ` AND branch_id = ?`;
+            updParams.push(cleanBranch);
+          }
+          await pool.query(updSql, updParams);
         }
       } else {
         await pool.query(
@@ -1091,24 +1126,34 @@ class AttendanceModel {
    */
   static async saveStaffAttendance(schoolId, { attendanceDate, attendanceRecords = [], branch_id = null }) {
     const validDate = AttendanceModel.validateAttendanceDate(attendanceDate, 'staff');
+    const cleanBranch = AttendanceModel.cleanBranchId(branch_id);
 
     for (const record of attendanceRecords) {
-      const userId = record.user_id;
+      const userId = AttendanceModel.decodeNumericId(record.user_id);
+      if (!userId) continue;
       const attendance = record.attendance !== undefined ? Number(record.attendance) : 1;
       const notes = record.notes || '';
 
-      let recBranchId = AttendanceModel.cleanBranchId(branch_id);
-      if (!recBranchId) {
-        try {
-          const [um] = await pool.query(`SELECT branch_id FROM user_master WHERE id = ? LIMIT 1`, [userId]);
-          if (um && um[0]?.branch_id) recBranchId = um[0].branch_id;
-        } catch (e) {}
+      // Strictly verify staff user exists in this school (& branch when scoped)
+      let umSql = `SELECT id, branch_id FROM user_master WHERE id = ? AND school_id = ? AND status != 4`;
+      const umParams = [userId, schoolId];
+      if (cleanBranch) {
+        umSql += ` AND branch_id = ?`;
+        umParams.push(cleanBranch);
       }
+      const [umRows] = await pool.query(`${umSql} LIMIT 1`, umParams);
+      if (!umRows || umRows.length === 0) {
+        continue;
+      }
+      const recBranchId = umRows[0].branch_id ? Number(umRows[0].branch_id) : cleanBranch;
 
-      const [existing] = await pool.query(
-        `SELECT id, attendance, notes, source FROM user_master_attendance WHERE user_master_id = ? AND date = ? AND school_id = ?`,
-        [userId, validDate, schoolId]
-      );
+      let existSql = `SELECT id, attendance, notes, source FROM user_master_attendance WHERE user_master_id = ? AND date = ? AND school_id = ?`;
+      const existParams = [userId, validDate, schoolId];
+      if (recBranchId) {
+        existSql += ` AND branch_id = ?`;
+        existParams.push(recBranchId);
+      }
+      const [existing] = await pool.query(existSql, existParams);
 
       if (existing && existing.length > 0) {
         const prev = existing[0];
@@ -1116,14 +1161,17 @@ class AttendanceModel {
           String(prev.source || '').toLowerCase() === 'system' ||
           Number(prev.attendance) !== attendance ||
           String(prev.notes || '') !== String(notes);
-        await pool.query(
-          `UPDATE user_master_attendance
+        let updSql = `UPDATE user_master_attendance
            SET attendance = ?, notes = ?, status = 1,
                source = ${shouldSetAdminSource ? "'admin'" : 'source'},
                branch_id = COALESCE(?, branch_id)
-           WHERE id = ?`,
-          [attendance, notes, recBranchId, prev.id]
-        );
+           WHERE id = ? AND school_id = ?`;
+        const updParams = [attendance, notes, recBranchId, prev.id, schoolId];
+        if (cleanBranch) {
+          updSql += ` AND branch_id = ?`;
+          updParams.push(cleanBranch);
+        }
+        await pool.query(updSql, updParams);
       } else {
         await pool.query(
           `INSERT INTO user_master_attendance (school_id, branch_id, user_master_id, attendance, notes, date, status, source)
@@ -1167,9 +1215,9 @@ class AttendanceModel {
       ? String(mode || 'auto').toLowerCase().trim()
       : 'auto';
 
-    // 1. Find active student by admission_number scoped to this school
-    const [students] = await pool.query(
-      `SELECT 
+    // 1. Find active student by admission_number scoped to this school (& branch when scoped)
+    const cleanBranch = AttendanceModel.cleanBranchId(branchId);
+    let stuSql = `SELECT 
          s.id,
          s.id AS student_id,
          s.school_id,
@@ -1191,19 +1239,27 @@ class AttendanceModel {
        LEFT JOIN section_master sm ON s.section = sm.id
        WHERE (s.admission_number = ? OR TRIM(LOWER(s.admission_number)) = TRIM(LOWER(?)))
          AND s.school_id = ?
-         AND s.status = 1
-       LIMIT 1`,
-      [cleanAdmissionNo, cleanAdmissionNo, schoolId]
-    );
+         AND s.status = 1`;
+    const stuParams = [cleanAdmissionNo, cleanAdmissionNo, schoolId];
+    if (cleanBranch) {
+      stuSql += ` AND s.branch_id = ?`;
+      stuParams.push(cleanBranch);
+    }
+    stuSql += ` LIMIT 1`;
+    const [students] = await pool.query(stuSql, stuParams);
 
     if (!students || students.length === 0) {
-      const err = new Error(`Student with Admission No "${cleanAdmissionNo}" was not found in this institution.`);
+      const err = new Error(
+        cleanBranch
+          ? `Student with Admission No "${cleanAdmissionNo}" was not found in this campus branch.`
+          : `Student with Admission No "${cleanAdmissionNo}" was not found in this institution.`
+      );
       err.statusCode = 404;
       throw err;
     }
 
     const student = students[0];
-    const targetBranchId = student.branch_id || AttendanceModel.cleanBranchId(branchId);
+    const targetBranchId = student.branch_id ? Number(student.branch_id) : cleanBranch;
     const now = nowInTz();
     const todayStr = now.dateStr;
     const timeStr = AttendanceModel.formatTime12h(now.timeStr);
@@ -1611,7 +1667,7 @@ class AttendanceModel {
 
     const cleanBranch = AttendanceModel.cleanBranchId(branchId);
     const whereSql = cleanBranch
-      ? `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1 AND (branch_id = ? OR branch_id IS NULL)`
+      ? `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1 AND branch_id = ?`
       : `school_id = ? AND \`${tableMeta.fkCol}\` = ? AND (date = ? OR DATE(date) = ?) AND status = 1`;
     const whereParams = cleanBranch
       ? [schoolId, parsedEntityId, dateStr, dateStr, cleanBranch]
@@ -1778,7 +1834,7 @@ class AttendanceModel {
       : null;
 
     const placeholders = parsedIds.map(() => '?').join(',');
-    const branchSql = cleanBranch ? ' AND (branch_id = ? OR branch_id IS NULL)' : '';
+    const branchSql = cleanBranch ? ' AND branch_id = ?' : '';
     const queryParams = cleanBranch
       ? [schoolId, ...parsedIds, dateStr, dateStr, cleanBranch]
       : [schoolId, ...parsedIds, dateStr, dateStr];

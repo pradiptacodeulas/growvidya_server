@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const ApiResponse = require('../utils/api.response');
 
 class TeacherTransportController {
@@ -16,6 +17,22 @@ class TeacherTransportController {
     return Number(schoolId);
   }
 
+  static async resolveTeacherBranchId(req, schoolId, teacherId) {
+    let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+    if (!branchId && teacherId && schoolId) {
+      try {
+        const [rows] = await pool.query(
+          'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [teacherId, schoolId]
+        );
+        if (rows && rows[0]?.branch_id) {
+          branchId = DataScope.parseBranchId(rows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+    return branchId;
+  }
+
   /**
    * Get transport/route/vehicle strictly assigned to the logged-in teacher
    */
@@ -23,7 +40,7 @@ class TeacherTransportController {
     try {
       const teacherId = TeacherTransportController.getTeacherId(req);
       const schoolId = TeacherTransportController.getSchoolId(req);
-      const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const branchId = await TeacherTransportController.resolveTeacherBranchId(req, schoolId, teacherId);
 
       let query = `SELECT 
            tt.id,
@@ -58,8 +75,10 @@ class TeacherTransportController {
       const params = [teacherId, schoolId];
 
       if (branchId) {
-        query += ` AND (trm.branch_id = ? OR bm.branch_id = ? OR trm.branch_id IS NULL)`;
-        params.push(Number(branchId), Number(branchId));
+        query += ` AND COALESCE(tt.branch_id, trm.branch_id, bm.branch_id) = ?
+                   AND (trm.id IS NULL OR trm.branch_id = ?)
+                   AND (bm.id IS NULL OR bm.branch_id = ?)`;
+        params.push(Number(branchId), Number(branchId), Number(branchId));
       }
 
       query += ` GROUP BY 

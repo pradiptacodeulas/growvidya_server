@@ -1,7 +1,58 @@
 const { pool } = require('../config/db.config');
 const { hardDeleteFile } = require('../utils/file.util');
+const DataScope = require('../utils/dataScope.util');
 
 class LeaveModel {
+  /**
+   * Verify applicant exists in the school (and matches caller's branch when scoped)
+   */
+  static async verifyApplicantInScope(schoolId, role, staffId, callerBranchId = null) {
+    const cleanCallerBranch = DataScope.parseBranchId(callerBranchId);
+    const roleNum = Number(role);
+    const staffNum = Number(staffId);
+
+    if (!Number.isInteger(staffNum) || staffNum <= 0) {
+      const err = new Error('Invalid applicant selected.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let tableName;
+    if (roleNum === 2) {
+      tableName = 'teacher_master';
+    } else if (roleNum === 3) {
+      tableName = 'operator_master';
+    } else if (roleNum === 1) {
+      tableName = 'user_master';
+    } else {
+      const err = new Error('Invalid applicant role.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const [rows] = await pool.query(
+      `SELECT id, branch_id FROM ${tableName} WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [staffNum, schoolId]
+    );
+
+    if (!rows || rows.length === 0) {
+      const err = new Error('Selected applicant does not exist in this school.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const applicantBranchId = DataScope.parseBranchId(rows[0].branch_id);
+    if (cleanCallerBranch && (!applicantBranchId || applicantBranchId !== cleanCallerBranch)) {
+      const err = new Error('Access denied: Applicant does not belong to your branch.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    return {
+      id: Number(rows[0].id),
+      branch_id: applicantBranchId,
+    };
+  }
   /**
    * Fetch all applied leaves with applicant details, role designation, and accurate date/status counts
    */
@@ -83,17 +134,11 @@ class LeaveModel {
     `;
 
     const params = [schoolId];
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
-    if (branchId) {
-      sql += ` AND (
-        (l.branch_id = ?) OR
-        (l.branch_id IS NULL AND (
-          (l.role = 1 AND (u.branch_id = ? OR u.branch_id IS NULL)) OR
-          (l.role = 2 AND (t.branch_id = ? OR t.branch_id IS NULL)) OR
-          (l.role = 3 AND (op.branch_id = ? OR op.branch_id IS NULL))
-        ))
-      )`;
-      params.push(Number(branchId), Number(branchId), Number(branchId), Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND l.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     if (role) {
@@ -216,16 +261,10 @@ class LeaveModel {
     `;
 
     const params = [leaveId, schoolId];
-    if (branchId) {
-      sql += ` AND (
-        (l.branch_id = ?) OR
-        (l.branch_id IS NULL AND (
-          (l.role = 1 AND (u.branch_id = ? OR u.branch_id IS NULL)) OR
-          (l.role = 2 AND (t.branch_id = ? OR t.branch_id IS NULL)) OR
-          (l.role = 3 AND (op.branch_id = ? OR op.branch_id IS NULL))
-        ))
-      )`;
-      params.push(Number(branchId), Number(branchId), Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND l.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     const [rows] = await pool.query(sql, params);
@@ -237,9 +276,9 @@ class LeaveModel {
     const [dates] = await pool.query(
       `SELECT id, staff_leave_id, DATE_FORMAT(date, '%Y-%m-%d') AS date, status
        FROM leaves_date
-       WHERE staff_leave_id = ? AND status != 4 AND status != 0
+       WHERE staff_leave_id = ? AND school_id = ? AND status != 4 AND status != 0
        ORDER BY date ASC`,
-      [leaveId]
+      [leaveId, schoolId]
     );
 
     leave.dates = dates || [];
@@ -426,11 +465,29 @@ class LeaveModel {
    */
   static async createLeave(schoolId, { role, staff_id, leave_id, duration, document, leave_reason, dates = [], branch_id = null }) {
     const uniqueDates = [...new Set((dates || []).map((d) => String(d).split('T')[0]).filter(Boolean))].sort();
+    const cleanCallerBranch = DataScope.parseBranchId(branch_id);
 
-    // Enforce quota validation before inserting
+    // 1. Verify applicant exists in school (and matches caller branch when branch-scoped)
+    const applicant = await LeaveModel.verifyApplicantInScope(schoolId, Number(role), Number(staff_id), cleanCallerBranch);
+    const resolvedBranchId = applicant.branch_id || cleanCallerBranch || (await DataScope.getMainBranchId(schoolId));
+
+    // 2. Enforce leave type, role, branch & quota validation before inserting
     const quota = await LeaveModel.getStaffLeaveQuota(schoolId, Number(role), Number(staff_id), Number(leave_id));
     if (!quota.leave_exists || quota.leave_status !== 1) {
       const err = new Error('Selected leave type is invalid or inactive.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (Number(quota.leave_role) !== Number(role)) {
+      const err = new Error('Selected leave type does not match the applicant role.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const quotaBranchId = DataScope.parseBranchId(quota.leave_branch_id);
+    if (resolvedBranchId && (!quotaBranchId || quotaBranchId !== resolvedBranchId)) {
+      const err = new Error('Selected leave type does not belong to the applicant branch.');
       err.statusCode = 400;
       throw err;
     }
@@ -458,22 +515,6 @@ class LeaveModel {
         err.statusCode = 400;
         throw err;
       }
-    }
-
-    let resolvedBranchId = branch_id ? Number(branch_id) : null;
-    if (!resolvedBranchId) {
-      try {
-        if (Number(role) === 2) {
-          const [t] = await pool.query('SELECT branch_id FROM teacher_master WHERE id = ? LIMIT 1', [staff_id]);
-          if (t && t[0]?.branch_id) resolvedBranchId = t[0].branch_id;
-        } else if (Number(role) === 3) {
-          const [op] = await pool.query('SELECT branch_id FROM operator_master WHERE id = ? LIMIT 1', [staff_id]);
-          if (op && op[0]?.branch_id) resolvedBranchId = op[0].branch_id;
-        } else {
-          const [u] = await pool.query('SELECT branch_id FROM user_master WHERE id = ? LIMIT 1', [staff_id]);
-          if (u && u[0]?.branch_id) resolvedBranchId = u[0].branch_id;
-        }
-      } catch (_) {}
     }
 
     const [result] = await pool.query(
@@ -515,6 +556,7 @@ class LeaveModel {
    */
   static async updateLeaveStatus(schoolId, leaveId, status, branchId = null) {
     const targetStatus = Number(status);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     let checkSql = `
       SELECT 
@@ -527,6 +569,11 @@ class LeaveModel {
         l.duration,
         l.status,
         l.branch_id,
+        CASE
+          WHEN l.role = 2 THEN t.branch_id
+          WHEN l.role = 3 THEN op.branch_id
+          ELSE u.branch_id
+        END AS applicant_branch_id,
         DATE_FORMAT(l.created_at, '%Y-%m-%d') AS created_date,
         CASE
           WHEN l.role = 2 THEN TRIM(CONCAT(IFNULL(t.first_name, ''), ' ', IFNULL(t.last_name, '')))
@@ -538,12 +585,12 @@ class LeaveModel {
       LEFT JOIN user_master u ON (l.role = 1 AND l.staff_id = u.id AND u.school_id = l.school_id)
       LEFT JOIN teacher_master t ON (l.role = 2 AND l.staff_id = t.id AND t.school_id = l.school_id)
       LEFT JOIN operator_master op ON (l.role = 3 AND l.staff_id = op.id AND op.school_id = l.school_id)
-      WHERE l.id = ? AND (l.school_id = ? OR ? IS NULL) AND l.status != 4 AND l.status != 0
+      WHERE l.id = ? AND l.school_id = ? AND l.status != 4 AND l.status != 0
     `;
-    const checkParams = [leaveId, schoolId, schoolId];
-    if (branchId) {
-      checkSql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
-      checkParams.push(Number(branchId));
+    const checkParams = [leaveId, schoolId];
+    if (cleanBranchId) {
+      checkSql += ` AND l.branch_id = ?`;
+      checkParams.push(cleanBranchId);
     }
     const [leaveRows] = await pool.query(checkSql, checkParams);
 
@@ -558,8 +605,8 @@ class LeaveModel {
     if (targetStatus === 2) {
       // Find dates that are not yet approved
       const [nonApprovedDates] = await pool.query(
-        `SELECT id, status FROM leaves_date WHERE staff_leave_id = ? AND status != 2 AND status != 4 AND status != 0`,
-        [leaveId]
+        `SELECT id, status FROM leaves_date WHERE staff_leave_id = ? AND school_id = ? AND status != 2 AND status != 4 AND status != 0`,
+        [leaveId, schoolId]
       );
 
       const dayWeight = Number(leaveRecord.duration) === 2 ? 0.5 : 1;
@@ -588,30 +635,33 @@ class LeaveModel {
       }
     }
 
-    let updateSql = `UPDATE leaves SET status = ? WHERE id = ? AND (school_id = ? OR ? IS NULL)`;
-    const updateParams = [targetStatus, leaveId, schoolId, schoolId];
-    if (branchId) {
-      updateSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      updateParams.push(Number(branchId));
+    let updateSql = `UPDATE leaves SET status = ? WHERE id = ? AND school_id = ?`;
+    const updateParams = [targetStatus, leaveId, schoolId];
+    if (cleanBranchId) {
+      updateSql += ` AND branch_id = ?`;
+      updateParams.push(cleanBranchId);
     }
     await pool.query(updateSql, updateParams);
 
     // Also update all active dates for this leave request
-    await pool.query(
-      `UPDATE leaves_date SET status = ? WHERE staff_leave_id = ? AND (school_id = ? OR ? IS NULL) AND status != 4 AND status != 0`,
-      [targetStatus, leaveId, schoolId, schoolId]
-    );
+    let ldUpdateSql = `UPDATE leaves_date SET status = ? WHERE staff_leave_id = ? AND school_id = ? AND status != 4 AND status != 0`;
+    const ldUpdateParams = [targetStatus, leaveId, schoolId];
+    if (cleanBranchId) {
+      ldUpdateSql += ` AND branch_id = ?`;
+      ldUpdateParams.push(cleanBranchId);
+    }
+    await pool.query(ldUpdateSql, ldUpdateParams);
 
     const [dateRows] = await pool.query(
-      `SELECT DATE_FORMAT(date, '%Y-%m-%d') AS date FROM leaves_date WHERE staff_leave_id = ? AND status != 4 AND status != 0 ORDER BY date ASC`,
-      [leaveId]
+      `SELECT DATE_FORMAT(date, '%Y-%m-%d') AS date FROM leaves_date WHERE staff_leave_id = ? AND school_id = ? AND status != 4 AND status != 0 ORDER BY date ASC`,
+      [leaveId, schoolId]
     );
     const dateStrings = (dateRows || []).map((r) => r.date).filter(Boolean);
 
     return {
       leaveId: Number(leaveRecord.id),
       school_id: leaveRecord.school_id || schoolId,
-      branch_id: leaveRecord.branch_id || branchId,
+      branch_id: DataScope.parseBranchId(leaveRecord.branch_id) || DataScope.parseBranchId(leaveRecord.applicant_branch_id) || cleanBranchId || null,
       role: Number(leaveRecord.role),
       staff_id: Number(leaveRecord.staff_id),
       leave_id: Number(leaveRecord.leave_id),
@@ -631,6 +681,7 @@ class LeaveModel {
    */
   static async updateLeaveDateStatus(schoolId, leaveDateId, status, branchId = null) {
     const targetStatus = Number(status);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     let dateSql = `
       SELECT 
@@ -646,6 +697,11 @@ class LeaveModel {
         l.duration,
         l.branch_id,
         CASE
+          WHEN l.role = 2 THEN t.branch_id
+          WHEN l.role = 3 THEN op.branch_id
+          ELSE u.branch_id
+        END AS applicant_branch_id,
+        CASE
           WHEN l.role = 2 THEN TRIM(CONCAT(IFNULL(t.first_name, ''), ' ', IFNULL(t.last_name, '')))
           WHEN l.role = 3 THEN TRIM(CONCAT(IFNULL(op.first_name, ''), ' ', IFNULL(op.last_name, '')))
           ELSE TRIM(CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, '')))
@@ -656,12 +712,12 @@ class LeaveModel {
       LEFT JOIN user_master u ON (l.role = 1 AND l.staff_id = u.id AND u.school_id = l.school_id)
       LEFT JOIN teacher_master t ON (l.role = 2 AND l.staff_id = t.id AND t.school_id = l.school_id)
       LEFT JOIN operator_master op ON (l.role = 3 AND l.staff_id = op.id AND op.school_id = l.school_id)
-      WHERE ld.id = ? AND (ld.school_id = ? OR ? IS NULL) AND ld.status != 4 AND ld.status != 0
+      WHERE ld.id = ? AND ld.school_id = ? AND l.school_id = ? AND ld.status != 4 AND ld.status != 0
     `;
     const dateParams = [leaveDateId, schoolId, schoolId];
-    if (branchId) {
-      dateSql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
-      dateParams.push(Number(branchId));
+    if (cleanBranchId) {
+      dateSql += ` AND l.branch_id = ?`;
+      dateParams.push(cleanBranchId);
     }
     const [dateRows] = await pool.query(dateSql, dateParams);
 
@@ -694,10 +750,13 @@ class LeaveModel {
       }
     }
 
-    await pool.query(
-      `UPDATE leaves_date SET status = ? WHERE id = ? AND (school_id = ? OR ? IS NULL)`,
-      [targetStatus, leaveDateId, schoolId, schoolId]
-    );
+    let ldSql = `UPDATE leaves_date SET status = ? WHERE id = ? AND school_id = ?`;
+    const ldParams = [targetStatus, leaveDateId, schoolId];
+    if (cleanBranchId) {
+      ldSql += ` AND branch_id = ?`;
+      ldParams.push(cleanBranchId);
+    }
+    await pool.query(ldSql, ldParams);
 
     const leaveId = dateRecord.staff_leave_id;
     let overallStatus = targetStatus;
@@ -708,8 +767,8 @@ class LeaveModel {
 
     // Check all dates for this leave and sync parent leave status accurately
     const [allDates] = await pool.query(
-      `SELECT status FROM leaves_date WHERE staff_leave_id = ? AND status != 4 AND status != 0`,
-      [leaveId]
+      `SELECT status FROM leaves_date WHERE staff_leave_id = ? AND school_id = ? AND status != 4 AND status != 0`,
+      [leaveId, schoolId]
     );
 
     if (allDates && allDates.length > 0) {
@@ -728,10 +787,13 @@ class LeaveModel {
         overallStatus = 1;
       }
 
-      await pool.query(
-        `UPDATE leaves SET status = ? WHERE id = ? AND (school_id = ? OR ? IS NULL)`,
-        [overallStatus, leaveId, schoolId, schoolId]
-      );
+      let parentUpdateSql = `UPDATE leaves SET status = ? WHERE id = ? AND school_id = ?`;
+      const parentUpdateParams = [overallStatus, leaveId, schoolId];
+      if (cleanBranchId) {
+        parentUpdateSql += ` AND branch_id = ?`;
+        parentUpdateParams.push(cleanBranchId);
+      }
+      await pool.query(parentUpdateSql, parentUpdateParams);
     }
 
     return {
@@ -739,7 +801,7 @@ class LeaveModel {
       leaveDateId: Number(leaveDateId),
       date: dateRecord.formatted_date,
       school_id: dateRecord.school_id || schoolId,
-      branch_id: dateRecord.branch_id || branchId,
+      branch_id: DataScope.parseBranchId(dateRecord.branch_id) || DataScope.parseBranchId(dateRecord.applicant_branch_id) || cleanBranchId || null,
       role: Number(dateRecord.role),
       staff_id: Number(dateRecord.staff_id),
       leave_id: Number(dateRecord.leave_id),
@@ -762,36 +824,37 @@ class LeaveModel {
    * with the staff member's used/approved/pending/remaining leave balance.
    */
   static async getLeaveTypes(schoolId, role = null, branchId = null, { staffId = null, activeOnly = false } = {}) {
-    let effectiveBranchId = branchId && branchId !== 'all' ? Number(branchId) : null;
+    const cleanCallerBranch = DataScope.parseBranchId(branchId);
+    let effectiveBranchId = cleanCallerBranch;
 
     if (staffId) {
-      try {
-        if (Number(role) === 2) {
-          const [tRows] = await pool.query(
-            'SELECT branch_id FROM teacher_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
-            [Number(staffId), schoolId, schoolId]
-          );
-          if (tRows && tRows[0]?.branch_id) {
-            effectiveBranchId = Number(tRows[0].branch_id);
-          }
-        } else if (Number(role) === 3) {
-          const [opRows] = await pool.query(
-            'SELECT branch_id FROM operator_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
-            [Number(staffId), schoolId, schoolId]
-          );
-          if (opRows && opRows[0]?.branch_id) {
-            effectiveBranchId = Number(opRows[0].branch_id);
-          }
-        } else if (Number(role) === 1) {
-          const [uRows] = await pool.query(
-            'SELECT branch_id FROM user_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
-            [Number(staffId), schoolId, schoolId]
-          );
-          if (uRows && uRows[0]?.branch_id) {
-            effectiveBranchId = Number(uRows[0].branch_id);
-          }
+      let tableName = null;
+      if (Number(role) === 2) {
+        tableName = 'teacher_master';
+      } else if (Number(role) === 3) {
+        tableName = 'operator_master';
+      } else if (Number(role) === 1) {
+        tableName = 'user_master';
+      }
+
+      if (tableName) {
+        const [staffRows] = await pool.query(
+          `SELECT id, branch_id FROM ${tableName} WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          [Number(staffId), schoolId]
+        );
+        if (!staffRows || staffRows.length === 0) {
+          return [];
         }
-      } catch (_) {}
+        const staffBranchId = DataScope.parseBranchId(staffRows[0].branch_id);
+        if (cleanCallerBranch) {
+          if (!staffBranchId || staffBranchId !== cleanCallerBranch) {
+            return [];
+          }
+          effectiveBranchId = cleanCallerBranch;
+        } else if (staffBranchId) {
+          effectiveBranchId = staffBranchId;
+        }
+      }
     }
 
     let sql = `
@@ -824,8 +887,8 @@ class LeaveModel {
     }
 
     if (effectiveBranchId) {
-      sql += ` AND (lm.branch_id = ? OR lm.branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+      sql += ` AND lm.branch_id = ?`;
+      params.push(effectiveBranchId);
     }
 
     if (role) {
@@ -869,6 +932,7 @@ class LeaveModel {
    */
   static async getStaffByRole(schoolId, role, branchId = null) {
     const uType = Number(role);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     if (uType === 2) {
       // Type 2 = Teacher (teacher_master): show only active (status = 1)
       let sql = `
@@ -885,9 +949,9 @@ class LeaveModel {
         WHERE school_id = ? AND status = 1 AND status != 4 AND status != 2 AND status != 0
       `;
       const params = [schoolId];
-      if (branchId) {
-        sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        params.push(Number(branchId));
+      if (cleanBranchId) {
+        sql += ` AND branch_id = ?`;
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY first_name ASC, id ASC`;
       const [rows] = await pool.query(sql, params);
@@ -908,9 +972,9 @@ class LeaveModel {
         WHERE school_id = ? AND type = 1 AND status = 1 AND status != 4 AND status != 2 AND status != 0
       `;
       const params = [schoolId];
-      if (branchId) {
-        sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        params.push(Number(branchId));
+      if (cleanBranchId) {
+        sql += ` AND branch_id = ?`;
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY first_name ASC, id ASC`;
       const [rows] = await pool.query(sql, params);
@@ -931,9 +995,9 @@ class LeaveModel {
         WHERE u.school_id = ? AND u.status = 1 AND u.status != 4 AND u.status != 2 AND u.status != 0
       `;
       const params = [schoolId];
-      if (branchId) {
-        sql += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
-        params.push(Number(branchId));
+      if (cleanBranchId) {
+        sql += ` AND u.branch_id = ?`;
+        params.push(cleanBranchId);
       }
       sql += ` ORDER BY u.first_name ASC, u.id ASC`;
       const [rows] = await pool.query(sql, params);
@@ -947,6 +1011,7 @@ class LeaveModel {
    * Get Leave Type by ID
    */
   static async getLeaveTypeById(schoolId, id, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `
       SELECT 
         lm.id, 
@@ -971,9 +1036,9 @@ class LeaveModel {
       WHERE lm.id = ? AND lm.school_id = ? AND lm.status != 4 AND lm.status != 0
     `;
     const params = [id, schoolId];
-    if (branchId && branchId !== 'all') {
-      sql += ` AND (lm.branch_id = ? OR lm.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND lm.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     sql += ` LIMIT 1`;
     const [rows] = await pool.query(sql, params);
@@ -984,18 +1049,13 @@ class LeaveModel {
    * Create Leave Type Master (Single or Batch)
    */
   static async createLeaveType(schoolId, data, branchId = null) {
-    let finalBranchId = (data.branch_id && data.branch_id !== 'all')
-      ? Number(data.branch_id)
-      : ((data.branchId && data.branchId !== 'all') ? Number(data.branchId) : ((branchId && branchId !== 'all') ? Number(branchId) : null));
+    let finalBranchId =
+      DataScope.parseBranchId(data.branch_id) ||
+      DataScope.parseBranchId(data.branchId) ||
+      DataScope.parseBranchId(branchId);
 
     if (!finalBranchId) {
-      try {
-        const [mainB] = await pool.query(
-          `SELECT id FROM branch_master WHERE school_id = ? AND (is_main_branch = 1 OR id > 0) ORDER BY is_main_branch DESC, id ASC LIMIT 1`,
-          [schoolId]
-        );
-        if (mainB && mainB.length > 0) finalBranchId = mainB[0].id;
-      } catch (e) {}
+      finalBranchId = await DataScope.getMainBranchId(schoolId);
     }
 
     const checkDuplicate = async (leaveName, roleVal) => {
@@ -1003,7 +1063,7 @@ class LeaveModel {
       let dupSql = `SELECT id FROM leave_master WHERE school_id = ? AND role = ? AND LOWER(TRIM(leave_name)) = LOWER(TRIM(?)) AND status != 4 AND status != 0`;
       const dupParams = [schoolId, Number(roleVal), String(leaveName).trim()];
       if (finalBranchId) {
-        dupSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        dupSql += ` AND branch_id = ?`;
         dupParams.push(finalBranchId);
       }
       dupSql += ` LIMIT 1`;
@@ -1072,17 +1132,32 @@ class LeaveModel {
    * Update Leave Type Master
    */
   static async updateLeaveType(schoolId, id, { role, leave_name, need_document, is_paid, no_leave, sort_order, status, branch_id = null }, branchId = null) {
-    let targetBranchId = (branch_id && branch_id !== 'all')
-      ? Number(branch_id)
-      : ((branchId && branchId !== 'all') ? Number(branchId) : null);
+    const cleanScopeBranch = DataScope.parseBranchId(branchId);
+    const requestedBranch = DataScope.parseBranchId(branch_id);
+
+    let checkSql = `SELECT id, branch_id FROM leave_master WHERE id = ? AND school_id = ? AND status != 4`;
+    const checkParams = [id, schoolId];
+    if (cleanScopeBranch) {
+      checkSql += ` AND branch_id = ?`;
+      checkParams.push(cleanScopeBranch);
+    }
+    const [existingRows] = await pool.query(checkSql + ' LIMIT 1', checkParams);
+    if (!existingRows || existingRows.length === 0) {
+      return false;
+    }
+
+    const canChangeBranch = !cleanScopeBranch && Boolean(requestedBranch);
+    const effectiveBranchId = canChangeBranch
+      ? requestedBranch
+      : (cleanScopeBranch || DataScope.parseBranchId(existingRows[0].branch_id));
 
     // Branch-aware duplicate check on update
     if (leave_name && String(leave_name).trim()) {
       let dupSql = `SELECT id FROM leave_master WHERE school_id = ? AND role = ? AND LOWER(TRIM(leave_name)) = LOWER(TRIM(?)) AND id != ? AND status != 4 AND status != 0`;
       const dupParams = [schoolId, Number(role || 1), String(leave_name).trim(), id];
-      if (targetBranchId) {
-        dupSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        dupParams.push(targetBranchId);
+      if (effectiveBranchId) {
+        dupSql += ` AND branch_id = ?`;
+        dupParams.push(effectiveBranchId);
       }
       dupSql += ` LIMIT 1`;
       const [existing] = await pool.query(dupSql, dupParams);
@@ -1103,16 +1178,16 @@ class LeaveModel {
       Number(sort_order || 1),
       status !== undefined ? Number(status) : 1,
     ];
-    if (targetBranchId) {
+    if (canChangeBranch) {
       sql += `, branch_id = ?`;
-      params.push(targetBranchId);
+      params.push(requestedBranch);
     }
     sql += ` WHERE id = ? AND school_id = ?`;
     params.push(id, schoolId);
 
-    if (branchId && branchId !== 'all') {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanScopeBranch) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
     }
 
     const [result] = await pool.query(sql, params);
@@ -1123,11 +1198,12 @@ class LeaveModel {
    * Delete / Soft Delete Leave Type Master (status = 4)
    */
   static async deleteLeaveType(schoolId, id, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE leave_master SET status = 4 WHERE id = ? AND school_id = ?`;
     const params = [id, schoolId];
-    if (branchId && branchId !== 'all') {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
@@ -1137,34 +1213,44 @@ class LeaveModel {
    * Delete / Soft Delete Applied Leave (status = 4) and clean up B2 document
    */
   static async deleteLeave(schoolId, id, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let selectSql = `SELECT id, document FROM leaves WHERE id = ? AND school_id = ? AND status != 4`;
     const selectParams = [id, schoolId];
-    if (branchId) {
-      selectSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      selectParams.push(Number(branchId));
+    if (cleanBranchId) {
+      selectSql += ` AND branch_id = ?`;
+      selectParams.push(cleanBranchId);
     }
     const [existingRows] = await pool.query(selectSql + ' LIMIT 1', selectParams);
-    const oldDocument = existingRows?.[0]?.document || null;
+    if (!existingRows || existingRows.length === 0) {
+      return false;
+    }
+    const oldDocument = existingRows[0]?.document || null;
 
     let sql = `UPDATE leaves SET status = 4, document = NULL WHERE id = ? AND school_id = ?`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [delResult] = await pool.query(sql, params);
-    await pool.query(
-      `UPDATE leaves_date SET status = 4 WHERE staff_leave_id = ? AND school_id = ?`,
-      [id, schoolId]
-    );
 
-    if (delResult.affectedRows > 0 && oldDocument) {
-      await hardDeleteFile(oldDocument, { schoolId: Number(schoolId) }).catch((err) =>
-        console.error('[LeaveModel.deleteLeave] Error deleting B2 leave document:', err.message)
-      );
+    if (delResult.affectedRows > 0) {
+      let dateDelSql = `UPDATE leaves_date SET status = 4 WHERE staff_leave_id = ? AND school_id = ?`;
+      const dateDelParams = [id, schoolId];
+      if (cleanBranchId) {
+        dateDelSql += ` AND branch_id = ?`;
+        dateDelParams.push(cleanBranchId);
+      }
+      await pool.query(dateDelSql, dateDelParams);
+
+      if (oldDocument) {
+        await hardDeleteFile(oldDocument, { schoolId: Number(schoolId) }).catch((err) =>
+          console.error('[LeaveModel.deleteLeave] Error deleting B2 leave document:', err.message)
+        );
+      }
     }
 
-    return true;
+    return delResult.affectedRows > 0;
   }
 }
 

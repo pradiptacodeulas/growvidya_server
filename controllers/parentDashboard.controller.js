@@ -134,7 +134,7 @@ class ParentDashboardController {
           dayNum,
         ];
         if (childBranchId) {
-          routineSql += ` AND (r.branch_id = ? OR r.branch_id IS NULL)`;
+          routineSql += ` AND r.branch_id = ?`;
           routineParams.push(Number(childBranchId));
         }
         routineSql += ` ORDER BY pm.start_time ASC, r.id ASC`;
@@ -145,26 +145,28 @@ class ParentDashboardController {
         console.error('Error fetching child todayClasses:', err.message);
       }
 
-      // 7. Recent Notices & Announcements (Filtered for Parent & Active Child)
+      // 7. Recent Notices & Announcements (Filtered for Parent & Active Child; guarded when childBranchId is missing)
       let notices = [];
       let events = [];
       let holidays = [];
-      try {
-        const allNotices = await AnnouncementModel.getAllNotices(schoolId, childBranchId, true);
-        notices = (allNotices || []).filter((n) =>
-          isNoticeVisibleToParent(n, {
-            parentId,
-            parentIds: parentIdsInSchool,
-            classId: studentClass,
-            sectionId: studentSection,
-          })
-        );
-        const allEvents = await AnnouncementModel.getAllEvents(schoolId, childBranchId);
-        events = (allEvents || []).filter((e) => Number(e.status ?? 1) === 1);
-        const allHolidays = await AnnouncementModel.getAllHolidays(schoolId, childBranchId);
-        holidays = (allHolidays || []).filter((h) => Number(h.status ?? 1) === 1);
-      } catch (err) {
-        console.error('Error fetching announcements:', err.message);
+      if (childBranchId) {
+        try {
+          const allNotices = await AnnouncementModel.getAllNotices(schoolId, childBranchId, true);
+          notices = (allNotices || []).filter((n) =>
+            isNoticeVisibleToParent(n, {
+              parentId,
+              parentIds: parentIdsInSchool,
+              classId: studentClass,
+              sectionId: studentSection,
+            })
+          );
+          const allEvents = await AnnouncementModel.getAllEvents(schoolId, childBranchId);
+          events = (allEvents || []).filter((e) => Number(e.status ?? 1) === 1);
+          const allHolidays = await AnnouncementModel.getAllHolidays(schoolId, childBranchId);
+          holidays = (allHolidays || []).filter((h) => Number(h.status ?? 1) === 1);
+        } catch (err) {
+          console.error('Error fetching announcements:', err.message);
+        }
       }
 
       const parentSummary = ParentAuthController._buildProfileSummary(parent, parent.email, {

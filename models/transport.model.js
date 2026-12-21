@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const { hardDeleteFile } = require('../utils/file.util');
+const DataScope = require('../utils/dataScope.util');
 
 /**
  * Normalizes input status for database storage.
@@ -72,9 +73,10 @@ class TransportModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND r.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     const parsedStatus = parseStatusForFilter(status);
@@ -119,9 +121,10 @@ class TransportModel {
        LEFT JOIN bus_master b ON (r.bus_id = b.id AND b.status != 4 AND b.status != 0)
        WHERE r.id = ? AND r.school_id = ? AND r.status != 4 AND r.status != 0`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (r.branch_id = ? OR r.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND r.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     if (!rows || rows.length === 0) return null;
@@ -260,13 +263,71 @@ class TransportModel {
 
   static async createRoute(schoolId, { branch_id = null, transport_route, bus_id, bus, driver_id, driver, helpers, helper, fare, sort_order, status }) {
     const selectedBusId = bus_id || bus;
-    let resolvedBranchId = branch_id ? Number(branch_id) : null;
-    if (!resolvedBranchId && selectedBusId) {
-      try {
-        const [bRow] = await pool.query('SELECT branch_id FROM bus_master WHERE id = ? AND school_id = ? LIMIT 1', [Number(selectedBusId), schoolId]);
-        if (bRow.length && bRow[0].branch_id) resolvedBranchId = bRow[0].branch_id;
-      } catch (e) {}
+    const selectedDriverId = driver_id || driver;
+    const helperList = helpers || helper || [];
+    const helperArr = Array.from(
+      new Set(
+        (Array.isArray(helperList) ? helperList : [helperList])
+          .map((h) => Number(h))
+          .filter((h) => Number.isInteger(h) && h > 0)
+      )
+    );
+    const callerBranchId = DataScope.parseBranchId(branch_id);
+    let resolvedBranchId = callerBranchId;
+
+    // Validate selected bus belongs to school (and branch when scoped)
+    if (selectedBusId) {
+      let busSql = 'SELECT id, branch_id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+      const busParams = [Number(selectedBusId), schoolId];
+      if (callerBranchId) {
+        busSql += ' AND branch_id = ?';
+        busParams.push(callerBranchId);
+      }
+      busSql += ' LIMIT 1';
+      const [bRow] = await pool.query(busSql, busParams);
+      if (!bRow || bRow.length === 0) {
+        const err = new Error('Selected vehicle was not found in your branch or school.');
+        err.statusCode = callerBranchId ? 403 : 404;
+        throw err;
+      }
+      if (!resolvedBranchId && bRow[0].branch_id) {
+        resolvedBranchId = DataScope.parseBranchId(bRow[0].branch_id);
+      }
     }
+
+    // Validate selected driver belongs to school & branch
+    if (selectedDriverId) {
+      let drvSql = 'SELECT id, branch_id FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4 AND status != 0';
+      const drvParams = [Number(selectedDriverId), schoolId];
+      if (resolvedBranchId) {
+        drvSql += ' AND branch_id = ?';
+        drvParams.push(resolvedBranchId);
+      }
+      drvSql += ' LIMIT 1';
+      const [dRow] = await pool.query(drvSql, drvParams);
+      if (!dRow || dRow.length === 0) {
+        const err = new Error('Selected driver was not found in your branch or school.');
+        err.statusCode = resolvedBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+
+    // Validate selected helpers belong to school & branch
+    if (helperArr.length > 0) {
+      let hlpSql = 'SELECT id FROM operator_master WHERE id IN (?) AND school_id = ? AND type = 2 AND status != 4 AND status != 0';
+      const hlpParams = [helperArr, schoolId];
+      if (resolvedBranchId) {
+        hlpSql += ' AND branch_id = ?';
+        hlpParams.push(resolvedBranchId);
+      }
+      const [hRows] = await pool.query(hlpSql, hlpParams);
+      if (!hRows || hRows.length !== helperArr.length) {
+        const err = new Error('One or more selected helpers were not found in your branch or school.');
+        err.statusCode = resolvedBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+
     const normalizedStatus = normalizeStatusForSave(status, 1);
     const [res] = await pool.query(
       `INSERT INTO trans_route_master (school_id, branch_id, transport_route, bus_id, fare, sort_order, status)
@@ -284,10 +345,6 @@ class TransportModel {
     const routeId = res.insertId;
 
     if (selectedBusId) {
-      const selectedDriverId = driver_id || driver;
-      const helperList = helpers || helper || [];
-      const helperArr = Array.isArray(helperList) ? helperList : [helperList].filter(Boolean);
-
       await pool.query(
         `DELETE FROM bus_to_operator WHERE bus_id = ? AND school_id = ?`,
         [Number(selectedBusId), schoolId]
@@ -299,12 +356,10 @@ class TransportModel {
         );
       }
       for (const hid of helperArr) {
-        if (hid) {
-          await pool.query(
-            `INSERT INTO bus_to_operator (school_id, branch_id, bus_id, operator_id, status) VALUES (?, ?, ?, ?, 1)`,
-            [schoolId, resolvedBranchId, Number(selectedBusId), Number(hid)]
-          );
-        }
+        await pool.query(
+          `INSERT INTO bus_to_operator (school_id, branch_id, bus_id, operator_id, status) VALUES (?, ?, ?, ?, 1)`,
+          [schoolId, resolvedBranchId, Number(selectedBusId), Number(hid)]
+        );
       }
     }
     return routeId;
@@ -312,18 +367,80 @@ class TransportModel {
 
   static async updateRoute(schoolId, id, { transport_route, bus_id, bus, driver_id, driver, helpers, helper, fare, sort_order, status, branch_id }, branchId = null) {
     const selectedBusId = bus_id || bus;
+    const selectedDriverId = driver_id || driver;
+    const helperList = helpers || helper || [];
+    const helperArr = Array.from(
+      new Set(
+        (Array.isArray(helperList) ? helperList : [helperList])
+          .map((h) => Number(h))
+          .filter((h) => Number.isInteger(h) && h > 0)
+      )
+    );
     const normalizedStatus = normalizeStatusForSave(status, 1);
+    const callerBranchId = DataScope.parseBranchId(branchId);
 
-    let oldBusId = null;
-    try {
-      const [existingRoute] = await pool.query(
-        'SELECT bus_id FROM trans_route_master WHERE id = ? AND school_id = ? LIMIT 1',
-        [id, schoolId]
-      );
-      if (existingRoute && existingRoute.length > 0) {
-        oldBusId = existingRoute[0].bus_id;
+    // 1. Verify existing route belongs to school (and branch when scoped)
+    let existSql = 'SELECT id, bus_id, branch_id FROM trans_route_master WHERE id = ? AND school_id = ? AND status != 4';
+    const existParams = [id, schoolId];
+    if (callerBranchId) {
+      existSql += ' AND branch_id = ?';
+      existParams.push(callerBranchId);
+    }
+    existSql += ' LIMIT 1';
+    const [existingRoute] = await pool.query(existSql, existParams);
+    if (!existingRoute || existingRoute.length === 0) {
+      return false;
+    }
+    const oldBusId = existingRoute[0].bus_id;
+    const targetRouteBranchId = callerBranchId
+      || DataScope.parseBranchId(branch_id)
+      || DataScope.parseBranchId(existingRoute[0].branch_id);
+
+    // 2. Validate selected bus, driver, and helpers belong to (schoolId, targetRouteBranchId)
+    if (selectedBusId) {
+      let busSql = 'SELECT id, branch_id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+      const busParams = [Number(selectedBusId), schoolId];
+      if (targetRouteBranchId) {
+        busSql += ' AND branch_id = ?';
+        busParams.push(targetRouteBranchId);
       }
-    } catch (e) {}
+      busSql += ' LIMIT 1';
+      const [bRow] = await pool.query(busSql, busParams);
+      if (!bRow || bRow.length === 0) {
+        const err = new Error('Selected vehicle was not found in your branch or school.');
+        err.statusCode = targetRouteBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+    if (selectedDriverId) {
+      let drvSql = 'SELECT id FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4 AND status != 0';
+      const drvParams = [Number(selectedDriverId), schoolId];
+      if (targetRouteBranchId) {
+        drvSql += ' AND branch_id = ?';
+        drvParams.push(targetRouteBranchId);
+      }
+      drvSql += ' LIMIT 1';
+      const [dRow] = await pool.query(drvSql, drvParams);
+      if (!dRow || dRow.length === 0) {
+        const err = new Error('Selected driver was not found in your branch or school.');
+        err.statusCode = targetRouteBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+    if (helperArr.length > 0) {
+      let hlpSql = 'SELECT id FROM operator_master WHERE id IN (?) AND school_id = ? AND type = 2 AND status != 4 AND status != 0';
+      const hlpParams = [helperArr, schoolId];
+      if (targetRouteBranchId) {
+        hlpSql += ' AND branch_id = ?';
+        hlpParams.push(targetRouteBranchId);
+      }
+      const [hRows] = await pool.query(hlpSql, hlpParams);
+      if (!hRows || hRows.length !== helperArr.length) {
+        const err = new Error('One or more selected helpers were not found in your branch or school.');
+        err.statusCode = targetRouteBranchId ? 403 : 404;
+        throw err;
+      }
+    }
 
     let sql = `UPDATE trans_route_master 
        SET transport_route = ?, bus_id = ?, fare = ?, sort_order = ?, status = ?`;
@@ -334,20 +451,22 @@ class TransportModel {
       Number(sort_order || 1),
       normalizedStatus,
     ];
-    if (branch_id !== undefined) {
+    if (!callerBranchId && branch_id !== undefined) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
     sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, schoolId);
 
-    const effectiveBranchId = branchId || (branch_id !== undefined ? branch_id : null);
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
     }
 
-    await pool.query(sql, params);
+    const [updateResult] = await pool.query(sql, params);
+    if (!updateResult || Number(updateResult.affectedRows || 0) === 0) {
+      return false;
+    }
 
     if (oldBusId && (!selectedBusId || Number(oldBusId) !== Number(selectedBusId))) {
       await pool.query(
@@ -357,23 +476,6 @@ class TransportModel {
     }
 
     if (selectedBusId) {
-      let routeBranchId = effectiveBranchId ? Number(effectiveBranchId) : null;
-      if (!routeBranchId) {
-        try {
-          const [rRow] = await pool.query('SELECT branch_id FROM trans_route_master WHERE id = ? AND school_id = ? LIMIT 1', [id, schoolId]);
-          if (rRow.length && rRow[0].branch_id) routeBranchId = rRow[0].branch_id;
-        } catch (e) {}
-      }
-      if (!routeBranchId) {
-        try {
-          const [bRow] = await pool.query('SELECT branch_id FROM bus_master WHERE id = ? AND school_id = ? LIMIT 1', [Number(selectedBusId), schoolId]);
-          if (bRow.length && bRow[0].branch_id) routeBranchId = bRow[0].branch_id;
-        } catch (e) {}
-      }
-      const selectedDriverId = driver_id || driver;
-      const helperList = helpers || helper || [];
-      const helperArr = Array.isArray(helperList) ? helperList : [helperList].filter(Boolean);
-
       await pool.query(
         `DELETE FROM bus_to_operator WHERE bus_id = ? AND school_id = ?`,
         [Number(selectedBusId), schoolId]
@@ -381,40 +483,44 @@ class TransportModel {
       if (selectedDriverId) {
         await pool.query(
           `INSERT INTO bus_to_operator (school_id, branch_id, bus_id, operator_id, status) VALUES (?, ?, ?, ?, 1)`,
-          [schoolId, routeBranchId, Number(selectedBusId), Number(selectedDriverId)]
+          [schoolId, targetRouteBranchId, Number(selectedBusId), Number(selectedDriverId)]
         );
       }
       for (const hid of helperArr) {
-        if (hid) {
-          await pool.query(
-            `INSERT INTO bus_to_operator (school_id, branch_id, bus_id, operator_id, status) VALUES (?, ?, ?, ?, 1)`,
-            [schoolId, routeBranchId, Number(selectedBusId), Number(hid)]
-          );
-        }
+        await pool.query(
+          `INSERT INTO bus_to_operator (school_id, branch_id, bus_id, operator_id, status) VALUES (?, ?, ?, ?, 1)`,
+          [schoolId, targetRouteBranchId, Number(selectedBusId), Number(hid)]
+        );
       }
     }
     return true;
   }
 
   static async deleteRoute(schoolId, id, branchId = null) {
-    let oldBusId = null;
-    try {
-      const [existingRoute] = await pool.query(
-        'SELECT bus_id FROM trans_route_master WHERE id = ? AND school_id = ? LIMIT 1',
-        [id, schoolId]
-      );
-      if (existingRoute && existingRoute.length > 0) {
-        oldBusId = existingRoute[0].bus_id;
-      }
-    } catch (e) {}
-
-    let sql = `UPDATE trans_route_master SET status = 4 WHERE id = ? AND school_id = ?`;
-    const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let existSql = 'SELECT id, bus_id FROM trans_route_master WHERE id = ? AND school_id = ? AND status != 4';
+    const existParams = [id, schoolId];
+    if (cleanBranchId) {
+      existSql += ' AND branch_id = ?';
+      existParams.push(cleanBranchId);
     }
-    await pool.query(sql, params);
+    existSql += ' LIMIT 1';
+    const [existingRoute] = await pool.query(existSql, existParams);
+    if (!existingRoute || existingRoute.length === 0) {
+      return false;
+    }
+    const oldBusId = existingRoute[0].bus_id;
+
+    let sql = `UPDATE trans_route_master SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
+    const params = [id, schoolId];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    const [result] = await pool.query(sql, params);
+    if (!result || Number(result.affectedRows || 0) === 0) {
+      return false;
+    }
 
     if (oldBusId) {
       const [otherRoutes] = await pool.query(
@@ -460,9 +566,10 @@ class TransportModel {
     `;
     const params = [schoolId, schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND b.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     const parsedStatus = parseStatusForFilter(status);
@@ -505,9 +612,10 @@ class TransportModel {
        LEFT JOIN operator_master op ON (bo.operator_id = op.id AND op.type = 1 AND op.status != 4 AND op.status != 0)
        WHERE b.id = ? AND b.school_id = ? AND b.status != 4 AND b.status != 0`;
     const params = [schoolId, id, schoolId];
-    if (branchId) {
-      sql += ` AND (b.branch_id = ? OR b.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND b.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     sql += ` GROUP BY b.id, b.school_id, b.branch_id, b.name, b.number_plate, b.seat, b.color, b.image, b.status`;
 
@@ -536,7 +644,22 @@ class TransportModel {
   }
 
   static async createVehicle(schoolId, { branch_id = null, name, number_plate, seat, color, driver_id, status, image = null }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
+    if (driver_id) {
+      let drvSql = 'SELECT id FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4 AND status != 0';
+      const drvParams = [Number(driver_id), schoolId];
+      if (resolvedBranchId) {
+        drvSql += ' AND branch_id = ?';
+        drvParams.push(resolvedBranchId);
+      }
+      const [dRows] = await pool.query(drvSql, drvParams);
+      if (!dRows || dRows.length === 0) {
+        const err = new Error('Selected driver was not found in your branch or school.');
+        err.statusCode = resolvedBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+
     const normalizedStatus = normalizeStatusForSave(status, 1);
     const [res] = await pool.query(
       `INSERT INTO bus_master (school_id, branch_id, name, number_plate, seat, color, image, status)
@@ -566,16 +689,37 @@ class TransportModel {
 
   static async updateVehicle(schoolId, id, { name, number_plate, seat, color, driver_id, status, branch_id, image }, branchId = null) {
     const normalizedStatus = normalizeStatusForSave(status, 1);
+    const callerBranchId = DataScope.parseBranchId(branchId);
 
-    if (image !== undefined) {
-      try {
-        const [oldRows] = await pool.query('SELECT image FROM bus_master WHERE id = ? AND school_id = ? LIMIT 1', [id, schoolId]);
-        const oldImage = oldRows[0]?.image;
-        if (oldImage && oldImage !== image) {
-          await hardDeleteFile(oldImage, { schoolId });
-        }
-      } catch (e) {
-        console.error('Error removing old bus image on update:', e);
+    // 1. Verify ownership FIRST before deleting files or modifying relations
+    let existSql = 'SELECT id, image, branch_id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4';
+    const existParams = [id, schoolId];
+    if (callerBranchId) {
+      existSql += ' AND branch_id = ?';
+      existParams.push(callerBranchId);
+    }
+    existSql += ' LIMIT 1';
+    const [oldRows] = await pool.query(existSql, existParams);
+    if (!oldRows || oldRows.length === 0) {
+      return false;
+    }
+    const oldImage = oldRows[0].image;
+    const busBranchId = callerBranchId
+      || DataScope.parseBranchId(branch_id)
+      || DataScope.parseBranchId(oldRows[0].branch_id);
+
+    if (driver_id) {
+      let drvSql = 'SELECT id FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4 AND status != 0';
+      const drvParams = [Number(driver_id), schoolId];
+      if (busBranchId) {
+        drvSql += ' AND branch_id = ?';
+        drvParams.push(busBranchId);
+      }
+      const [dRows] = await pool.query(drvSql, drvParams);
+      if (!dRows || dRows.length === 0) {
+        const err = new Error('Selected driver was not found in your branch or school.');
+        err.statusCode = busBranchId ? 403 : 404;
+        throw err;
       }
     }
 
@@ -592,30 +736,32 @@ class TransportModel {
       sql += `, image = ?`;
       params.push(image || null);
     }
-    if (branch_id !== undefined) {
+    if (!callerBranchId && branch_id !== undefined) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
     sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, schoolId);
 
-    const effectiveBranchId = branchId || (branch_id !== undefined ? branch_id : null);
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
     }
 
-    await pool.query(sql, params);
+    const [updateResult] = await pool.query(sql, params);
+    if (!updateResult || Number(updateResult.affectedRows || 0) === 0) {
+      return false;
+    }
 
-    let busBranchId = effectiveBranchId ? Number(effectiveBranchId) : null;
-    if (!busBranchId) {
+    // 2. Only AFTER verified DB update, delete replaced B2 file & update driver mapping
+    if (image !== undefined && oldImage && oldImage !== image) {
       try {
-        const [bRow] = await pool.query('SELECT branch_id FROM bus_master WHERE id = ? AND school_id = ? LIMIT 1', [id, schoolId]);
-        if (bRow.length && bRow[0].branch_id) busBranchId = bRow[0].branch_id;
-      } catch (e) {}
+        await hardDeleteFile(oldImage, { schoolId, branchId: oldRows[0].branch_id || busBranchId });
+      } catch (e) {
+        console.error('Error removing old bus image on update:', e);
+      }
     }
 
-    // Update driver association
     await pool.query(
       `DELETE FROM bus_to_operator WHERE bus_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -631,24 +777,41 @@ class TransportModel {
   }
 
   static async deleteVehicle(schoolId, id, branchId = null) {
-    try {
-      const [oldRows] = await pool.query('SELECT image FROM bus_master WHERE id = ? AND school_id = ? LIMIT 1', [id, schoolId]);
-      if (oldRows[0]?.image) {
-        await hardDeleteFile(oldRows[0].image, { schoolId });
-      }
-    } catch (e) {
-      console.error('Error removing bus image on delete:', e);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
+    // 1. Verify ownership FIRST
+    let existSql = 'SELECT id, image, branch_id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4';
+    const existParams = [id, schoolId];
+    if (cleanBranchId) {
+      existSql += ' AND branch_id = ?';
+      existParams.push(cleanBranchId);
+    }
+    existSql += ' LIMIT 1';
+    const [oldRows] = await pool.query(existSql, existParams);
+    if (!oldRows || oldRows.length === 0) {
+      return false;
     }
 
-    let sql = `UPDATE bus_master SET status = 4, image = NULL WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE bus_master SET status = 4, image = NULL WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
+    const [result] = await pool.query(sql, params);
+    if (!result || Number(result.affectedRows || 0) === 0) {
+      return false;
+    }
 
-    // Also soft-delete operator mapping
+    // 2. ONLY AFTER soft-delete succeeds, delete B2 file and soft-delete operator mapping
+    if (oldRows[0]?.image) {
+      try {
+        await hardDeleteFile(oldRows[0].image, { schoolId, branchId: oldRows[0].branch_id || cleanBranchId });
+      } catch (e) {
+        console.error('Error removing bus image on delete:', e);
+      }
+    }
+
     await pool.query(
       `UPDATE bus_to_operator SET status = 4 WHERE bus_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -692,9 +855,10 @@ class TransportModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      sql += ` AND (op.branch_id = ? OR op.branch_id IS NULL OR b.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND op.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     const parsedStatus = parseStatusForFilter(status);
@@ -740,9 +904,10 @@ class TransportModel {
        LEFT JOIN branch_master bm ON op.branch_id = bm.id
        WHERE op.id = ? AND op.school_id = ? AND op.type = 1 AND op.status != 4 AND op.status != 0`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (op.branch_id = ? OR op.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND op.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows && rows.length > 0 ? rows[0] : null;
@@ -816,7 +981,7 @@ class TransportModel {
     const resolvedIdProofType = id_proof_type ? String(id_proof_type).trim() : null;
     const resolvedIdProofNumber = id_proof_number ? String(id_proof_number).trim() : null;
     const resolvedIdProofDoc = id_proof_doc || null;
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const normalizedStatus = normalizeStatusForSave(status, 1);
     const [res] = await pool.query(
       `INSERT INTO operator_master (
@@ -860,30 +1025,39 @@ class TransportModel {
     remove_id_proof_doc,
     picture,
     status
-  }) {
+  }, currentBranchId = null) {
     const cleanEmail = email && String(email).trim() ? String(email).trim() : null;
     const cleanPhone = phone ? String(phone).trim() : '';
     const cleanLicense = (license_number || lisence_number || '').trim() || null;
-    const resolvedBranchId = branch_id !== undefined ? (branch_id ? Number(branch_id) : null) : null;
+    const callerBranchId = DataScope.parseBranchId(currentBranchId);
+    const resolvedBranchId = !callerBranchId && branch_id !== undefined ? DataScope.parseBranchId(branch_id) : null;
     const normalizedStatus = normalizeStatusForSave(status, 1);
 
-    // Fetch existing driver to handle file replacement/deletion
-    const [existing] = await pool.query(
-      `SELECT lisence_doc, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 1`,
-      [id, schoolId]
-    );
-    const currentDoc = existing?.[0] || {};
+    // 1. Verify driver ownership FIRST before touching any B2 files
+    let existSql = `SELECT id, branch_id, lisence_doc, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4`;
+    const existParams = [id, schoolId];
+    if (callerBranchId) {
+      existSql += ` AND branch_id = ?`;
+      existParams.push(callerBranchId);
+    }
+    existSql += ` LIMIT 1`;
+    const [existing] = await pool.query(existSql, existParams);
+    if (!existing || existing.length === 0) {
+      return false;
+    }
+    const currentDoc = existing[0];
+    const filesToDelete = [];
 
     let finalLicenseDoc = currentDoc.lisence_doc || null;
     const newLicenseDoc = license_doc !== undefined ? license_doc : lisence_doc;
     if (newLicenseDoc) {
       if (currentDoc.lisence_doc && currentDoc.lisence_doc !== newLicenseDoc) {
-        await hardDeleteFile(currentDoc.lisence_doc, { schoolId });
+        filesToDelete.push(currentDoc.lisence_doc);
       }
       finalLicenseDoc = newLicenseDoc;
     } else if (remove_license_doc === true || remove_license_doc === 'true') {
       if (currentDoc.lisence_doc) {
-        await hardDeleteFile(currentDoc.lisence_doc, { schoolId });
+        filesToDelete.push(currentDoc.lisence_doc);
       }
       finalLicenseDoc = null;
     }
@@ -891,18 +1065,18 @@ class TransportModel {
     let finalIdProofDoc = currentDoc.id_proof_doc || null;
     if (id_proof_doc) {
       if (currentDoc.id_proof_doc && currentDoc.id_proof_doc !== id_proof_doc) {
-        await hardDeleteFile(currentDoc.id_proof_doc, { schoolId });
+        filesToDelete.push(currentDoc.id_proof_doc);
       }
       finalIdProofDoc = id_proof_doc;
     } else if (remove_id_proof_doc === true || remove_id_proof_doc === 'true') {
       if (currentDoc.id_proof_doc) {
-        await hardDeleteFile(currentDoc.id_proof_doc, { schoolId });
+        filesToDelete.push(currentDoc.id_proof_doc);
       }
       finalIdProofDoc = null;
     }
 
     if (picture && currentDoc.picture && currentDoc.picture !== picture) {
-      await hardDeleteFile(currentDoc.picture, { schoolId });
+      filesToDelete.push(currentDoc.picture);
     }
 
     const resolvedIdProofType = id_proof_type !== undefined ? (id_proof_type ? String(id_proof_type).trim() : null) : undefined;
@@ -911,7 +1085,7 @@ class TransportModel {
     let updateSql = `UPDATE operator_master 
        SET first_name = ?, last_name = ?, email = ?, phone = ?, lisence_number = ?, 
            lisence_doc = ?, id_proof_doc = ?,
-           picture = IFNULL(NULLIF(?, ''), picture), status = ?, branch_id = COALESCE(?, branch_id)`;
+           picture = IFNULL(NULLIF(?, ''), picture), status = ?`;
     const updateParams = [
       first_name.trim(),
       last_name ? last_name.trim() : '',
@@ -922,9 +1096,12 @@ class TransportModel {
       finalIdProofDoc,
       picture || '',
       normalizedStatus,
-      resolvedBranchId,
     ];
 
+    if (!callerBranchId && resolvedBranchId !== null) {
+      updateSql += `, branch_id = ?`;
+      updateParams.push(resolvedBranchId);
+    }
     if (resolvedIdProofType !== undefined) {
       updateSql += `, id_proof_type = ?`;
       updateParams.push(resolvedIdProofType);
@@ -936,31 +1113,57 @@ class TransportModel {
 
     updateSql += ` WHERE id = ? AND school_id = ? AND type = 1 AND status != 4`;
     updateParams.push(id, schoolId);
+    if (callerBranchId) {
+      updateSql += ` AND branch_id = ?`;
+      updateParams.push(callerBranchId);
+    }
 
-    await pool.query(updateSql, updateParams);
+    const [updateResult] = await pool.query(updateSql, updateParams);
+    if (!updateResult || Number(updateResult.affectedRows || 0) === 0) {
+      return false;
+    }
+
+    // 2. Delete replaced B2 files ONLY AFTER update succeeds
+    const fileBranchId = currentDoc.branch_id || callerBranchId || resolvedBranchId;
+    for (const filePath of filesToDelete) {
+      await hardDeleteFile(filePath, { schoolId, branchId: fileBranchId }).catch(() => {});
+    }
     return true;
   }
 
   static async deleteDriver(schoolId, id, branchId = null) {
-    const [existing] = await pool.query(
-      `SELECT lisence_doc, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 1`,
-      [id, schoolId]
-    );
-    if (existing && existing.length > 0) {
-      if (existing[0].lisence_doc) await hardDeleteFile(existing[0].lisence_doc, { schoolId });
-      if (existing[0].id_proof_doc) await hardDeleteFile(existing[0].id_proof_doc, { schoolId });
-      if (existing[0].picture) await hardDeleteFile(existing[0].picture, { schoolId });
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
+    // 1. Verify ownership FIRST
+    let existSql = `SELECT id, branch_id, lisence_doc, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 1 AND status != 4`;
+    const existParams = [id, schoolId];
+    if (cleanBranchId) {
+      existSql += ` AND branch_id = ?`;
+      existParams.push(cleanBranchId);
+    }
+    existSql += ` LIMIT 1`;
+    const [existing] = await pool.query(existSql, existParams);
+    if (!existing || existing.length === 0) {
+      return false;
     }
 
-    let sql = `UPDATE operator_master SET status = 4, lisence_doc = NULL, id_proof_doc = NULL WHERE id = ? AND school_id = ? AND type = 1`;
+    let sql = `UPDATE operator_master SET status = 4, lisence_doc = NULL, id_proof_doc = NULL WHERE id = ? AND school_id = ? AND type = 1 AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
+    const [result] = await pool.query(sql, params);
+    if (!result || Number(result.affectedRows || 0) === 0) {
+      return false;
+    }
 
-    // Also soft-delete operator mapping
+    // 2. ONLY AFTER soft-delete succeeds, delete B2 files and operator mapping
+    const fileBranchId = existing[0].branch_id || cleanBranchId;
+    if (existing[0].lisence_doc) await hardDeleteFile(existing[0].lisence_doc, { schoolId, branchId: fileBranchId }).catch(() => {});
+    if (existing[0].id_proof_doc) await hardDeleteFile(existing[0].id_proof_doc, { schoolId, branchId: fileBranchId }).catch(() => {});
+    if (existing[0].picture) await hardDeleteFile(existing[0].picture, { schoolId, branchId: fileBranchId }).catch(() => {});
+
     await pool.query(
       `UPDATE bus_to_operator SET status = 4 WHERE operator_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -1003,9 +1206,10 @@ class TransportModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      sql += ` AND (op.branch_id = ? OR op.branch_id IS NULL OR b.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND op.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     const parsedStatus = parseStatusForFilter(status);
@@ -1050,9 +1254,10 @@ class TransportModel {
        LEFT JOIN branch_master bm ON op.branch_id = bm.id
        WHERE op.id = ? AND op.school_id = ? AND op.type = 2 AND op.status != 4 AND op.status != 0`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (op.branch_id = ? OR op.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND op.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows && rows.length > 0 ? rows[0] : null;
@@ -1109,7 +1314,7 @@ class TransportModel {
     const resolvedIdProofType = id_proof_type ? String(id_proof_type).trim() : null;
     const resolvedIdProofNumber = id_proof_number ? String(id_proof_number).trim() : null;
     const resolvedIdProofDoc = id_proof_doc || null;
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const normalizedStatus = normalizeStatusForSave(status, 1);
     const [res] = await pool.query(
       `INSERT INTO operator_master (
@@ -1149,34 +1354,43 @@ class TransportModel {
     remove_id_proof_doc,
     picture,
     status
-  }) {
+  }, currentBranchId = null) {
     const cleanEmail = email && String(email).trim() ? String(email).trim() : null;
     const cleanPhone = phone ? String(phone).trim() : '';
     const cleanLicense = (license_number || lisence_number || '').trim() || null;
+    const callerBranchId = DataScope.parseBranchId(currentBranchId);
     const normalizedStatus = normalizeStatusForSave(status, 1);
 
-    // Fetch existing helper to handle file replacement/deletion
-    const [existing] = await pool.query(
-      `SELECT id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 2`,
-      [id, schoolId]
-    );
-    const currentDoc = existing?.[0] || {};
+    // 1. Verify helper ownership FIRST before touching any B2 files
+    let existSql = `SELECT id, branch_id, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 2 AND status != 4`;
+    const existParams = [id, schoolId];
+    if (callerBranchId) {
+      existSql += ` AND branch_id = ?`;
+      existParams.push(callerBranchId);
+    }
+    existSql += ` LIMIT 1`;
+    const [existing] = await pool.query(existSql, existParams);
+    if (!existing || existing.length === 0) {
+      return false;
+    }
+    const currentDoc = existing[0];
+    const filesToDelete = [];
 
     let finalIdProofDoc = currentDoc.id_proof_doc || null;
     if (id_proof_doc) {
       if (currentDoc.id_proof_doc && currentDoc.id_proof_doc !== id_proof_doc) {
-        await hardDeleteFile(currentDoc.id_proof_doc, { schoolId });
+        filesToDelete.push(currentDoc.id_proof_doc);
       }
       finalIdProofDoc = id_proof_doc;
     } else if (remove_id_proof_doc === true || remove_id_proof_doc === 'true') {
       if (currentDoc.id_proof_doc) {
-        await hardDeleteFile(currentDoc.id_proof_doc, { schoolId });
+        filesToDelete.push(currentDoc.id_proof_doc);
       }
       finalIdProofDoc = null;
     }
 
     if (picture && currentDoc.picture && currentDoc.picture !== picture) {
-      await hardDeleteFile(currentDoc.picture, { schoolId });
+      filesToDelete.push(currentDoc.picture);
     }
 
     const resolvedIdProofType = id_proof_type !== undefined ? (id_proof_type ? String(id_proof_type).trim() : null) : undefined;
@@ -1205,36 +1419,62 @@ class TransportModel {
       sql += `, id_proof_number = ?`;
       params.push(resolvedIdProofNumber);
     }
-    if (branch_id !== undefined) {
+    if (!callerBranchId && branch_id !== undefined) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
     sql += ` WHERE id = ? AND school_id = ? AND type = 2 AND status != 4`;
     params.push(id, schoolId);
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
+    }
 
-    await pool.query(sql, params);
+    const [updateResult] = await pool.query(sql, params);
+    if (!updateResult || Number(updateResult.affectedRows || 0) === 0) {
+      return false;
+    }
+
+    // 2. Delete replaced B2 files ONLY AFTER update succeeds
+    const fileBranchId = currentDoc.branch_id || callerBranchId;
+    for (const filePath of filesToDelete) {
+      await hardDeleteFile(filePath, { schoolId, branchId: fileBranchId }).catch(() => {});
+    }
     return true;
   }
 
   static async deleteHelper(schoolId, id, branchId = null) {
-    const [existing] = await pool.query(
-      `SELECT id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 2`,
-      [id, schoolId]
-    );
-    if (existing && existing.length > 0) {
-      if (existing[0].id_proof_doc) await hardDeleteFile(existing[0].id_proof_doc, { schoolId });
-      if (existing[0].picture) await hardDeleteFile(existing[0].picture, { schoolId });
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
+    // 1. Verify ownership FIRST
+    let existSql = `SELECT id, branch_id, id_proof_doc, picture FROM operator_master WHERE id = ? AND school_id = ? AND type = 2 AND status != 4`;
+    const existParams = [id, schoolId];
+    if (cleanBranchId) {
+      existSql += ` AND branch_id = ?`;
+      existParams.push(cleanBranchId);
+    }
+    existSql += ` LIMIT 1`;
+    const [existing] = await pool.query(existSql, existParams);
+    if (!existing || existing.length === 0) {
+      return false;
     }
 
-    let sql = `UPDATE operator_master SET status = 4, id_proof_doc = NULL WHERE id = ? AND school_id = ? AND type = 2`;
+    let sql = `UPDATE operator_master SET status = 4, id_proof_doc = NULL WHERE id = ? AND school_id = ? AND type = 2 AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
+    const [result] = await pool.query(sql, params);
+    if (!result || Number(result.affectedRows || 0) === 0) {
+      return false;
+    }
 
-    // Also soft-delete operator mapping
+    // 2. ONLY AFTER soft-delete succeeds, delete B2 files and operator mapping
+    const fileBranchId = existing[0].branch_id || cleanBranchId;
+    if (existing[0].id_proof_doc) await hardDeleteFile(existing[0].id_proof_doc, { schoolId, branchId: fileBranchId }).catch(() => {});
+    if (existing[0].picture) await hardDeleteFile(existing[0].picture, { schoolId, branchId: fileBranchId }).catch(() => {});
+
     await pool.query(
       `UPDATE bus_to_operator SET status = 4 WHERE operator_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -1279,9 +1519,10 @@ class TransportModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      sql += ` AND (s.branch_id = ? OR r.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(st.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
 
     const parsedStatus = parseStatusForFilter(status);
@@ -1338,20 +1579,64 @@ class TransportModel {
        LEFT JOIN bus_master b ON st.vehicle_number = b.id
        WHERE st.id = ? AND st.school_id = ? AND st.status != 4 AND st.status != 0`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (st.branch_id = ? OR s.branch_id = ? OR r.branch_id = ? OR st.branch_id IS NULL)`;
-      params.push(Number(branchId), Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(st.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows && rows.length > 0 ? rows[0] : null;
   }
 
   static async createAllocation(schoolId, { branch_id = null, student_id, route, vehicle_number, pickup_point, drop_point, status }) {
-    let resolvedBranchId = branch_id ? Number(branch_id) : null;
-    if (!resolvedBranchId && student_id) {
-      const [sm] = await pool.query('SELECT branch_id FROM student_master WHERE id = ? AND school_id = ?', [student_id, schoolId]);
-      if (sm.length && sm[0].branch_id) resolvedBranchId = sm[0].branch_id;
+    const callerBranchId = DataScope.parseBranchId(branch_id);
+
+    // 1. Verify student belongs to school (and caller branch when scoped)
+    let smSql = 'SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4';
+    const smParams = [Number(student_id), schoolId];
+    if (callerBranchId) {
+      smSql += ' AND branch_id = ?';
+      smParams.push(callerBranchId);
     }
+    const [sm] = await pool.query(smSql, smParams);
+    if (!sm || sm.length === 0) {
+      const err = new Error('Selected student was not found in your branch or school.');
+      err.statusCode = callerBranchId ? 403 : 404;
+      throw err;
+    }
+
+    const resolvedBranchId = callerBranchId || DataScope.parseBranchId(sm[0].branch_id);
+
+    // 2. Verify route belongs to (schoolId, resolvedBranchId)
+    let rSql = 'SELECT id FROM trans_route_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+    const rParams = [Number(route), schoolId];
+    if (resolvedBranchId) {
+      rSql += ' AND branch_id = ?';
+      rParams.push(resolvedBranchId);
+    }
+    const [rRows] = await pool.query(rSql, rParams);
+    if (!rRows || rRows.length === 0) {
+      const err = new Error('Selected route was not found in your branch or school.');
+      err.statusCode = resolvedBranchId ? 403 : 404;
+      throw err;
+    }
+
+    // 3. Verify vehicle_number (if provided) belongs to (schoolId, resolvedBranchId)
+    if (vehicle_number) {
+      let bSql = 'SELECT id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+      const bParams = [Number(vehicle_number), schoolId];
+      if (resolvedBranchId) {
+        bSql += ' AND branch_id = ?';
+        bParams.push(resolvedBranchId);
+      }
+      const [bRows] = await pool.query(bSql, bParams);
+      if (!bRows || bRows.length === 0) {
+        const err = new Error('Selected vehicle was not found in your branch or school.');
+        err.statusCode = resolvedBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+
     const normalizedStatus = normalizeStatusForSave(status, 1);
     const [res] = await pool.query(
       `INSERT INTO student_transport (school_id, branch_id, student_id, route, vehicle_number, pickup_point, drop_point, status, created_at)
@@ -1372,8 +1657,78 @@ class TransportModel {
 
   static async updateAllocation(schoolId, id, { branch_id, student_id, route, vehicle_number, pickup_point, drop_point, status }, branchId = null) {
     const normalizedStatus = normalizeStatusForSave(status, 1);
-    let sql = `UPDATE student_transport 
-       SET student_id = ?, route = ?, vehicle_number = ?, pickup_point = ?, drop_point = ?, status = ?`;
+    const callerBranchId = DataScope.parseBranchId(branchId);
+
+    // 1. Verify existing allocation ownership
+    let existSql = `
+      SELECT st.id, st.branch_id, s.branch_id AS student_branch_id
+      FROM student_transport st
+      LEFT JOIN student_master s ON st.student_id = s.id
+      WHERE st.id = ? AND st.school_id = ? AND st.status != 4
+    `;
+    const existParams = [id, schoolId];
+    if (callerBranchId) {
+      existSql += ` AND COALESCE(st.branch_id, s.branch_id) = ?`;
+      existParams.push(callerBranchId);
+    }
+    existSql += ` LIMIT 1`;
+    const [existingRows] = await pool.query(existSql, existParams);
+    if (!existingRows || existingRows.length === 0) {
+      return false;
+    }
+
+    const effectiveBranchId = callerBranchId
+      || DataScope.parseBranchId(branch_id)
+      || DataScope.parseBranchId(existingRows[0].branch_id)
+      || DataScope.parseBranchId(existingRows[0].student_branch_id);
+
+    // 2. Verify student, route, and vehicle belong to (schoolId, effectiveBranchId)
+    let smSql = 'SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4';
+    const smParams = [Number(student_id), schoolId];
+    if (effectiveBranchId) {
+      smSql += ' AND branch_id = ?';
+      smParams.push(effectiveBranchId);
+    }
+    const [sm] = await pool.query(smSql, smParams);
+    if (!sm || sm.length === 0) {
+      const err = new Error('Selected student was not found in your branch or school.');
+      err.statusCode = effectiveBranchId ? 403 : 404;
+      throw err;
+    }
+
+    let rSql = 'SELECT id FROM trans_route_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+    const rParams = [Number(route), schoolId];
+    if (effectiveBranchId) {
+      rSql += ' AND branch_id = ?';
+      rParams.push(effectiveBranchId);
+    }
+    const [rRows] = await pool.query(rSql, rParams);
+    if (!rRows || rRows.length === 0) {
+      const err = new Error('Selected route was not found in your branch or school.');
+      err.statusCode = effectiveBranchId ? 403 : 404;
+      throw err;
+    }
+
+    if (vehicle_number) {
+      let bSql = 'SELECT id FROM bus_master WHERE id = ? AND school_id = ? AND status != 4 AND status != 0';
+      const bParams = [Number(vehicle_number), schoolId];
+      if (effectiveBranchId) {
+        bSql += ' AND branch_id = ?';
+        bParams.push(effectiveBranchId);
+      }
+      const [bRows] = await pool.query(bSql, bParams);
+      if (!bRows || bRows.length === 0) {
+        const err = new Error('Selected vehicle was not found in your branch or school.');
+        err.statusCode = effectiveBranchId ? 403 : 404;
+        throw err;
+      }
+    }
+
+    let sql = `
+      UPDATE student_transport st
+      LEFT JOIN student_master s ON st.student_id = s.id
+      SET st.student_id = ?, st.route = ?, st.vehicle_number = ?, st.pickup_point = ?, st.drop_point = ?, st.status = ?
+    `;
     const params = [
       Number(student_id),
       Number(route),
@@ -1382,32 +1737,37 @@ class TransportModel {
       drop_point ? drop_point.trim() : '',
       normalizedStatus,
     ];
-    if (branch_id !== undefined) {
-      sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+    if (!callerBranchId && branch_id !== undefined) {
+      sql += `, st.branch_id = ?`;
+      params.push(DataScope.parseBranchId(branch_id));
     }
-    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
+    sql += ` WHERE st.id = ? AND st.school_id = ? AND st.status != 4`;
     params.push(id, schoolId);
 
-    const effectiveBranchId = branchId || (branch_id !== undefined ? branch_id : null);
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND COALESCE(st.branch_id, s.branch_id) = ?`;
+      params.push(callerBranchId);
     }
 
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Number(result?.affectedRows || 0) > 0;
   }
 
   static async deleteAllocation(schoolId, id, branchId = null) {
-    let sql = `UPDATE student_transport SET status = 4 WHERE id = ? AND school_id = ?`;
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let sql = `
+      UPDATE student_transport st
+      LEFT JOIN student_master s ON st.student_id = s.id
+      SET st.status = 4
+      WHERE st.id = ? AND st.school_id = ? AND st.status != 4
+    `;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(st.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Number(result?.affectedRows || 0) > 0;
   }
 }
 

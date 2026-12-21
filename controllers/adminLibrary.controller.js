@@ -130,7 +130,7 @@ class AdminLibraryController {
   static async getOptions(req, res, next) {
     try {
       const scope = AdminLibraryController.getScopedContext(req);
-      const options = await LibrarySettingModel.getDynamicDropdownOptions(scope.schoolId);
+      const options = await LibrarySettingModel.getDynamicDropdownOptions(scope.schoolId, scope.branchId);
       return ApiResponse.success(res, 'Library schema options loaded.', options);
     } catch (err) {
       next(err);
@@ -965,7 +965,7 @@ class AdminLibraryController {
   static async getTags(req, res, next) {
     try {
       const scope = AdminLibraryController.getScopedContext(req);
-      const list = await LibraryCatalogModel.getTags(scope.schoolId);
+      const list = await LibraryCatalogModel.getTags(scope.schoolId, scope.branchId);
       return ApiResponse.success(res, 'Tags retrieved.', list);
     } catch (err) {
       next(err);
@@ -975,7 +975,14 @@ class AdminLibraryController {
   static async createTag(req, res, next) {
     try {
       const scope = AdminLibraryController.getScopedContext(req);
-      const id = await LibraryCatalogModel.createTag(scope.schoolId, req.body);
+      const resolvedBranchId = await AdminLibraryController.requireBranchForWrite(
+        scope,
+        req.body.branch_id
+      );
+      const id = await LibraryCatalogModel.createTag(scope.schoolId, {
+        ...req.body,
+        branch_id: resolvedBranchId,
+      });
       return ApiResponse.success(res, 'Tag created.', { id }, 201);
     } catch (err) {
       next(err);

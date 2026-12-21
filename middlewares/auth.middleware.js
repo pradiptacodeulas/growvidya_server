@@ -141,22 +141,32 @@ async function authMiddleware(req, res, next) {
 
       // Verify school and admin user active status in DB so deactivated accounts are immediately blocked
       // (Allow parent switch-student/profile recovery routes so multi-school parents can switch away from an inactive school)
+      let dbRegistrationType = req.user.registrationType || req.user.registration_type || 'single';
       if (req.user.schoolId && !isParentRecoveryRoute) {
         const { pool } = require('../config/db.config');
         const [schoolRows] = await pool.query(
-          'SELECT status FROM school_master WHERE id = ? LIMIT 1',
+          'SELECT status, registration_type FROM school_master WHERE id = ? LIMIT 1',
           [req.user.schoolId]
         );
-        if (schoolRows.length > 0 && Number(schoolRows[0].status) !== 1) {
-          return ApiResponse.error(
-            res,
-            'Your school account has been marked inactive by the Super Admin. Access is disabled until reactivated.',
-            null,
-            403
-          );
+        if (schoolRows.length > 0) {
+          if (Number(schoolRows[0].status) !== 1) {
+            return ApiResponse.error(
+              res,
+              'Your school account has been marked inactive by the Super Admin. Access is disabled until reactivated.',
+              null,
+              403
+            );
+          }
+          if (schoolRows[0].registration_type) {
+            dbRegistrationType = String(schoolRows[0].registration_type).toLowerCase();
+            req.user.registrationType = dbRegistrationType;
+            req.user.registration_type = dbRegistrationType;
+          }
         }
       }
+      req.registrationType = dbRegistrationType;
 
+      let dbAdminUserRow = null;
       if (
         req.user.id &&
         (!req.user.portalType || req.user.portalType === 'AdminPortal' || req.user.portalType === 'AttendanceDevice') &&
@@ -166,10 +176,19 @@ async function authMiddleware(req, res, next) {
       ) {
         const { pool } = require('../config/db.config');
         const [userRows] = await pool.query(
-          'SELECT status FROM user_master WHERE id = ? LIMIT 1',
-          [req.user.id]
+          'SELECT status, branch_id, admin_type, role FROM user_master WHERE id = ? AND school_id = ? LIMIT 1',
+          [req.user.id, req.user.schoolId]
         );
-        if (userRows.length > 0 && Number(userRows[0].status) !== 1) {
+        if (!userRows || userRows.length === 0) {
+          return ApiResponse.error(
+            res,
+            'Your user account was not found or has been removed. Please sign in again.',
+            null,
+            401
+          );
+        }
+        dbAdminUserRow = userRows[0];
+        if (Number(dbAdminUserRow.status) !== 1) {
           return ApiResponse.error(
             res,
             'Your user account has been deactivated / marked inactive. Please contact your administrator.',
@@ -177,16 +196,23 @@ async function authMiddleware(req, res, next) {
             403
           );
         }
+        req.user.adminType = Number(dbAdminUserRow.admin_type);
+        req.user.admin_type = Number(dbAdminUserRow.admin_type);
+        req.user.isSuperAdmin = Number(dbAdminUserRow.admin_type) === 1;
+        if (dbAdminUserRow.role !== undefined && dbAdminUserRow.role !== null) {
+          req.user.roleId = dbAdminUserRow.role;
+        }
       }
 
       // Branch Context Scoping
       const adminType = Number(req.user.adminType ?? req.user.admin_type);
-      const roleStr = String(req.user.roleName || req.user.role_name || req.user.role || '').toLowerCase();
       const isSuperAdmin =
-        Boolean(req.user.isSuperAdmin) ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin';
+        dbAdminUserRow !== null
+          ? Number(dbAdminUserRow.admin_type) === 1
+          : Boolean(req.user.isSuperAdmin) || adminType === 1;
+      req.user.isSuperAdmin = isSuperAdmin;
+      req.isSuperAdmin = isSuperAdmin;
+      const roleStr = String(req.user.roleName || req.user.role_name || req.user.role || '').toLowerCase();
       const isTeacherUser =
         roleStr === 'teacher' ||
         req.user.portalType === 'TeacherPortal' ||
@@ -199,7 +225,10 @@ async function authMiddleware(req, res, next) {
         roleStr === 'parent' ||
         req.user.portalType === 'ParentPortal' ||
         Boolean(req.user.parentId);
-      let userAssignedBranch = Number(req.user.branchId ?? req.user.branch_id) || null;
+      let userAssignedBranch =
+        dbAdminUserRow !== null
+          ? Number(dbAdminUserRow.branch_id) || null
+          : Number(req.user.branchId ?? req.user.branch_id) || null;
 
       // For parents, verify global parent_master exists AND the active school/branch parent_info
       // row is still active AND still linked to this parentAccountId (guards against email reassignment or deactivation).
@@ -266,6 +295,9 @@ async function authMiddleware(req, res, next) {
           }
         }
         req.user.parentAccountId = tokenAccountId;
+        if (infoRow && infoRow.branch_id) {
+          userAssignedBranch = Number(infoRow.branch_id) || userAssignedBranch;
+        }
       }
 
       // For students, always resolve the live active student_master record so cross-year
@@ -391,33 +423,98 @@ async function authMiddleware(req, res, next) {
         try {
           const { pool } = require('../config/db.config');
           const [validRows] = await pool.query(
-            'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+            'SELECT id, status FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
             [activeBranchId, req.user.schoolId]
           );
           if (!validRows || validRows.length === 0) {
-            // Provided branch does not belong to this school! Fall back to user's assigned branch or null
-            activeBranchId = userAssignedBranch || null;
+            // Provided branch does not belong to this school! Fall back for SuperAdmin or reject non-SuperAdmin
+            if (!isSuperAdmin) {
+              return ApiResponse.error(
+                res,
+                'Your assigned branch is no longer valid or active. Please contact your school administrator.',
+                null,
+                403
+              );
+            }
+            // For multi-branch Super Admin with a stale/deleted branch header, fall back to Main Campus
+            // instead of null (ALL_BRANCHES) so operational reads never leak cross-branch data.
+            if (String(dbRegistrationType).toLowerCase() === 'multiple') {
+              const DataScope = require('../utils/dataScope.util');
+              activeBranchId = await DataScope.getMainBranchId(req.user.schoolId);
+            } else {
+              activeBranchId = null;
+            }
             req.user.branch_id = activeBranchId;
             req.user.branchId = activeBranchId;
             req.branchId = activeBranchId;
+          } else if (!isSuperAdmin && !isParentUser && Number(validRows[0].status) !== 1) {
+            return ApiResponse.error(
+              res,
+              'Your assigned campus branch is currently inactive. Please contact your school administrator.',
+              null,
+              403
+            );
           }
         } catch (e) {
-          activeBranchId = userAssignedBranch || null;
+          if (!isSuperAdmin) {
+            return ApiResponse.error(res, 'Unable to verify branch access.', null, 500);
+          }
+          activeBranchId = null;
           req.user.branch_id = activeBranchId;
           req.user.branchId = activeBranchId;
           req.branchId = activeBranchId;
         }
       }
 
-      // Ensure non-superadmins cannot manipulate branch_id in query or request body
-      if (!isSuperAdmin && activeBranchId) {
+      // Fail-closed: non-SuperAdmin staff/teachers/students in multi-branch schools must have an assigned branch
+      if (!isSuperAdmin && !isParentUser && !activeBranchId && req.user?.schoolId) {
+        if (String(dbRegistrationType).toLowerCase() === 'multiple') {
+          return ApiResponse.error(
+            res,
+            'Access denied: Your account is not assigned to an active campus branch. Please contact your Super Admin.',
+            null,
+            403
+          );
+        }
+        // Single-campus school fallback to main branch so branch-scoped writes never insert NULL
+        try {
+          const { pool } = require('../config/db.config');
+          const [mainRows] = await pool.query(
+            'SELECT id FROM branch_master WHERE school_id = ? AND status IN (1, 2) ORDER BY is_main_branch DESC, id ASC LIMIT 1',
+            [req.user.schoolId]
+          );
+          if (mainRows && mainRows.length > 0) {
+            activeBranchId = Number(mainRows[0].id);
+            req.user.branch_id = activeBranchId;
+            req.user.branchId = activeBranchId;
+            req.branchId = activeBranchId;
+          }
+        } catch (_) {}
+      }
+
+      // Ensure non-superadmins can NEVER manipulate branch_id via headers, query, or request body
+      if (!isSuperAdmin) {
+        if (req.headers) {
+          delete req.headers['x-branch-id'];
+          delete req.headers['x-branch'];
+        }
         if (req.query) {
-          req.query.branch_id = activeBranchId;
-          req.query.branchId = activeBranchId;
+          if (activeBranchId) {
+            req.query.branch_id = activeBranchId;
+            req.query.branchId = activeBranchId;
+          } else {
+            delete req.query.branch_id;
+            delete req.query.branchId;
+          }
         }
         if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
-          req.body.branch_id = activeBranchId;
-          req.body.branchId = activeBranchId;
+          if (activeBranchId) {
+            req.body.branch_id = activeBranchId;
+            req.body.branchId = activeBranchId;
+          } else {
+            delete req.body.branch_id;
+            delete req.body.branchId;
+          }
         }
       }
     }

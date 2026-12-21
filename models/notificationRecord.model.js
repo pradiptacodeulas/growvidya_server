@@ -470,8 +470,8 @@ class NotificationRecordModel {
       conditions.push('school_id = ?');
       params.push(parseInt(school_id, 10));
     }
-    if (branch_id) {
-      conditions.push('(branch_id = ? OR branch_id IS NULL)');
+    if (branch_id && Number(branch_id) > 0) {
+      conditions.push('branch_id = ?');
       params.push(parseInt(branch_id, 10));
     }
     if (category) {
@@ -534,8 +534,8 @@ class NotificationRecordModel {
       conditions.push('school_id = ?');
       params.push(parseInt(school_id, 10));
     }
-    if (branch_id) {
-      conditions.push('(branch_id = ? OR branch_id IS NULL)');
+    if (branch_id && Number(branch_id) > 0) {
+      conditions.push('branch_id = ?');
       params.push(parseInt(branch_id, 10));
     }
     if (start_date) {

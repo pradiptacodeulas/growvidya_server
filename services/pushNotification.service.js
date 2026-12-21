@@ -2,6 +2,7 @@ const webpush = require('web-push');
 const { firebaseMessaging } = require('../config/firebase.config');
 const DeviceTokenModel = require('../models/deviceToken.model');
 const AppNotificationModel = require('../models/appNotification.model');
+const DataScope = require('../utils/dataScope.util');
 
 /**
  * Lazy loader for Socket.IO helpers to prevent circular dependency
@@ -705,16 +706,42 @@ class PushNotificationService {
         if (socketHelpers && typeof socketHelpers.getIO === 'function' && notification) {
           try {
             const io = socketHelpers.getIO();
+            const cleanBranchId = DataScope.parseBranchId(notification.branch_id ?? branch_id);
             const payload = {
               ...notification,
-              branch_id: notification.branch_id ?? (branch_id ? Number(branch_id) : null),
+              branch_id: cleanBranchId,
             };
-            if (normalizedRoles === null) {
+
+            if (cleanBranchId) {
+              // Strictly emit to branch-scoped rooms (+ SuperAdmin room when admin role is included)
+              const targetRooms = new Set();
+              if (normalizedRoles === null) {
+                targetRooms.add(socketHelpers.getBranchRoom(resolvedSchoolId, cleanBranchId));
+                targetRooms.add(socketHelpers.getSuperAdminRoom(resolvedSchoolId));
+              } else {
+                for (const r of normalizedRoles) {
+                  targetRooms.add(socketHelpers.getBranchRoleRoom(resolvedSchoolId, cleanBranchId, r));
+                }
+                if (normalizedRoles.includes('admin')) {
+                  targetRooms.add(socketHelpers.getSuperAdminRoom(resolvedSchoolId));
+                }
+              }
+              const roomList = Array.from(targetRooms);
+              if (roomList.length > 0) {
+                let emitter = io;
+                for (const rm of roomList) {
+                  emitter = emitter.to(rm);
+                }
+                emitter.emit('notification_received', payload);
+              }
+            } else if (normalizedRoles === null) {
               io.to(`school_${resolvedSchoolId}`).emit('notification_received', payload);
             } else {
+              let emitter = io;
               for (const r of normalizedRoles) {
-                io.to(socketHelpers.getRoleRoom(resolvedSchoolId, r)).emit('notification_received', payload);
+                emitter = emitter.to(socketHelpers.getRoleRoom(resolvedSchoolId, r));
               }
+              emitter.emit('notification_received', payload);
             }
           } catch (_) {
             // Socket.IO may not be initialized in standalone scripts/tests

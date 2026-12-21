@@ -1,8 +1,20 @@
 const StaffModel = require('../models/staff.model');
 const ApiResponse = require('../utils/api.response');
 const DataScope = require('../utils/dataScope.util');
+const { pool } = require('../config/db.config');
 
 class AdminStaffController {
+  static async validateStaffRole(schoolId, roleId) {
+    const parsedRoleId = Number(roleId);
+    if (!Number.isInteger(parsedRoleId) || parsedRoleId <= 0) {
+      return false;
+    }
+    const [rows] = await pool.query(
+      `SELECT id FROM role_master WHERE id = ? AND school_id = ? AND status != 4 AND IFNULL(is_system_role, 0) = 0 LIMIT 1`,
+      [parsedRoleId, schoolId]
+    );
+    return Array.isArray(rows) && rows.length > 0;
+  }
   static async getAllStaff(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);
@@ -139,7 +151,7 @@ class AdminStaffController {
     try {
       const scope = DataScope.getDataScope(req);
       const schoolId = scope.schoolId;
-      const data = req.body;
+      const { admin_type: _ignoredAdminType, ...data } = req.body || {};
 
       if (!data.first_name || !data.last_name) {
         return ApiResponse.error(res, 'First name and Last name are required.', null, 400);
@@ -150,14 +162,20 @@ class AdminStaffController {
       if (!data.role) {
         return ApiResponse.error(res, 'Role is required.', null, 400);
       }
+      const isValidRole = await AdminStaffController.validateStaffRole(schoolId, data.role);
+      if (!isValidRole) {
+        return ApiResponse.error(res, 'Invalid or unauthorized role selected.', null, 400);
+      }
       const parsedGender = Number(data.gender);
       if (!parsedGender || Number.isNaN(parsedGender)) {
         return ApiResponse.error(res, 'Gender is required.', null, 400);
       }
 
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id || req.body.branchId);
+      const branchId = await scope.resolveBranchForCreate(data.branch_id || data.branchId);
       const createdStaff = await StaffModel.create(schoolId, {
         ...data,
+        role: Number(data.role),
+        admin_type: 2,
         branch_id: branchId,
       });
       return ApiResponse.success(res, 'Staff member registered successfully.', {
@@ -173,26 +191,56 @@ class AdminStaffController {
       const scope = DataScope.getDataScope(req);
       const schoolId = scope.schoolId;
       const staffId = req.params.id;
-      const data = req.body;
+      const {
+        admin_type: _ignoredAdminType,
+        branch_id: rawBranchId,
+        branchId: rawBranchIdCamel,
+        ...data
+      } = req.body || {};
+
       if (data.gender !== undefined) {
         const parsedGender = Number(data.gender);
         if (!parsedGender || Number.isNaN(parsedGender)) {
           return ApiResponse.error(res, 'Gender is required.', null, 400);
         }
       }
-      let branchId = undefined;
-      if (req.body.branch_id !== undefined || req.body.branchId !== undefined) {
-        branchId = await scope.resolveBranchForCreate(req.body.branch_id || req.body.branchId);
+
+      if (data.role !== undefined) {
+        const isValidRole = await AdminStaffController.validateStaffRole(schoolId, data.role);
+        if (!isValidRole) {
+          return ApiResponse.error(res, 'Invalid or unauthorized role selected.', null, 400);
+        }
+        data.role = Number(data.role);
       }
+
+      let targetBranchId = undefined;
+      if (rawBranchId !== undefined || rawBranchIdCamel !== undefined) {
+        const rawCandidate = rawBranchId !== undefined ? rawBranchId : rawBranchIdCamel;
+        const parsedCandidate = DataScope.parseBranchId(rawCandidate);
+        if (!scope.isSuperAdmin) {
+          if (parsedCandidate && scope.branchId && parsedCandidate !== Number(scope.branchId)) {
+            return ApiResponse.error(res, 'Only Super Admin can reassign staff to a different branch.', null, 403);
+          }
+        } else if (rawCandidate !== null && String(rawCandidate).trim() !== '') {
+          if (!parsedCandidate) {
+            return ApiResponse.error(res, 'Invalid branch selected for this school.', null, 400);
+          }
+          targetBranchId = await scope.resolveBranchForCreate(parsedCandidate);
+        }
+      }
+
+      // Super Admin owns all branches in the school and may reassign a staff member across branches;
+      // pass lookupBranchId = null for Super Admin so changing branch_id does not cause a 404 on lookup.
+      const lookupBranchId = scope.isSuperAdmin ? null : scope.branchId;
 
       const updatedStaff = await StaffModel.update(
         staffId,
         schoolId,
         {
           ...data,
-          ...(branchId !== undefined ? { branch_id: branchId } : {}),
+          ...(targetBranchId !== undefined ? { branch_id: targetBranchId } : {}),
         },
-        scope.branchId || branchId,
+        lookupBranchId,
         {
           isSuperAdmin: scope.isSuperAdmin,
           excludeSuperAdmin: true,
@@ -245,7 +293,7 @@ class AdminStaffController {
   static async getOptions(req, res, next) {
     try {
       const scope = DataScope.getDataScope(req);
-      const branchId = scope.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = scope.branchId;
       const options = await StaffModel.getOptions(scope.schoolId, branchId, { isSuperAdmin: scope.isSuperAdmin });
       return ApiResponse.success(res, 'Staff options fetched successfully.', options);
     } catch (error) {
@@ -275,10 +323,9 @@ class AdminStaffController {
 
   static async getRooms(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
       const hostelId = req.params.hostelId || req.query.hostel_id;
-      const rooms = await StaffModel.getRooms(hostelId, schoolId, branchId);
+      const rooms = await StaffModel.getRooms(hostelId, scope.schoolId, scope.branchId);
       return ApiResponse.success(res, 'Hostel rooms fetched successfully.', { rooms });
     } catch (error) {
       next(error);

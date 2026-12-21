@@ -11,6 +11,7 @@ class AdminUserModel {
         u.branch_id,
         bm.branch_name,
         bm.branch_code,
+        bm.status AS branch_status,
         sm.school_name,
         sm.school_logo,
         sm.registration_type,
@@ -31,7 +32,7 @@ class AdminUserModel {
       FROM user_master u
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN school_master sm ON u.school_id = sm.id
-      LEFT JOIN branch_master bm ON u.branch_id = bm.id
+      LEFT JOIN branch_master bm ON u.branch_id = bm.id AND bm.school_id = u.school_id AND bm.status != 4
       WHERE u.email = ?${hasSchoolFilter ? ' AND u.school_id = ?' : ''} AND u.status != 4
       ORDER BY CASE WHEN u.status = 1 THEN 0 ELSE 1 END, u.id ASC
       LIMIT 1
@@ -52,6 +53,7 @@ class AdminUserModel {
         u.branch_id,
         bm.branch_name,
         bm.branch_code,
+        bm.status AS branch_status,
         sm.school_name,
         sm.school_code,
         sm.school_logo,
@@ -73,7 +75,7 @@ class AdminUserModel {
       FROM user_master u
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN school_master sm ON u.school_id = sm.id
-      LEFT JOIN branch_master bm ON u.branch_id = bm.id
+      LEFT JOIN branch_master bm ON u.branch_id = bm.id AND bm.school_id = u.school_id AND bm.status != 4
       WHERE (
         LOWER(u.email) = LOWER(?)
         OR (u.staff_code IS NOT NULL AND u.staff_code != '' AND LOWER(u.staff_code) = LOWER(?))
@@ -109,6 +111,7 @@ class AdminUserModel {
         u.branch_id,
         bm.branch_name,
         bm.branch_code,
+        bm.status AS branch_status,
         sm.school_name,
         sm.school_logo,
         sm.registration_type,
@@ -128,7 +131,7 @@ class AdminUserModel {
       FROM user_master u
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN school_master sm ON u.school_id = sm.id
-      LEFT JOIN branch_master bm ON u.branch_id = bm.id
+      LEFT JOIN branch_master bm ON u.branch_id = bm.id AND bm.school_id = u.school_id AND bm.status != 4
       WHERE u.id = ? AND u.status = 1
       LIMIT 1
     `;

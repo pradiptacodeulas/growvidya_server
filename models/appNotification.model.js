@@ -150,8 +150,10 @@ class AppNotificationModel {
 
   /**
    * Build reusable FROM/JOIN/WHERE visibility clause & parameters for an actor.
+   * Wildcard visibility across all branches (`branch_id IS NULL`) is ONLY granted when `isSuperAdmin === true`.
+   * For non-SuperAdmins without a branch, only school-wide (`n.branch_id IS NULL`) role broadcasts are visible.
    */
-  static _buildVisibilityQueryParts({ school_id, branch_id = null, user_id, role }) {
+  static _buildVisibilityQueryParts({ school_id, branch_id = null, user_id, role, isSuperAdmin = false, is_super_admin = false }) {
     const sid = Number(school_id);
     const uid = Number(user_id);
     if (!sid || !uid) {
@@ -159,6 +161,18 @@ class AppNotificationModel {
     }
     const normRole = this.normalizeRole(role);
     const bid = normalizeBranchId(branch_id);
+    const isSuper = Boolean(isSuperAdmin || is_super_admin);
+
+    let roleBranchClause;
+    const roleBranchParams = [];
+    if (isSuper && bid === null) {
+      roleBranchClause = '1 = 1';
+    } else if (bid !== null) {
+      roleBranchClause = '(n.branch_id IS NULL OR n.branch_id = ?)';
+      roleBranchParams.push(bid);
+    } else {
+      roleBranchClause = 'n.branch_id IS NULL';
+    }
 
     const fromJoinWhere = `
       FROM app_notifications n
@@ -179,7 +193,7 @@ class AppNotificationModel {
           (
             n.scope = 'roles'
             AND (n.target_roles IS NULL OR FIND_IN_SET(?, n.target_roles) > 0)
-            AND (? IS NULL OR n.branch_id IS NULL OR n.branch_id = ?)
+            AND ${roleBranchClause}
           )
         )
     `;
@@ -195,11 +209,10 @@ class AppNotificationModel {
       uid,
       normRole,
       normRole,
-      bid,
-      bid,
+      ...roleBranchParams,
     ];
 
-    return { sid, uid, normRole, bid, fromJoinWhere, params };
+    return { sid, uid, normRole, bid, isSuperAdmin: isSuper, fromJoinWhere, params };
   }
 
   /**
@@ -414,12 +427,13 @@ class AppNotificationModel {
   /**
    * Get integer count of visible unread notifications for a user.
    */
-  static async getUnreadCount({ school_id, branch_id = null, user_id, role }) {
+  static async getUnreadCount({ school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
     const { fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
       branch_id,
       user_id,
       role,
+      isSuperAdmin,
     });
 
     const [rows] = await pool.query(
@@ -440,6 +454,7 @@ class AppNotificationModel {
     branch_id = null,
     user_id,
     role,
+    isSuperAdmin = false,
     page = 1,
     limit = 20,
     filter = 'all',
@@ -459,6 +474,7 @@ class AppNotificationModel {
       branch_id,
       user_id,
       role,
+      isSuperAdmin,
     });
 
     let extraWhere = '';
@@ -502,7 +518,7 @@ class AppNotificationModel {
          LIMIT ? OFFSET ?`,
         [...baseParams, parsedLimit, offset]
       ),
-      this.getUnreadCount({ school_id, branch_id, user_id, role }),
+      this.getUnreadCount({ school_id, branch_id, user_id, role, isSuperAdmin }),
     ]);
 
     const total = Number(countRes[0][0]?.total || 0);
@@ -529,6 +545,7 @@ class AppNotificationModel {
     branch_id = null,
     user_id,
     role,
+    isSuperAdmin = false,
   }) {
     const nid = Number(notification_id);
     if (!nid || !Number.isFinite(nid)) return false;
@@ -538,6 +555,7 @@ class AppNotificationModel {
       branch_id,
       user_id,
       role,
+      isSuperAdmin,
     });
 
     const [rows] = await pool.query(
@@ -551,7 +569,7 @@ class AppNotificationModel {
   /**
    * Mark a single visible notification as read for the actor.
    */
-  static async markAsRead({ notification_id, school_id, branch_id = null, user_id, role }) {
+  static async markAsRead({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
@@ -563,6 +581,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     if (!visible) {
@@ -582,6 +601,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     return { found: true, unreadCount };
@@ -590,7 +610,7 @@ class AppNotificationModel {
   /**
    * Mark a single visible notification as unread for the actor (cleanly overrides last_read_all_id).
    */
-  static async markAsUnread({ notification_id, school_id, branch_id = null, user_id, role }) {
+  static async markAsUnread({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
@@ -602,6 +622,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     if (!visible) {
@@ -621,6 +642,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     return { found: true, unreadCount };
@@ -629,12 +651,13 @@ class AppNotificationModel {
   /**
    * Mark all currently visible notifications as read for the actor.
    */
-  static async markAllAsRead({ school_id, branch_id = null, user_id, role }) {
+  static async markAllAsRead({ school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
     const { sid, uid, normRole, fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
       branch_id,
       user_id,
       role,
+      isSuperAdmin,
     });
 
     const [maxRows] = await pool.query(
@@ -663,7 +686,7 @@ class AppNotificationModel {
   /**
    * Dismiss (hide) a visible notification for the actor.
    */
-  static async dismissNotification({ notification_id, school_id, branch_id = null, user_id, role }) {
+  static async dismissNotification({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
@@ -675,6 +698,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     if (!visible) {
@@ -694,6 +718,7 @@ class AppNotificationModel {
       branch_id,
       user_id: uid,
       role: normRole,
+      isSuperAdmin,
     });
 
     return { found: true, unreadCount };

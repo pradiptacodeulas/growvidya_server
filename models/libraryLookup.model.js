@@ -326,10 +326,10 @@ class LibraryLookupModel {
          WHERE school_id = ?
            AND is_current = 1
            AND status = 1
-           AND (branch_id = ? OR branch_id IS NULL)
-         ORDER BY (branch_id = ?) DESC, id DESC
+           AND branch_id = ?
+         ORDER BY id DESC
          LIMIT 1`,
-        [parsedSchoolId, parsedBranchId, parsedBranchId]
+        [parsedSchoolId, parsedBranchId]
       );
       const currentYearId = ayRows[0]?.id ? Number(ayRows[0].id) : null;
       if (!currentYearId) {
@@ -468,7 +468,7 @@ class LibraryLookupModel {
       const whereParts = ['t.school_id = ?', 't.status != 4'];
       const params = [parsedSchoolId];
       if (branchId) {
-        whereParts.push('(t.branch_id = ? OR t.branch_id IS NULL)');
+        whereParts.push('t.branch_id = ?');
         params.push(Number(branchId));
       }
       const [rows] = await pool.query(
@@ -492,7 +492,8 @@ class LibraryLookupModel {
     const whereParts = ['u.school_id = ?', 'u.status != 4'];
     const params = [parsedSchoolId];
     if (branchId) {
-      whereParts.push('(u.branch_id = ? OR u.branch_id IS NULL)');
+      whereParts.push('u.branch_id = ?');
+      whereParts.push('(u.admin_type IS NULL OR u.admin_type != 1)');
       params.push(Number(branchId));
     }
     const [rows] = await pool.query(
@@ -565,7 +566,7 @@ class LibraryLookupModel {
       const whereParts = ['t.school_id = ?', 't.status = 1'];
       const params = [Number(schoolId)];
       if (branchId) {
-        whereParts.push('(t.branch_id = ? OR t.branch_id IS NULL)');
+        whereParts.push('t.branch_id = ?');
         params.push(Number(branchId));
       }
       const [rows] = await pool.query(
@@ -588,7 +589,8 @@ class LibraryLookupModel {
     const whereParts = ['u.school_id = ?', 'u.status = 1'];
     const params = [Number(schoolId)];
     if (branchId) {
-      whereParts.push('(u.branch_id = ? OR u.branch_id IS NULL)');
+      whereParts.push('u.branch_id = ?');
+      whereParts.push('(u.admin_type IS NULL OR u.admin_type != 1)');
       params.push(Number(branchId));
     }
     const [rows] = await pool.query(
@@ -616,7 +618,10 @@ class LibraryLookupModel {
     const params = [Number(schoolId)];
     let branchSql = '';
     if (branchId) {
-      branchSql = ' AND (t.branch_id = ? OR t.branch_id IS NULL)';
+      branchSql =
+        cleanRole === 'TEACHER'
+          ? ' AND t.branch_id = ?'
+          : ' AND t.branch_id = ? AND (t.admin_type IS NULL OR t.admin_type != 1)';
       params.push(Number(branchId));
     }
 

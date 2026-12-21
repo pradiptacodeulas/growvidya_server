@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const ApiResponse = require('../utils/api.response');
 
 class TeacherHostelController {
@@ -16,6 +17,22 @@ class TeacherHostelController {
     return Number(schoolId);
   }
 
+  static async resolveTeacherBranchId(req, schoolId, teacherId) {
+    let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+    if (!branchId && teacherId && schoolId) {
+      try {
+        const [rows] = await pool.query(
+          'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [teacherId, schoolId]
+        );
+        if (rows && rows[0]?.branch_id) {
+          branchId = DataScope.parseBranchId(rows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+    return branchId;
+  }
+
   /**
    * Get Hostels strictly assigned to the logged-in teacher
    */
@@ -23,7 +40,7 @@ class TeacherHostelController {
     try {
       const teacherId = TeacherHostelController.getTeacherId(req);
       const schoolId = TeacherHostelController.getSchoolId(req);
-      const branchId = req.branchId || req.query?.branch_id || req.query?.branchId || null;
+      const branchId = await TeacherHostelController.resolveTeacherBranchId(req, schoolId, teacherId);
 
       // Query assigned hostel(s) for this specific teacher
       let query = `SELECT 
@@ -47,8 +64,10 @@ class TeacherHostelController {
            AND (th.status = 1 OR th.status IS NULL)`;
       const params = [teacherId, schoolId];
       if (branchId) {
-        query += ` AND (hnm.branch_id = ? OR hrm.branch_id = ? OR hnm.branch_id IS NULL)`;
-        params.push(Number(branchId), Number(branchId));
+        query += ` AND COALESCE(th.branch_id, hnm.branch_id, hrm.branch_id) = ?
+                   AND (hnm.id IS NULL OR hnm.branch_id = ?)
+                   AND (hrm.id IS NULL OR hrm.branch_id = ?)`;
+        params.push(Number(branchId), Number(branchId), Number(branchId));
       }
       query += ` ORDER BY th.id DESC`;
 

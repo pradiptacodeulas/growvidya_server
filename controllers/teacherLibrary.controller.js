@@ -21,17 +21,23 @@ class TeacherLibraryController {
     return Number.isInteger(fallbackId) && fallbackId > 0 ? fallbackId : null;
   }
 
-  static async getMyMemberRecord(schoolId, teacherId) {
+  static async getMyMemberRecord(schoolId, teacherId, branchId = null) {
     if (!teacherId) return null;
+    const params = [Number(schoolId), Number(teacherId)];
+    let branchSql = '';
+    if (branchId) {
+      branchSql = ' AND m.branch_id = ?';
+      params.push(Number(branchId));
+    }
     const [rows] = await pool.query(
       `SELECT m.*, p.policy_name, p.max_books_allowed,
               p.loan_duration_days AS max_loan_days,
               p.max_renewals, p.allow_self_renewal, p.max_active_reservations AS max_reservations
        FROM lib_members m
        INNER JOIN lib_member_policies p ON m.policy_id = p.id AND p.status != 4
-       WHERE m.school_id = ? AND m.member_type = 'TEACHER' AND m.teacher_id = ? AND m.status != 4
+       WHERE m.school_id = ? AND m.member_type = 'TEACHER' AND m.teacher_id = ?${branchSql} AND m.status != 4
        LIMIT 1`,
-      [Number(schoolId), Number(teacherId)]
+      params
     );
     return rows[0] || null;
   }
@@ -42,7 +48,7 @@ class TeacherLibraryController {
       const teacherId = TeacherLibraryController.getTeacherId(req);
 
       const [member, noDues] = await Promise.all([
-        TeacherLibraryController.getMyMemberRecord(scope.schoolId, teacherId),
+        TeacherLibraryController.getMyMemberRecord(scope.schoolId, teacherId, scope.branchId),
         teacherId
           ? LibraryFineAuditReportModel.checkLibraryNoDues(scope.schoolId, {
               memberType: 'TEACHER',
@@ -57,17 +63,18 @@ class TeacherLibraryController {
       let fines = [];
 
       if (member) {
+        const effectiveBranchId = scope.branchId || member.branch_id;
         [circulations, reservations, fines] = await Promise.all([
           LibraryCirculationModel.getCirculations(scope.schoolId, {
-            branchId: member.branch_id,
+            branchId: effectiveBranchId,
             memberId: member.id,
           }),
           LibraryCirculationModel.getReservations(scope.schoolId, {
-            branchId: member.branch_id,
+            branchId: effectiveBranchId,
             memberId: member.id,
           }),
           LibraryFineAuditReportModel.getFines(scope.schoolId, {
-            branchId: member.branch_id,
+            branchId: effectiveBranchId,
             memberId: member.id,
           }),
         ]);

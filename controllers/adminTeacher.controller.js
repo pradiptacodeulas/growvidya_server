@@ -1,21 +1,19 @@
 const TeacherModel = require('../models/teacher.model');
 const SubscriptionModel = require('../models/subscription.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminTeacherController {
-  static getSchoolId(req) {
-    return req.user?.schoolId;
-  }
-
   static async getAllTeachers(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const paramsSrc = { ...req.query, ...req.body };
 
       const search = paramsSrc.search || paramsSrc.name || '';
       const email = paramsSrc.email || '';
       const status = paramsSrc.status !== undefined ? paramsSrc.status : '';
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
+      const branchId = scope.branchId;
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
       const offset = (page - 1) * limit;
@@ -47,9 +45,8 @@ class AdminTeacherController {
 
   static async getTeacherOptions(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.query.branch_id || req.query.branchId || req.branchId || null;
-      const options = await TeacherModel.getTeacherOptions(schoolId, branchId);
+      const scope = DataScope.getDataScope(req);
+      const options = await TeacherModel.getTeacherOptions(scope.schoolId, scope.branchId);
       return ApiResponse.success(res, 'Teacher options retrieved successfully.', options);
     } catch (error) {
       next(error);
@@ -58,8 +55,9 @@ class AdminTeacherController {
 
   static async checkEmail(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.body?.branch_id || req.body?.branchId || req.query?.branch_id || req.query?.branchId || req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const email = req.body?.email || req.query?.email || '';
       const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
       if (!email) {
@@ -77,8 +75,9 @@ class AdminTeacherController {
 
   static async checkPhone(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.body?.branch_id || req.body?.branchId || req.query?.branch_id || req.query?.branchId || req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const phone = req.body?.phone || req.query?.phone || '';
       const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
       if (!phone) {
@@ -96,8 +95,9 @@ class AdminTeacherController {
 
   static async checkDuplicate(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.body?.branch_id || req.body?.branchId || req.query?.branch_id || req.query?.branchId || req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const email = req.body?.email || req.query?.email || '';
       const phone = req.body?.phone || req.query?.phone || '';
       const excludeId = req.body?.exclude_id || req.query?.exclude_id || null;
@@ -125,9 +125,8 @@ class AdminTeacherController {
 
   static async getTeacherById(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const teacher = await TeacherModel.getTeacherById(req.params.id, schoolId, branchId);
+      const scope = DataScope.getDataScope(req);
+      const teacher = await TeacherModel.getTeacherById(req.params.id, scope.schoolId, scope.branchId);
       if (!teacher) return ApiResponse.error(res, 'Teacher not found.', null, 404);
       return ApiResponse.success(res, 'Teacher details retrieved.', teacher);
     } catch (error) {
@@ -137,7 +136,8 @@ class AdminTeacherController {
 
   static async createTeacher(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
 
       // Enforce subscription plan teacher/staff quota
       const quotaCheck = await SubscriptionModel.checkQuota(schoolId, 'teachers');
@@ -153,7 +153,7 @@ class AdminTeacherController {
         );
       }
 
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const insertId = await TeacherModel.createTeacher(schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -166,27 +166,36 @@ class AdminTeacherController {
 
   static async updateTeacher(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin =
-        Boolean(req.user?.isSuperAdmin) ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin';
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const filterBranchId = scope.branchId;
+      const { branch_id: rawBodyBranchId, branchId: rawBodyBranchIdCamel, ...cleanBody } = req.body || {};
 
-      const headerBranch = req.headers['x-branch-id'] || req.headers['x-branch'] || req.query?.branch_id || req.query?.branchId || null;
-      const filterBranchId = isSuperAdmin ? headerBranch : (req.branchId || req.user?.branch_id || req.user?.branchId || null);
-      const targetBranchId = req.body.branch_id || req.body.branchId || filterBranchId || undefined;
+      let targetBranchId = undefined;
+      if (rawBodyBranchId !== undefined || rawBodyBranchIdCamel !== undefined) {
+        const rawCandidate = rawBodyBranchId !== undefined ? rawBodyBranchId : rawBodyBranchIdCamel;
+        const parsedCandidate = DataScope.parseBranchId(rawCandidate);
+        if (!scope.isSuperAdmin) {
+          if (parsedCandidate && filterBranchId && parsedCandidate !== Number(filterBranchId)) {
+            return ApiResponse.error(res, 'Only Super Admin can reassign a teacher to a different branch.', null, 403);
+          }
+        } else if (rawCandidate !== null && String(rawCandidate).trim() !== '') {
+          if (!parsedCandidate) {
+            return ApiResponse.error(res, 'Invalid branch selected for this school.', null, 400);
+          }
+          targetBranchId = await scope.resolveBranchForCreate(parsedCandidate);
+        }
+      }
 
       const updated = await TeacherModel.updateTeacher(
         req.params.id,
         schoolId,
         {
-          ...req.body,
+          ...cleanBody,
           ...(targetBranchId !== undefined ? { branch_id: targetBranchId } : {}),
         },
-        filterBranchId
+        filterBranchId,
+        { isSuperAdmin: scope.isSuperAdmin }
       );
       if (!updated) return ApiResponse.error(res, 'Teacher record not found.', null, 404);
       return ApiResponse.success(res, 'Teacher updated successfully.', null);
@@ -197,9 +206,8 @@ class AdminTeacherController {
 
   static async deleteTeacher(req, res, next) {
     try {
-      const schoolId = AdminTeacherController.getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const deleted = await TeacherModel.deleteTeacher(req.params.id, schoolId, branchId);
+      const scope = DataScope.getDataScope(req);
+      const deleted = await TeacherModel.deleteTeacher(req.params.id, scope.schoolId, scope.branchId);
       if (!deleted) return ApiResponse.error(res, 'Teacher record not found.', null, 404);
       return ApiResponse.success(res, 'Teacher deleted successfully.', null);
     } catch (error) {

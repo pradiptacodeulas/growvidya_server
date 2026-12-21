@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const { parsePagination, buildPagination } = require('../utils/pagination.util');
 
 class SupportTicketModel {
@@ -156,12 +157,13 @@ class SupportTicketModel {
    * Get KPI counts for a single school
    */
   static async getSchoolTicketCounts(school_id, branch_id = null) {
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
     const conditions = ['school_id = ?'];
     const params = [Number(school_id)];
 
-    if (branch_id && branch_id !== 'all') {
-      conditions.push('(branch_id = ? OR branch_id IS NULL)');
-      params.push(Number(branch_id));
+    if (cleanBranchId) {
+      conditions.push('branch_id = ?');
+      params.push(cleanBranchId);
     }
 
     const where = `WHERE ${conditions.join(' AND ')}`;
@@ -200,12 +202,13 @@ class SupportTicketModel {
     limit,
   } = {}) {
     const { page: pageNum, limit: pageSize, offset } = parsePagination({ page, limit });
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
     const conditions = ['st.school_id = ?'];
     const params = [Number(school_id)];
 
-    if (branch_id && branch_id !== 'all') {
-      conditions.push('(st.branch_id = ? OR st.branch_id IS NULL)');
-      params.push(Number(branch_id));
+    if (cleanBranchId) {
+      conditions.push('st.branch_id = ?');
+      params.push(cleanBranchId);
     }
 
     if (status && status !== 'all') {
@@ -274,9 +277,9 @@ class SupportTicketModel {
   /**
    * Get single ticket + conversation messages for a school
    */
-  static async getTicketByIdForSchool(id, school_id) {
-    const [rows] = await pool.query(
-      `SELECT
+  static async getTicketByIdForSchool(id, school_id, branch_id = null) {
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
+    let sql = `SELECT
         st.*,
         bm.branch_name,
         TRIM(CONCAT_WS(' ', um.first_name, um.last_name)) AS created_by_name,
@@ -286,10 +289,14 @@ class SupportTicketModel {
        LEFT JOIN branch_master bm ON st.branch_id = bm.id
        LEFT JOIN user_master um ON st.created_by_admin_id = um.id
        LEFT JOIN saas_admin_users sau ON st.assigned_to_saas_admin_id = sau.id
-       WHERE st.id = ? AND st.school_id = ?
-       LIMIT 1`,
-      [Number(id), Number(school_id)]
-    );
+       WHERE st.id = ? AND st.school_id = ?`;
+    const params = [Number(id), Number(school_id)];
+    if (cleanBranchId) {
+      sql += ` AND st.branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    sql += ` LIMIT 1`;
+    const [rows] = await pool.query(sql, params);
 
     if (rows.length === 0) return null;
     const ticket = rows[0];
@@ -321,20 +328,27 @@ class SupportTicketModel {
   static async addSchoolReply({
     ticket_id,
     school_id,
+    branch_id = null,
     sender_id,
     sender_name,
     message,
     attachment_url = null,
     attachment_name = null,
   }) {
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
-      const [tickets] = await conn.query(
-        'SELECT id, status FROM support_tickets WHERE id = ? AND school_id = ? LIMIT 1 FOR UPDATE',
-        [Number(ticket_id), Number(school_id)]
-      );
+      let lockSql = 'SELECT id, status FROM support_tickets WHERE id = ? AND school_id = ?';
+      const lockParams = [Number(ticket_id), Number(school_id)];
+      if (cleanBranchId) {
+        lockSql += ' AND branch_id = ?';
+        lockParams.push(cleanBranchId);
+      }
+      lockSql += ' LIMIT 1 FOR UPDATE';
+
+      const [tickets] = await conn.query(lockSql, lockParams);
 
       if (tickets.length === 0) {
         await conn.rollback();
@@ -358,19 +372,22 @@ class SupportTicketModel {
         ]
       );
 
-      await conn.query(
-        `UPDATE support_tickets
+      let updSql = `UPDATE support_tickets
          SET status = ?,
              last_reply_at = NOW(),
              last_reply_by = 'school',
              resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
              updated_at = NOW()
-         WHERE id = ?`,
-        [nextStatus, nextStatus, Number(ticket_id)]
-      );
+         WHERE id = ? AND school_id = ?`;
+      const updParams = [nextStatus, nextStatus, Number(ticket_id), Number(school_id)];
+      if (cleanBranchId) {
+        updSql += ` AND branch_id = ?`;
+        updParams.push(cleanBranchId);
+      }
+      await conn.query(updSql, updParams);
 
       await conn.commit();
-      return await SupportTicketModel.getTicketByIdForSchool(ticket_id, school_id);
+      return await SupportTicketModel.getTicketByIdForSchool(ticket_id, school_id, cleanBranchId);
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -382,18 +399,22 @@ class SupportTicketModel {
   /**
    * Close or reopen ticket by school
    */
-  static async updateStatusBySchool(ticket_id, school_id, status = 'closed') {
+  static async updateStatusBySchool(ticket_id, school_id, status = 'closed', branch_id = null) {
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
     const safeStatus = status === 'open' ? 'open' : 'closed';
-    const [result] = await pool.query(
-      `UPDATE support_tickets
+    let sql = `UPDATE support_tickets
        SET status = ?,
            closed_at = CASE WHEN ? = 'closed' THEN NOW() ELSE NULL END,
            updated_at = NOW()
-       WHERE id = ? AND school_id = ?`,
-      [safeStatus, safeStatus, Number(ticket_id), Number(school_id)]
-    );
+       WHERE id = ? AND school_id = ?`;
+    const params = [safeStatus, safeStatus, Number(ticket_id), Number(school_id)];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    const [result] = await pool.query(sql, params);
     if (result.affectedRows === 0) return null;
-    return await SupportTicketModel.getTicketByIdForSchool(ticket_id, school_id);
+    return await SupportTicketModel.getTicketByIdForSchool(ticket_id, school_id, cleanBranchId);
   }
 
   // =========================================================================

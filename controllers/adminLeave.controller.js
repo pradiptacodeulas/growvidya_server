@@ -3,6 +3,7 @@ const AnnouncementModel = require('../models/announcement.model');
 const PushNotificationService = require('../services/pushNotification.service');
 const { getIO, getUserRoom } = require('../services/socket.service');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 const formatReadableDate = (ymd) => {
   if (!ymd) return '';
@@ -44,7 +45,10 @@ class AdminLeaveController {
       const leaveName = decisionInfo.leave_name ? String(decisionInfo.leave_name).trim() : '';
       const recipientRole = Number(decisionInfo.role) === 2 ? 'teacher' : Number(decisionInfo.role) === 3 ? 'driver' : 'staff';
       const staffId = Number(decisionInfo.staff_id);
-      const branchId = decisionInfo.branch_id || null;
+      let branchId = DataScope.parseBranchId(decisionInfo.branch_id);
+      if (!branchId) {
+        branchId = await DataScope.getMainBranchId(schoolId);
+      }
 
       let dateSummary = '';
       if (isSingleDate && decisionInfo.date) {
@@ -173,9 +177,10 @@ class AdminLeaveController {
 
   static async getAllLeaves(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const { name, role, staff_id, date, status } = req.query;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const branchId = scope.branchId;
 
       const leaves = await LeaveModel.getAllLeaves(schoolId, { name, role, staff_id, date, status, branchId });
       return ApiResponse.success(res, 'Leaves fetched successfully.', { leaves });
@@ -186,8 +191,9 @@ class AdminLeaveController {
 
   static async getLeaveById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { id } = req.params;
 
       const leave = await LeaveModel.getLeaveById(schoolId, id, branchId);
@@ -203,9 +209,10 @@ class AdminLeaveController {
 
   static async createLeave(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const { role, staff_id, leave_id, duration, document, leave_reason, dates } = req.body;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const callerBranchId = scope.branchId;
 
       if (!role || !staff_id || !leave_id || !duration) {
         return ApiResponse.error(res, 'Role, staff, leave type, and duration are required.', null, 400);
@@ -214,6 +221,10 @@ class AdminLeaveController {
       if (!Array.isArray(dates) || dates.length === 0) {
         return ApiResponse.error(res, 'At least one leave date is required.', null, 400);
       }
+
+      // Verify applicant belongs to this school (and caller's branch when branch-scoped)
+      const applicant = await LeaveModel.verifyApplicantInScope(schoolId, Number(role), Number(staff_id), callerBranchId);
+      const applicantBranchId = applicant.branch_id || callerBranchId || (await DataScope.getMainBranchId(schoolId));
 
       // Format current date in local YYYY-MM-DD
       const now = new Date();
@@ -261,6 +272,13 @@ class AdminLeaveController {
       if (!quota || !quota.leave_exists || quota.leave_status !== 1) {
         return ApiResponse.error(res, 'Selected leave type is invalid or inactive.', null, 400);
       }
+      if (Number(quota.leave_role) !== Number(role)) {
+        return ApiResponse.error(res, 'Selected leave type does not match the applicant role.', null, 400);
+      }
+      const quotaBranchId = DataScope.parseBranchId(quota.leave_branch_id);
+      if (applicantBranchId && (!quotaBranchId || quotaBranchId !== applicantBranchId)) {
+        return ApiResponse.error(res, 'Selected leave type does not belong to the applicant branch.', null, 400);
+      }
 
       if (quota.max_quota > 0) {
         const uniqueDates = [...new Set(sortedDates)];
@@ -298,13 +316,13 @@ class AdminLeaveController {
         document,
         leave_reason,
         dates,
-        branch_id: branchId,
+        branch_id: callerBranchId,
       });
 
       return ApiResponse.success(res, 'Leave applied successfully.', { leaveId }, 201);
     } catch (error) {
-      if (error.statusCode === 400) {
-        return ApiResponse.error(res, error.message, null, 400);
+      if (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
       }
       next(error);
     }
@@ -312,8 +330,9 @@ class AdminLeaveController {
 
   static async updateLeaveStatus(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { id } = req.params;
       const { status } = req.body;
 
@@ -338,8 +357,8 @@ class AdminLeaveController {
         }
       );
     } catch (error) {
-      if (error.statusCode === 400 || error.message.startsWith('Cannot approve')) {
-        return ApiResponse.error(res, error.message, null, 400);
+      if (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404 || error.message.startsWith('Cannot approve')) {
+        return ApiResponse.error(res, error.message, null, error.statusCode || 400);
       }
       next(error);
     }
@@ -347,8 +366,9 @@ class AdminLeaveController {
 
   static async updateLeaveDateStatus(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { dateId } = req.params;
       const { status } = req.body;
 
@@ -373,8 +393,8 @@ class AdminLeaveController {
         }
       );
     } catch (error) {
-      if (error.statusCode === 400 || error.message.startsWith('Cannot approve')) {
-        return ApiResponse.error(res, error.message, null, 400);
+      if (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404 || error.message.startsWith('Cannot approve')) {
+        return ApiResponse.error(res, error.message, null, error.statusCode || 400);
       }
       next(error);
     }
@@ -382,10 +402,10 @@ class AdminLeaveController {
 
   static async getLeaveTypes(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const { role, staff_id, active_only } = req.query;
-      const rawBranch = req.branchId !== undefined ? req.branchId : (req.query.branch_id || req.query.branchId || null);
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const branchId = scope.branchId;
 
       const types = await LeaveModel.getLeaveTypes(schoolId, role, branchId, {
         staffId: staff_id || null,
@@ -399,9 +419,9 @@ class AdminLeaveController {
 
   static async getStaffByRole(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranch = req.branchId || req.query.branch_id || null;
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const role = Number(req.params.role);
 
       const staff = await LeaveModel.getStaffByRole(schoolId, role, branchId);
@@ -413,9 +433,9 @@ class AdminLeaveController {
 
   static async getLeaveTypeById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranch = req.branchId !== undefined ? req.branchId : (req.query.branch_id || req.query.branchId || null);
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { id } = req.params;
 
       const type = await LeaveModel.getLeaveTypeById(schoolId, id, branchId);
@@ -430,9 +450,9 @@ class AdminLeaveController {
 
   static async createLeaveType(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranch = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { role, leave_name, need_document, is_paid, no_leave, sort_order, status, leaveRows } = req.body;
 
       if (!role) {
@@ -460,8 +480,8 @@ class AdminLeaveController {
       }, branchId);
       return ApiResponse.success(res, 'Leave assignment created successfully.', { id }, 201);
     } catch (error) {
-      if (error.statusCode === 400) {
-        return ApiResponse.error(res, error.message, null, 400);
+      if (error.statusCode === 400 || error.statusCode === 403) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
       }
       next(error);
     }
@@ -469,9 +489,13 @@ class AdminLeaveController {
 
   static async updateLeaveType(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranch = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || null;
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let targetBranchId = null;
+      const rawBodyBranch = req.body?.branch_id ?? req.body?.branchId;
+      if (scope.isSuperAdmin && rawBodyBranch !== undefined && rawBodyBranch !== null && rawBodyBranch !== '' && rawBodyBranch !== 'all') {
+        targetBranchId = await scope.resolveBranchForCreate(rawBodyBranch);
+      }
       const { id } = req.params;
       const { role, leave_name, need_document, is_paid, no_leave, sort_order, status } = req.body;
 
@@ -483,16 +507,16 @@ class AdminLeaveController {
         no_leave,
         sort_order,
         status,
-        branch_id: branchId,
-      }, req.branchId || null);
+        branch_id: targetBranchId,
+      }, scope.branchId);
 
       if (!updated) {
         return ApiResponse.error(res, 'Leave assignment not found.', null, 404);
       }
       return ApiResponse.success(res, 'Leave assignment updated successfully.');
     } catch (error) {
-      if (error.statusCode === 400) {
-        return ApiResponse.error(res, error.message, null, 400);
+      if (error.statusCode === 400 || error.statusCode === 403) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
       }
       next(error);
     }
@@ -500,9 +524,9 @@ class AdminLeaveController {
 
   static async deleteLeaveType(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranch = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { id } = req.params;
 
       const deleted = await LeaveModel.deleteLeaveType(schoolId, id, branchId);
@@ -517,11 +541,15 @@ class AdminLeaveController {
 
   static async deleteLeave(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { id } = req.params;
 
-      await LeaveModel.deleteLeave(schoolId, id, branchId);
+      const deleted = await LeaveModel.deleteLeave(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Leave application not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Leave application deleted successfully.');
     } catch (error) {
       next(error);

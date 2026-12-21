@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const ApiResponse = require('../utils/api.response');
 const LeaveModel = require('../models/leave.model');
 const PushNotificationService = require('../services/pushNotification.service');
@@ -37,6 +38,23 @@ class TeacherLeaveController {
     return Number(schoolId);
   }
 
+  static async resolveActorBranchId(req, schoolId, staffId, leaveRole) {
+    let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+    if (!branchId && staffId && schoolId) {
+      try {
+        const table = Number(leaveRole) === 1 ? 'user_master' : 'teacher_master';
+        const [rows] = await pool.query(
+          `SELECT branch_id FROM ${table} WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+          [staffId, schoolId]
+        );
+        if (rows && rows[0]?.branch_id) {
+          branchId = DataScope.parseBranchId(rows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+    return branchId;
+  }
+
   /**
    * Fetch all applied leaves strictly for the logged-in teacher or admin/staff user
    */
@@ -44,7 +62,7 @@ class TeacherLeaveController {
     try {
       const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
-      const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const branchId = await TeacherLeaveController.resolveActorBranchId(req, schoolId, staffId, leaveRole);
       const { search } = req.query;
 
       let sql = `
@@ -104,7 +122,7 @@ class TeacherLeaveController {
       const params = [schoolId, leaveRole, staffId];
 
       if (branchId) {
-        sql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
+        sql += ` AND l.branch_id = ?`;
         params.push(Number(branchId));
       }
 
@@ -130,7 +148,7 @@ class TeacherLeaveController {
     try {
       const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
-      const branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const branchId = await TeacherLeaveController.resolveActorBranchId(req, schoolId, staffId, leaveRole);
       const { id } = req.params;
 
       let sql = `SELECT 
@@ -188,7 +206,7 @@ class TeacherLeaveController {
 
       const params = [id, leaveRole, staffId, schoolId];
       if (branchId) {
-        sql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
+        sql += ` AND l.branch_id = ?`;
         params.push(Number(branchId));
       }
 
@@ -239,8 +257,7 @@ class TeacherLeaveController {
     try {
       const schoolId = TeacherLeaveController.getSchoolId(req);
       const { staffId, leaveRole } = TeacherLeaveController.getLeaveActor(req);
-      const rawBranch = req.branchId || req.user?.branch_id || req.user?.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all') ? Number(rawBranch) : null;
+      const branchId = await TeacherLeaveController.resolveActorBranchId(req, schoolId, staffId, leaveRole);
 
       const typesWithQuota = await LeaveModel.getLeaveTypes(schoolId, leaveRole, branchId, {
         staffId,
@@ -261,7 +278,7 @@ class TeacherLeaveController {
     try {
       const { staffId, leaveRole, isAdminPortal } = TeacherLeaveController.getLeaveActor(req);
       const schoolId = TeacherLeaveController.getSchoolId(req);
-      let branchId = req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      let branchId = await TeacherLeaveController.resolveActorBranchId(req, schoolId, staffId, leaveRole);
       const { leave_id, duration, document, leave_reason, dates = [] } = req.body;
 
       if (!leave_id || !duration) {
@@ -317,6 +334,15 @@ class TeacherLeaveController {
       const quota = await LeaveModel.getStaffLeaveQuota(schoolId, leaveRole, staffId, Number(leave_id));
       if (!quota || !quota.leave_exists || quota.leave_status !== 1) {
         return ApiResponse.error(res, 'Selected leave type is invalid or inactive.', null, 400);
+      }
+
+      if (branchId && (!quota.leave_branch_id || Number(quota.leave_branch_id) !== Number(branchId))) {
+        return ApiResponse.error(
+          res,
+          'Access denied: Selected leave type does not belong to your campus branch.',
+          null,
+          403
+        );
       }
 
       if (quota.max_quota > 0) {

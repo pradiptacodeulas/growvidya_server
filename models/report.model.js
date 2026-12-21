@@ -1,62 +1,53 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class ReportModel {
   /**
    * Fetches dropdown options (academic years, shifts, classes, sections) for reports
    */
   static async getFilterOptions(schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
     // 1. Academic Years filtered by schoolId and branchId
     let yearQuery = `SELECT id, school_id, branch_id, academic_year, start_date, end_date, is_current, status
        FROM academic_year_master 
        WHERE school_id = ? AND (status = 1 OR status IS NULL) AND (status != 4 OR status IS NULL)`;
     const yearParams = [schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       yearQuery += ` AND branch_id = ?`;
-      yearParams.push(Number(branchId));
+      yearParams.push(cleanBranchId);
     }
     yearQuery += ` ORDER BY is_current DESC, id ASC`;
-    let [years] = await pool.query(yearQuery, yearParams);
+    const [years] = await pool.query(yearQuery, yearParams);
 
-    // Fallback for single-branch schools where academic years have branch_id IS NULL
-    if (branchId && (!years || years.length === 0)) {
-      const [nullBranchYears] = await pool.query(
-        `SELECT id, school_id, branch_id, academic_year, start_date, end_date, is_current, status
-         FROM academic_year_master 
-         WHERE school_id = ? AND branch_id IS NULL AND (status = 1 OR status IS NULL) AND (status != 4 OR status IS NULL)
-         ORDER BY is_current DESC, id ASC`,
-        [schoolId]
-      );
-      years = nullBranchYears || [];
-    }
-
-    // 2. Shifts
+    // 2. Shifts (strict branch isolation)
     let shiftQuery = `SELECT id, shift_name, start_time, end_time 
        FROM shift_master 
        WHERE school_id = ? AND status = 1`;
     const shiftParams = [schoolId];
-    if (branchId) {
-      shiftQuery += ` AND (branch_id = ? OR branch_id IS NULL OR id IN (SELECT DISTINCT shift_id FROM class_master WHERE school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND shift_id IS NOT NULL AND status = 1))`;
-      shiftParams.push(Number(branchId), schoolId, Number(branchId));
+    if (cleanBranchId) {
+      shiftQuery += ` AND branch_id = ?`;
+      shiftParams.push(cleanBranchId);
     }
     shiftQuery += ` ORDER BY id ASC`;
     const [shifts] = await pool.query(shiftQuery, shiftParams);
 
-    // 3. Classes with Shift ID
+    // 3. Classes with Shift ID (strict branch isolation)
     let classQuery = `SELECT id, school_id, branch_id, shift_id, class_name, sort_order FROM class_master WHERE school_id = ? AND status = 1`;
     const classParams = [schoolId];
-    if (branchId) {
-      classQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      classParams.push(Number(branchId));
+    if (cleanBranchId) {
+      classQuery += ` AND branch_id = ?`;
+      classParams.push(cleanBranchId);
     }
     classQuery += ` ORDER BY sort_order ASC, id ASC`;
     const [classes] = await pool.query(classQuery, classParams);
 
-    // 4. Sections with Class ID
+    // 4. Sections with Class ID (strict branch isolation)
     let secQuery = `SELECT id, school_id, branch_id, class_id, section_name, capacity FROM section_master WHERE school_id = ? AND status = 1`;
     const secParams = [schoolId];
-    if (branchId) {
-      secQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      secParams.push(Number(branchId));
+    if (cleanBranchId) {
+      secQuery += ` AND branch_id = ?`;
+      secParams.push(cleanBranchId);
     }
     secQuery += ` ORDER BY sort_order ASC, id ASC`;
     const [sections] = await pool.query(secQuery, secParams);
@@ -163,12 +154,13 @@ class ReportModel {
       statusLabel = 'Graduated';
     }
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const whereConditions = [`s.school_id = ?`, statusCondition];
     const queryParams = [schoolId];
 
-    if (branchId) {
-      whereConditions.push(`(s.branch_id = ? OR s.branch_id IS NULL)`);
-      queryParams.push(Number(branchId));
+    if (cleanBranchId) {
+      whereConditions.push(`s.branch_id = ?`);
+      queryParams.push(cleanBranchId);
     }
 
     if (academicYearId) {
@@ -215,10 +207,13 @@ class ReportModel {
     const joinsClause = `
       FROM student_master s
       LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-      LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
+      LEFT JOIN class_master cm ON cm.school_id = s.school_id
+        AND (cm.id = COALESCE(scl.class_id, s.class) OR (cm.class_name = COALESCE(scl.class_id, s.class) AND cm.branch_id = s.branch_id))
       LEFT JOIN shift_master sh ON cm.shift_id = sh.id
-      LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-      LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
+      LEFT JOIN section_master sec ON sec.school_id = s.school_id
+        AND (sec.id = COALESCE(scl.section_id, s.section) OR (sec.section_name = COALESCE(scl.section_id, s.section) AND sec.branch_id = s.branch_id))
+      LEFT JOIN academic_year_master ay ON ay.school_id = s.school_id
+        AND (ay.id = COALESCE(scl.academic_year, s.academic_year) OR (ay.academic_year = COALESCE(scl.academic_year, s.academic_year) AND ay.branch_id = s.branch_id))
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN student_to_parent stp ON s.id = stp.student_id
       LEFT JOIN parent_info p ON (stp.father_id = p.id OR stp.guardian_id = p.id)
@@ -281,10 +276,13 @@ class ReportModel {
     };
 
     if (academicYearId) {
-      const [yRow] = await pool.query(
-        `SELECT academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`,
-        [academicYearId, schoolId]
-      );
+      let ySql = `SELECT academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`;
+      const yParams = [academicYearId, schoolId];
+      if (cleanBranchId) {
+        ySql += ` AND branch_id = ?`;
+        yParams.push(cleanBranchId);
+      }
+      const [yRow] = await pool.query(ySql, yParams);
       if (yRow.length > 0) {
         if (yRow[0].start_date && yRow[0].end_date) {
           const s = new Date(yRow[0].start_date).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
@@ -297,30 +295,39 @@ class ReportModel {
     }
 
     if (shiftId) {
-      const [shRow] = await pool.query(
-        `SELECT shift_name FROM shift_master WHERE id = ? AND school_id = ?`,
-        [shiftId, schoolId]
-      );
+      let shSql = `SELECT shift_name FROM shift_master WHERE id = ? AND school_id = ?`;
+      const shParams = [shiftId, schoolId];
+      if (cleanBranchId) {
+        shSql += ` AND branch_id = ?`;
+        shParams.push(cleanBranchId);
+      }
+      const [shRow] = await pool.query(shSql, shParams);
       if (shRow.length > 0) {
         summary.shift = shRow[0].shift_name.trim();
       }
     }
 
     if (classId) {
-      const [cRow] = await pool.query(
-        `SELECT class_name FROM class_master WHERE id = ? AND school_id = ?`,
-        [classId, schoolId]
-      );
+      let cSql = `SELECT class_name FROM class_master WHERE id = ? AND school_id = ?`;
+      const cParams = [classId, schoolId];
+      if (cleanBranchId) {
+        cSql += ` AND branch_id = ?`;
+        cParams.push(cleanBranchId);
+      }
+      const [cRow] = await pool.query(cSql, cParams);
       if (cRow.length > 0) {
         summary.className = cRow[0].class_name;
       }
     }
 
     if (sectionId) {
-      const [secRow] = await pool.query(
-        `SELECT section_name FROM section_master WHERE id = ? AND school_id = ?`,
-        [sectionId, schoolId]
-      );
+      let secSql = `SELECT section_name FROM section_master WHERE id = ? AND school_id = ?`;
+      const secParams = [sectionId, schoolId];
+      if (cleanBranchId) {
+        secSql += ` AND branch_id = ?`;
+        secParams.push(cleanBranchId);
+      }
+      const [secRow] = await pool.query(secSql, secParams);
       if (secRow.length > 0) {
         summary.sectionName = secRow[0].section_name;
       }
@@ -374,6 +381,7 @@ class ReportModel {
       });
     }
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let entities = [];
     let total = 0;
 
@@ -382,9 +390,9 @@ class ReportModel {
       let whereConditions = [`t.school_id = ?`, `t.status != 4`];
       let queryParams = [schoolId];
 
-      if (branchId) {
-        whereConditions.push(`(t.branch_id = ? OR t.branch_id IS NULL)`);
-        queryParams.push(Number(branchId));
+      if (cleanBranchId) {
+        whereConditions.push(`t.branch_id = ?`);
+        queryParams.push(cleanBranchId);
       }
 
       if (search) {
@@ -422,12 +430,15 @@ class ReportModel {
       if (rows.length > 0) {
         const teacherIds = rows.map((r) => r.entity_id);
         const placeholders = teacherIds.map(() => '?').join(',');
-        const [attRecords] = await pool.query(
-          `SELECT teacher_id AS entity_id, attendance, DAY(date) AS day_num 
+        let tAttSql = `SELECT teacher_id AS entity_id, attendance, DAY(date) AS day_num 
            FROM teacher_attendance 
-           WHERE school_id = ? AND teacher_id IN (${placeholders}) AND date BETWEEN ? AND ? AND (status != 4 OR status IS NULL)`,
-          [schoolId, ...teacherIds, startDateTime, endDateTime]
-        );
+           WHERE school_id = ? AND teacher_id IN (${placeholders}) AND date BETWEEN ? AND ? AND (status != 4 OR status IS NULL)`;
+        const tAttParams = [schoolId, ...teacherIds, startDateTime, endDateTime];
+        if (cleanBranchId) {
+          tAttSql += ` AND branch_id = ?`;
+          tAttParams.push(cleanBranchId);
+        }
+        const [attRecords] = await pool.query(tAttSql, tAttParams);
 
         const attMap = {};
         for (const rec of attRecords) {
@@ -487,9 +498,9 @@ class ReportModel {
       let whereConditions = [`u.school_id = ?`, `u.status = 1`];
       let queryParams = [schoolId];
 
-      if (branchId) {
-        whereConditions.push(`(u.branch_id = ? OR u.branch_id IS NULL)`);
-        queryParams.push(Number(branchId));
+      if (cleanBranchId) {
+        whereConditions.push(`u.branch_id = ?`);
+        queryParams.push(cleanBranchId);
       }
 
       if (search) {
@@ -524,12 +535,15 @@ class ReportModel {
       if (rows.length > 0) {
         const userIds = rows.map((r) => r.entity_id);
         const placeholders = userIds.map(() => '?').join(',');
-        const [attRecords] = await pool.query(
-          `SELECT user_master_id AS entity_id, attendance, DAY(date) AS day_num 
+        let uAttSql = `SELECT user_master_id AS entity_id, attendance, DAY(date) AS day_num 
            FROM user_master_attendance 
-           WHERE school_id = ? AND user_master_id IN (${placeholders}) AND date BETWEEN ? AND ?`,
-          [schoolId, ...userIds, startDateTime, endDateTime]
-        );
+           WHERE school_id = ? AND user_master_id IN (${placeholders}) AND date BETWEEN ? AND ?`;
+        const uAttParams = [schoolId, ...userIds, startDateTime, endDateTime];
+        if (cleanBranchId) {
+          uAttSql += ` AND branch_id = ?`;
+          uAttParams.push(cleanBranchId);
+        }
+        const [attRecords] = await pool.query(uAttSql, uAttParams);
 
         const attMap = {};
         for (const rec of attRecords) {
@@ -589,9 +603,9 @@ class ReportModel {
       let whereConditions = [`s.school_id = ?`, academicYearId ? `s.status IN (1, 2)` : `s.status = 1`];
       let queryParams = [schoolId];
 
-      if (branchId) {
-        whereConditions.push(`(s.branch_id = ? OR s.branch_id IS NULL)`);
-        queryParams.push(Number(branchId));
+      if (cleanBranchId) {
+        whereConditions.push(`s.branch_id = ?`);
+        queryParams.push(cleanBranchId);
       }
 
       if (academicYearId) {
@@ -621,6 +635,16 @@ class ReportModel {
       }
 
       const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
+      const studentAttJoins = `
+        FROM student_master s
+        LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
+        LEFT JOIN class_master cm ON cm.school_id = s.school_id
+          AND (cm.id = COALESCE(scl.class_id, s.class) OR (cm.class_name = COALESCE(scl.class_id, s.class) AND cm.branch_id = s.branch_id))
+        LEFT JOIN section_master sec ON sec.school_id = s.school_id
+          AND (sec.id = COALESCE(scl.section_id, s.section) OR (sec.section_name = COALESCE(scl.section_id, s.section) AND sec.branch_id = s.branch_id))
+        LEFT JOIN academic_year_master ay ON ay.school_id = s.school_id
+          AND (ay.id = COALESCE(scl.academic_year, s.academic_year) OR (ay.academic_year = COALESCE(scl.academic_year, s.academic_year) AND ay.branch_id = s.branch_id))
+      `;
       const sql = `
         SELECT 
           s.id AS entity_id,
@@ -633,11 +657,7 @@ class ReportModel {
           COALESCE(scl.roll_number, s.roll_number, '') AS roll_number,
           cm.class_name,
           sec.section_name
-        FROM student_master s
-        LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-        LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
-        LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-        LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
+        ${studentAttJoins}
         ${whereClause}
         GROUP BY s.id
         ORDER BY COALESCE(scl.roll_number, s.roll_number) ASC, s.first_name ASC
@@ -646,11 +666,7 @@ class ReportModel {
 
       const countSql = `
         SELECT COUNT(DISTINCT s.id) AS total
-        FROM student_master s
-        LEFT JOIN student_class scl ON s.id = scl.student_id AND scl.status = 1
-        LEFT JOIN class_master cm ON (cm.id = COALESCE(scl.class_id, s.class) OR cm.class_name = COALESCE(scl.class_id, s.class))
-        LEFT JOIN section_master sec ON (sec.id = COALESCE(scl.section_id, s.section) OR sec.section_name = COALESCE(scl.section_id, s.section))
-        LEFT JOIN academic_year_master ay ON (ay.id = COALESCE(scl.academic_year, s.academic_year) OR ay.academic_year = COALESCE(scl.academic_year, s.academic_year))
+        ${studentAttJoins}
         ${whereClause}
       `;
 
@@ -662,12 +678,15 @@ class ReportModel {
       if (rows.length > 0) {
         const studentIds = rows.map((r) => r.entity_id);
         const placeholders = studentIds.map(() => '?').join(',');
-        const [attRecords] = await pool.query(
-          `SELECT student_id AS entity_id, attendance, DAY(date) AS day_num 
+        let sAttSql = `SELECT student_id AS entity_id, attendance, DAY(date) AS day_num 
            FROM student_attendance 
-           WHERE school_id = ? AND student_id IN (${placeholders}) AND date BETWEEN ? AND ?`,
-          [schoolId, ...studentIds, startDateTime, endDateTime]
-        );
+           WHERE school_id = ? AND student_id IN (${placeholders}) AND date BETWEEN ? AND ?`;
+        const sAttParams = [schoolId, ...studentIds, startDateTime, endDateTime];
+        if (cleanBranchId) {
+          sAttSql += ` AND branch_id = ?`;
+          sAttParams.push(cleanBranchId);
+        }
+        const [attRecords] = await pool.query(sAttSql, sAttParams);
 
         const attMap = {};
         for (const rec of attRecords) {
@@ -747,6 +766,7 @@ class ReportModel {
       eDate = `${y}-${String(m).padStart(2, '0')}-${days} 23:59:59`;
     }
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const events = [];
 
     // 1. School Events
@@ -756,9 +776,9 @@ class ReportModel {
          WHERE school_id = ? AND status = 1 
            AND ((from_date BETWEEN ? AND ?) OR (to_date BETWEEN ? AND ?) OR (from_date <= ? AND to_date >= ?))`;
       const evParams = [schoolId, sDate, eDate, sDate, eDate, sDate, eDate];
-      if (branchId) {
+      if (cleanBranchId) {
         evQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        evParams.push(Number(branchId));
+        evParams.push(cleanBranchId);
       }
       const [evList] = await pool.query(evQuery, evParams);
       for (const ev of evList) {
@@ -784,9 +804,9 @@ class ReportModel {
          WHERE school_id = ? AND status = 1 
            AND ((from_date BETWEEN ? AND ?) OR (to_date BETWEEN ? AND ?) OR (from_date <= ? AND to_date >= ?))`;
       const holParams = [schoolId, sDate, eDate, sDate, eDate, sDate, eDate];
-      if (branchId) {
+      if (cleanBranchId) {
         holQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        holParams.push(Number(branchId));
+        holParams.push(cleanBranchId);
       }
       const [holList] = await pool.query(holQuery, holParams);
       for (const hol of holList) {
@@ -814,9 +834,9 @@ class ReportModel {
          LEFT JOIN subject_master sub ON es.subject_id = sub.id
          WHERE es.school_id = ? AND es.status = 1 AND es.date BETWEEN ? AND ?`;
       const examParams = [schoolId, sDate.substring(0, 10), eDate.substring(0, 10)];
-      if (branchId) {
+      if (cleanBranchId) {
         examQuery += ` AND es.branch_id = ?`;
-        examParams.push(Number(branchId));
+        examParams.push(cleanBranchId);
       }
       const [examList] = await pool.query(examQuery, examParams);
       for (const ex of examList) {
@@ -860,10 +880,7 @@ class ReportModel {
     } = {}
   ) {
     const numSchoolId = Number(schoolId);
-    const numBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const numBranchId = DataScope.parseBranchId(branchId);
 
     const whereConditions = ['s.school_id = ?'];
     const queryParams = [numSchoolId];
@@ -1068,7 +1085,7 @@ class ReportModel {
           WHERE sph.school_id = ? AND sph.student_id IN (${placeholders})
         `;
         if (numBranchId) {
-          promoSql += ` AND (sph.branch_id = ? OR sph.branch_id IS NULL)`;
+          promoSql += ` AND sph.branch_id = ?`;
           promoParams.push(numBranchId);
         }
         promoSql += ` ORDER BY sph.id DESC`;
@@ -1141,10 +1158,14 @@ class ReportModel {
 
     if (cleanAcademicYear && cleanAcademicYear.toLowerCase() !== 'all') {
       if (/^\d+$/.test(cleanAcademicYear)) {
-        const [yRow] = await pool.query(
-          `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ? LIMIT 1`,
-          [Number(cleanAcademicYear), numSchoolId]
-        );
+        let ySql = `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`;
+        const yParams = [Number(cleanAcademicYear), numSchoolId];
+        if (numBranchId) {
+          ySql += ` AND branch_id = ?`;
+          yParams.push(numBranchId);
+        }
+        ySql += ` LIMIT 1`;
+        const [yRow] = await pool.query(ySql, yParams);
         if (yRow.length > 0) {
           summary.academicYear = formatYearLabel(yRow[0]);
         }
@@ -1155,10 +1176,14 @@ class ReportModel {
 
     if (cleanClassId && cleanClassId.toLowerCase() !== 'all') {
       if (/^\d+$/.test(cleanClassId)) {
-        const [cRow] = await pool.query(
-          `SELECT class_name FROM class_master WHERE id = ? AND school_id = ? LIMIT 1`,
-          [Number(cleanClassId), numSchoolId]
-        );
+        let cSql = `SELECT class_name FROM class_master WHERE id = ? AND school_id = ?`;
+        const cParams = [Number(cleanClassId), numSchoolId];
+        if (numBranchId) {
+          cSql += ` AND branch_id = ?`;
+          cParams.push(numBranchId);
+        }
+        cSql += ` LIMIT 1`;
+        const [cRow] = await pool.query(cSql, cParams);
         if (cRow.length > 0) {
           summary.className = cRow[0].class_name;
         }
@@ -1169,10 +1194,14 @@ class ReportModel {
 
     if (cleanSectionId && cleanSectionId.toLowerCase() !== 'all') {
       if (/^\d+$/.test(cleanSectionId)) {
-        const [secRow] = await pool.query(
-          `SELECT section_name FROM section_master WHERE id = ? AND school_id = ? LIMIT 1`,
-          [Number(cleanSectionId), numSchoolId]
-        );
+        let secSql = `SELECT section_name FROM section_master WHERE id = ? AND school_id = ?`;
+        const secParams = [Number(cleanSectionId), numSchoolId];
+        if (numBranchId) {
+          secSql += ` AND branch_id = ?`;
+          secParams.push(numBranchId);
+        }
+        secSql += ` LIMIT 1`;
+        const [secRow] = await pool.query(secSql, secParams);
         if (secRow.length > 0) {
           summary.sectionName = secRow[0].section_name;
         }
@@ -1209,10 +1238,7 @@ class ReportModel {
     } = {}
   ) {
     const numSchoolId = Number(schoolId);
-    const numBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const numBranchId = DataScope.parseBranchId(branchId);
     const normalizedView = ['invoices', 'payments', 'defaulters'].includes(String(view || '').toLowerCase())
       ? String(view).toLowerCase()
       : 'invoices';
@@ -1225,7 +1251,7 @@ class ReportModel {
     const invParams = [numSchoolId];
 
     if (numBranchId) {
-      invWhere.push(`(fi.branch_id = ? OR fi.branch_id IS NULL)`);
+      invWhere.push(`COALESCE(fi.branch_id, sm.branch_id) = ?`);
       invParams.push(numBranchId);
     }
     if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
@@ -1290,14 +1316,19 @@ class ReportModel {
     const collectionRatePct =
       totalInvoiced > 0 ? Number(((totalCollected / totalInvoiced) * 100).toFixed(1)) : 0;
 
-    // Available payment methods for filter dropdown
-    const [methodRows] = await pool.query(
-      `SELECT DISTINCT TRIM(payment_method) AS method
-       FROM fee_payments
-       WHERE school_id = ? AND payment_method IS NOT NULL AND TRIM(payment_method) != ''
-       ORDER BY method ASC`,
-      [numSchoolId]
-    );
+    // Available payment methods for filter dropdown (scoped to branch when set)
+    let methodSql = `SELECT DISTINCT TRIM(fp.payment_method) AS method
+       FROM fee_payments fp
+       LEFT JOIN fee_invoices fi ON fp.invoice_id = fi.id
+       LEFT JOIN student_master sm ON fp.student_id = sm.id
+       WHERE fp.school_id = ? AND fp.payment_method IS NOT NULL AND TRIM(fp.payment_method) != ''`;
+    const methodParams = [numSchoolId];
+    if (numBranchId) {
+      methodSql += ` AND COALESCE(fp.branch_id, fi.branch_id, sm.branch_id) = ?`;
+      methodParams.push(numBranchId);
+    }
+    methodSql += ` ORDER BY method ASC`;
+    const [methodRows] = await pool.query(methodSql, methodParams);
     const paymentMethods = (methodRows || []).map((r) => r.method);
 
     let records = [];
@@ -1308,8 +1339,8 @@ class ReportModel {
       const payParams = [numSchoolId];
 
       if (numBranchId) {
-        payWhere.push(`(fp.branch_id = ? OR fp.branch_id IS NULL OR fi.branch_id = ?)`);
-        payParams.push(numBranchId, numBranchId);
+        payWhere.push(`COALESCE(fp.branch_id, fi.branch_id, sm.branch_id) = ?`);
+        payParams.push(numBranchId);
       }
       if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
         payWhere.push(`fi.academic_year_id = ?`);
@@ -1529,10 +1560,7 @@ class ReportModel {
   static async getExamReportOptions(schoolId, branchId = null) {
     const baseOptions = await ReportModel.getFilterOptions(schoolId, branchId);
     const numSchoolId = Number(schoolId);
-    const numBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const numBranchId = DataScope.parseBranchId(branchId);
 
     let examSql = `
       SELECT id, exam, academic_year, branch_id
@@ -1541,7 +1569,7 @@ class ReportModel {
     `;
     const examParams = [numSchoolId];
     if (numBranchId) {
-      examSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      examSql += ` AND branch_id = ?`;
       examParams.push(numBranchId);
     }
     examSql += ` ORDER BY id DESC`;
@@ -1577,16 +1605,13 @@ class ReportModel {
     } = {}
   ) {
     const numSchoolId = Number(schoolId);
-    const numBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const numBranchId = DataScope.parseBranchId(branchId);
 
     const whereConditions = [`er.school_id = ?`, `er.status = 1`, `sm.status != 4`];
     const queryParams = [numSchoolId];
 
     if (numBranchId) {
-      whereConditions.push(`(er.branch_id = ? OR er.branch_id IS NULL)`);
+      whereConditions.push(`COALESCE(er.branch_id, sm.branch_id) = ?`);
       queryParams.push(numBranchId);
     }
     if (academicYearId && String(academicYearId).toLowerCase() !== 'all') {
@@ -1755,10 +1780,7 @@ class ReportModel {
     } = {}
   ) {
     const numSchoolId = Number(schoolId);
-    const numBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const numBranchId = DataScope.parseBranchId(branchId);
 
     const whereConditions = [`es.school_id = ?`];
     const queryParams = [numSchoolId];

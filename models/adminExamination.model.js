@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminExaminationModel {
   static _admitCardTableReady = false;
@@ -142,7 +143,7 @@ class AdminExaminationModel {
         `;
         const cfgParams = [er.school_id, er.exam_id, er.class_id];
         if (er.branch_id) {
-          cfgSql += ` AND (esm.branch_id = ? OR esm.branch_id IS NULL)`;
+          cfgSql += ` AND esm.branch_id = ?`;
           cfgParams.push(er.branch_id);
         }
         const [cfgRows] = await pool.query(cfgSql, cfgParams);
@@ -152,11 +153,11 @@ class AdminExaminationModel {
       const maxMarks = configuredMax > 0 ? Number(configuredMax.toFixed(2)) : Number(((subjectCount || 1) * 100).toFixed(2));
       const percentage = maxMarks > 0 ? Number(((totalMarks / maxMarks) * 100).toFixed(1)) : 0;
 
-      // 3. Match grade_name from grade_settings for er.school_id
+      // 3. Match grade_name from grade_settings for er.school_id and er.branch_id
       const schoolGrades = allGrades.filter(
         (g) =>
           (Number(g.school_id) === Number(er.school_id) || g.school_id === null) &&
-          (!er.branch_id || !g.branch_id || Number(g.branch_id) === Number(er.branch_id))
+          (!er.branch_id || Number(g.branch_id) === Number(er.branch_id))
       );
       const gradeName = AdminExaminationModel.computeGrade(percentage, schoolGrades) || null;
 
@@ -219,30 +220,42 @@ class AdminExaminationModel {
   // =========================================================
   static async getCurrentAcademicYearId(schoolId, examId, branchId = null) {
     try {
+      const cleanBranchId = DataScope.parseBranchId(branchId);
       if (examId) {
-        const [ex] = await pool.query(
-          `SELECT academic_year FROM exam_master WHERE id = ? AND school_id = ?`,
-          [examId, schoolId]
-        );
+        let exSql = `SELECT academic_year FROM exam_master WHERE id = ? AND school_id = ?`;
+        const exParams = [examId, schoolId];
+        if (cleanBranchId) {
+          exSql += ` AND branch_id = ?`;
+          exParams.push(cleanBranchId);
+        }
+        const [ex] = await pool.query(`${exSql} LIMIT 1`, exParams);
         if (ex.length > 0 && ex[0].academic_year) {
           return parseInt(ex[0].academic_year, 10);
         }
       }
-      if (branchId && branchId !== 'all') {
-        const cleanBranchId = Number(branchId);
-        if (!Number.isNaN(cleanBranchId) && cleanBranchId > 0) {
-          const [branchRows] = await pool.query(
-            `SELECT id FROM academic_year_master 
-             WHERE school_id = ?
-               AND (branch_id = ? OR branch_id IS NULL)
-               AND is_current = 1 
-               AND (status != 4 OR status IS NULL) 
-             ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`,
-            [schoolId, cleanBranchId, cleanBranchId]
-          );
-          if (branchRows.length > 0 && branchRows[0].id) {
-            return branchRows[0].id;
-          }
+      if (cleanBranchId) {
+        const [branchRows] = await pool.query(
+          `SELECT id FROM academic_year_master 
+           WHERE school_id = ?
+             AND branch_id = ?
+             AND is_current = 1 
+             AND (status != 4 OR status IS NULL) 
+           ORDER BY id DESC LIMIT 1`,
+          [schoolId, cleanBranchId]
+        );
+        if (branchRows.length > 0 && branchRows[0].id) {
+          return branchRows[0].id;
+        }
+        const [branchFallback] = await pool.query(
+          `SELECT id FROM academic_year_master 
+           WHERE school_id = ?
+             AND branch_id = ?
+             AND (status != 4 OR status IS NULL) 
+           ORDER BY id DESC LIMIT 1`,
+          [schoolId, cleanBranchId]
+        );
+        if (branchFallback.length > 0 && branchFallback[0].id) {
+          return branchFallback[0].id;
         }
       }
       const [rows] = await pool.query(
@@ -277,6 +290,7 @@ class AdminExaminationModel {
   // =========================================================
 
   static async getAllGrades(schoolId, status, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let query = `
       SELECT 
         g.id,
@@ -294,9 +308,9 @@ class AdminExaminationModel {
     `;
     const params = [schoolId, schoolId];
 
-    if (branchId) {
+    if (cleanBranchId) {
       query += ` AND g.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (status !== undefined && status !== null && status !== '') {
@@ -312,6 +326,7 @@ class AdminExaminationModel {
   }
 
   static async getGradeById(id, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let query = `
       SELECT 
         g.id, 
@@ -332,22 +347,28 @@ class AdminExaminationModel {
       query += ` AND (g.school_id = ? OR ? IS NULL)`;
       params.push(schoolId, schoolId);
     }
-    if (branchId) {
+    if (cleanBranchId) {
       query += ` AND g.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(query, params);
     return rows[0] || null;
   }
 
   static async createGrade({ schoolId, branchId, gradeName, minPercentage, maxPercentage, status }) {
+    const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+      pool,
+      schoolId,
+      branchId,
+      { allowDefaultFallback: true }
+    );
     const query = `
       INSERT INTO grade_settings (school_id, branch_id, grade_name, min_percentage, max_percentage, status, created_on)
       VALUES (?, ?, ?, ?, ?, ?, NOW())
     `;
     const [result] = await pool.query(query, [
       schoolId,
-      branchId ? Number(branchId) : null,
+      resolvedBranchId,
       gradeName,
       minPercentage,
       maxPercentage,
@@ -356,7 +377,8 @@ class AdminExaminationModel {
     return result.insertId;
   }
 
-  static async updateGrade(id, { gradeName, minPercentage, maxPercentage, status, branchId, schoolId }) {
+  static async updateGrade(id, { gradeName, minPercentage, maxPercentage, status, branchId, scopeBranchId = null, schoolId }) {
+    const cleanScopeBranch = DataScope.parseBranchId(scopeBranchId);
     let query = `UPDATE grade_settings SET `;
     const params = [];
     const updates = [];
@@ -378,8 +400,16 @@ class AdminExaminationModel {
       params.push(status);
     }
     if (branchId !== undefined) {
-      updates.push('branch_id = ?');
-      params.push(branchId ? Number(branchId) : null);
+      const validatedNewBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+        pool,
+        schoolId,
+        branchId,
+        { allowDefaultFallback: false }
+      );
+      if (validatedNewBranchId) {
+        updates.push('branch_id = ?');
+        params.push(validatedNewBranchId);
+      }
     }
 
     if (updates.length === 0) return false;
@@ -391,17 +421,26 @@ class AdminExaminationModel {
       query += ` AND school_id = ?`;
       params.push(schoolId);
     }
+    if (cleanScopeBranch) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
+    }
 
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
   }
 
-  static async deleteGrade(id, schoolId) {
+  static async deleteGrade(id, schoolId, scopeBranchId = null) {
+    const cleanScopeBranch = DataScope.parseBranchId(scopeBranchId);
     let query = `UPDATE grade_settings SET status = 4 WHERE id = ?`;
     const params = [id];
     if (schoolId) {
       query += ` AND school_id = ?`;
       params.push(schoolId);
+    }
+    if (cleanScopeBranch) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanScopeBranch);
     }
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
@@ -487,9 +526,15 @@ class AdminExaminationModel {
   }
 
   static async createExam({ schoolId, branchId, academicYear, examName, status }) {
+    const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+      pool,
+      schoolId,
+      branchId,
+      { allowDefaultFallback: true }
+    );
     let resolvedYear = academicYear ? parseInt(academicYear, 10) : null;
     if (!resolvedYear) {
-      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, null, branchId);
+      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, null, resolvedBranchId);
     }
     const query = `
       INSERT INTO exam_master (school_id, branch_id, academic_year, exam, status, created_on)
@@ -497,7 +542,7 @@ class AdminExaminationModel {
     `;
     const [result] = await pool.query(query, [
       schoolId,
-      branchId ? Number(branchId) : null,
+      resolvedBranchId,
       resolvedYear,
       examName,
       status !== undefined ? parseInt(status, 10) : 1,
@@ -651,9 +696,23 @@ class AdminExaminationModel {
   }
 
   static async createExamType({ schoolId, branchId, academicYear, examId, examType, sortOrder, status }) {
+    let candidateBranchId = DataScope.parseBranchId(branchId);
+    if (!candidateBranchId && examId) {
+      const [exRows] = await pool.query(
+        `SELECT branch_id FROM exam_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        [examId, schoolId]
+      );
+      if (exRows && exRows[0]?.branch_id) candidateBranchId = Number(exRows[0].branch_id);
+    }
+    const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+      pool,
+      schoolId,
+      candidateBranchId,
+      { allowDefaultFallback: true }
+    );
     let resolvedYear = academicYear ? parseInt(academicYear, 10) : null;
     if (!resolvedYear) {
-      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId);
+      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId, resolvedBranchId);
     }
     const query = `
       INSERT INTO exam_type_master (school_id, branch_id, academic_year, exam_id, exam_type, sort_order, status, created_at)
@@ -661,7 +720,7 @@ class AdminExaminationModel {
     `;
     const [result] = await pool.query(query, [
       schoolId,
-      branchId ? Number(branchId) : null,
+      resolvedBranchId,
       resolvedYear,
       examId,
       examType,
@@ -858,25 +917,39 @@ class AdminExaminationModel {
     return { isLocked: false, lockReason: null };
   }
 
-  static async getTeacherAssignedSubjectIds({ schoolId, teacherId, classId }) {
+  static async getTeacherAssignedSubjectIds({ schoolId, teacherId, classId, branchId = null }) {
     if (!teacherId || !classId) return [];
     try {
-      const sql = `
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      let sql = `
         SELECT DISTINCT COALESCE(sm_target.id, tca.subject_id) AS subject_id 
         FROM teacher_class_assign tca 
-        LEFT JOIN subject_master sm_assigned ON sm_assigned.id = tca.subject_id 
+        LEFT JOIN subject_master sm_assigned ON sm_assigned.id = tca.subject_id AND sm_assigned.school_id = tca.school_id
         LEFT JOIN subject_master sm_target ON (
-          sm_target.id = tca.subject_id 
-          OR (LOWER(TRIM(sm_target.subject_name)) = LOWER(TRIM(sm_assigned.subject_name)) 
-              AND sm_target.class_id = tca.class_id 
-              AND sm_target.status = 1)
+          sm_target.school_id = tca.school_id
+          AND (
+            sm_target.id = tca.subject_id 
+            OR (LOWER(TRIM(sm_target.subject_name)) = LOWER(TRIM(sm_assigned.subject_name)) 
+                AND sm_target.class_id = tca.class_id 
+                AND sm_target.status = 1
+                ${cleanBranchId ? 'AND sm_target.branch_id = ?' : ''})
+          )
         ) 
         WHERE tca.school_id = ? 
           AND tca.teacher_id = ? 
           AND tca.class_id = ? 
           AND tca.status = 1
       `;
-      const [rows] = await pool.query(sql, [schoolId, teacherId, classId]);
+      const params = [];
+      if (cleanBranchId) {
+        params.push(cleanBranchId);
+      }
+      params.push(schoolId, teacherId, classId);
+      if (cleanBranchId) {
+        sql += ` AND tca.branch_id = ?`;
+        params.push(cleanBranchId);
+      }
+      const [rows] = await pool.query(sql, params);
       return rows.map((r) => Number(r.subject_id)).filter(Boolean);
     } catch (e) {
       console.error('Error in getTeacherAssignedSubjectIds:', e.message);
@@ -885,7 +958,8 @@ class AdminExaminationModel {
   }
 
   static async getExamSubjectConfig({ schoolId, examId, classId, configuredOnly = false, teacherId = null, branchId = null }) {
-    const lockStatus = await AdminExaminationModel.isExamPatternLocked({ schoolId, examId, classId, branchId });
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const lockStatus = await AdminExaminationModel.isExamPatternLocked({ schoolId, examId, classId, branchId: cleanBranchId });
 
     // 1. Get existing exam_subject_master if exists
     let masterQuery = `SELECT id, status FROM exam_subject_master 
@@ -894,9 +968,9 @@ class AdminExaminationModel {
          AND class_id = ? 
          AND status != 4`;
     const masterParams = [schoolId, examId, classId];
-    if (branchId) {
+    if (cleanBranchId) {
       masterQuery += ` AND branch_id = ?`;
-      masterParams.push(Number(branchId));
+      masterParams.push(cleanBranchId);
     }
     masterQuery += ` LIMIT 1`;
     const [existingMaster] = await pool.query(masterQuery, masterParams);
@@ -907,12 +981,15 @@ class AdminExaminationModel {
 
     let configuredMarks = [];
     if (masterId && isMasterActive) {
-      const [marks] = await pool.query(
-        `SELECT subject_id, exam_type_id, mark, mark AS full_mark, is_check 
+      let marksSql = `SELECT subject_id, exam_type_id, mark, mark AS full_mark, is_check 
          FROM exam_subject_marks 
-         WHERE exam_subject_id = ? AND status != 4`,
-        [masterId]
-      );
+         WHERE exam_subject_id = ? AND school_id = ? AND status != 4`;
+      const marksParams = [masterId, schoolId];
+      if (cleanBranchId) {
+        marksSql += ` AND branch_id = ?`;
+        marksParams.push(cleanBranchId);
+      }
+      const [marks] = await pool.query(marksSql, marksParams);
       configuredMarks = marks;
     }
 
@@ -933,31 +1010,38 @@ class AdminExaminationModel {
     // 2. Get subjects
     let subjects = [];
     if (configuredOnly && masterId) {
-      const [confSubs] = await pool.query(
-        `SELECT DISTINCT sm.id AS subject_id, sm.subject_name 
+      let confSubSql = `SELECT DISTINCT sm.id AS subject_id, sm.subject_name 
          FROM subject_master sm
          JOIN exam_subject_marks esm_marks ON esm_marks.subject_id = sm.id
          WHERE esm_marks.exam_subject_id = ? 
+           AND esm_marks.school_id = ?
            AND esm_marks.status != 4 
            AND (esm_marks.is_check = 1 OR esm_marks.mark > 0)
            AND sm.school_id = ?
            AND sm.class_id = ?
-           AND sm.status != 4
-         ORDER BY sm.sort_order ASC, sm.id ASC`,
-        [masterId, schoolId, classId]
-      );
+           AND sm.status != 4`;
+      const confSubParams = [masterId, schoolId, schoolId, classId];
+      if (cleanBranchId) {
+        confSubSql += ` AND sm.branch_id = ?`;
+        confSubParams.push(cleanBranchId);
+      }
+      confSubSql += ` ORDER BY sm.sort_order ASC, sm.id ASC`;
+      const [confSubs] = await pool.query(confSubSql, confSubParams);
       subjects = confSubs || [];
     } else {
       // For Add / Edit screen: load non-deleted (status != 4) subjects for this specific class
-      const [allSubs] = await pool.query(
-        `SELECT id AS subject_id, subject_name 
+      let allSubSql = `SELECT id AS subject_id, subject_name 
          FROM subject_master 
          WHERE school_id = ? 
            AND class_id = ?
-           AND status != 4
-         ORDER BY sort_order ASC, id ASC`,
-        [schoolId, classId]
-      );
+           AND status != 4`;
+      const allSubParams = [schoolId, classId];
+      if (cleanBranchId) {
+        allSubSql += ` AND branch_id = ?`;
+        allSubParams.push(cleanBranchId);
+      }
+      allSubSql += ` ORDER BY sort_order ASC, id ASC`;
+      const [allSubs] = await pool.query(allSubSql, allSubParams);
       subjects = allSubs || [];
     }
 
@@ -969,9 +1053,9 @@ class AdminExaminationModel {
         AND status != 4
     `;
     const examTypeParams = [schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       examTypeQuery += ` AND branch_id = ?`;
-      examTypeParams.push(Number(branchId));
+      examTypeParams.push(cleanBranchId);
     }
     if (examId) {
       examTypeQuery += ` AND (exam_id = ? OR exam_id = 0)`;
@@ -1019,6 +1103,7 @@ class AdminExaminationModel {
     if (teacherId) {
       assignedSubjectIds = await AdminExaminationModel.getTeacherAssignedSubjectIds({
         schoolId,
+        branchId: cleanBranchId,
         teacherId,
         classId,
       });
@@ -1044,8 +1129,15 @@ class AdminExaminationModel {
   }
 
   static async saveExamSubjectConfig({ schoolId, branchId, examId, classId, items }) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
     // Security check: Lock pattern if exam is conducted / marks recorded
-    const lockStatus = await AdminExaminationModel.isExamPatternLocked({ schoolId, examId, classId });
+    const lockStatus = await AdminExaminationModel.isExamPatternLocked({
+      schoolId,
+      branchId: cleanBranchId,
+      examId,
+      classId,
+    });
     if (lockStatus.isLocked) {
       const err = new Error(`This exam pattern is locked and cannot be modified: ${lockStatus.lockReason}`);
       err.statusCode = 400;
@@ -1065,55 +1157,114 @@ class AdminExaminationModel {
       throw err;
     }
 
-    // Reject inactive or deleted exam types
-    const submittedTypeIds = [
-      ...new Set(
-        validItems
-          .map((it) => Number(it.examTypeId || it.exam_type_id))
-          .filter((id) => !Number.isNaN(id) && id > 0)
-      ),
-    ];
-    if (submittedTypeIds.length > 0) {
-      const [activeTypeRows] = await pool.query(
-        `SELECT id FROM exam_type_master WHERE id IN (?) AND school_id = ? AND status = 1`,
-        [submittedTypeIds, schoolId]
-      );
-      const activeTypeIdSet = new Set((activeTypeRows || []).map((r) => Number(r.id)));
-      const hasInactiveType = submittedTypeIds.some((id) => !activeTypeIdSet.has(id));
-      if (hasInactiveType) {
-        const err = new Error('Inactive exam types cannot be selected for exam subject configuration.');
-        err.statusCode = 400;
-        throw err;
-      }
-    }
-
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
 
-      let resolvedBranchId = branchId ? Number(branchId) : null;
-      if (!resolvedBranchId) {
-        const [eRows] = await connection.query(
-          `SELECT branch_id FROM exam_master WHERE id = ?`,
-          [examId]
-        );
-        resolvedBranchId = eRows[0]?.branch_id || null;
+      // Validate exam_master belongs to school (& branch if scoped)
+      let examSql = `SELECT id, branch_id FROM exam_master WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+      const examParams = [examId, schoolId];
+      if (cleanBranchId) {
+        examSql += ` AND branch_id = ?`;
+        examParams.push(cleanBranchId);
+      }
+      const [eRows] = await connection.query(`${examSql} LIMIT 1`, examParams);
+      if (!eRows || eRows.length === 0) {
+        const err = new Error('Selected exam does not belong to the authorized school and branch.');
+        err.statusCode = 400;
+        throw err;
       }
 
-      // 1. Get or create exam_subject_master
-      const [existing] = await connection.query(
-        `SELECT id FROM exam_subject_master WHERE exam_id = ? AND class_id = ? AND school_id = ?`,
-        [examId, classId, schoolId]
+      const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+        connection,
+        schoolId,
+        cleanBranchId || eRows[0].branch_id,
+        { allowDefaultFallback: true }
       );
+
+      // Validate class_master belongs to school and branch
+      let clsSql = `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+      const clsParams = [classId, schoolId];
+      if (resolvedBranchId) {
+        clsSql += ` AND branch_id = ?`;
+        clsParams.push(resolvedBranchId);
+      }
+      const [clsRows] = await connection.query(`${clsSql} LIMIT 1`, clsParams);
+      if (!clsRows || clsRows.length === 0) {
+        const err = new Error('Selected class does not belong to the authorized school and branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      // Reject inactive, deleted, or cross-branch exam types
+      const submittedTypeIds = [
+        ...new Set(
+          validItems
+            .map((it) => Number(it.examTypeId || it.exam_type_id))
+            .filter((id) => !Number.isNaN(id) && id > 0)
+        ),
+      ];
+      if (submittedTypeIds.length > 0) {
+        let typeSql = `SELECT id FROM exam_type_master WHERE id IN (?) AND school_id = ? AND status = 1`;
+        const typeParams = [submittedTypeIds, schoolId];
+        if (resolvedBranchId) {
+          typeSql += ` AND branch_id = ?`;
+          typeParams.push(resolvedBranchId);
+        }
+        const [activeTypeRows] = await connection.query(typeSql, typeParams);
+        const activeTypeIdSet = new Set((activeTypeRows || []).map((r) => Number(r.id)));
+        const hasInvalidType = submittedTypeIds.some((id) => !activeTypeIdSet.has(id));
+        if (hasInvalidType) {
+          const err = new Error('Inactive or unauthorized exam types cannot be selected for exam subject configuration.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      // Validate all submitted subjects belong to school, class, and branch
+      const submittedSubjectIds = [
+        ...new Set(
+          validItems
+            .map((it) => Number(it.subjectId || it.subject_id))
+            .filter((id) => !Number.isNaN(id) && id > 0)
+        ),
+      ];
+      if (submittedSubjectIds.length > 0) {
+        let subSql = `SELECT id FROM subject_master WHERE id IN (?) AND school_id = ? AND class_id = ? AND status != 4`;
+        const subParams = [submittedSubjectIds, schoolId, classId];
+        if (resolvedBranchId) {
+          subSql += ` AND branch_id = ?`;
+          subParams.push(resolvedBranchId);
+        }
+        const [validSubRows] = await connection.query(subSql, subParams);
+        const validSubSet = new Set((validSubRows || []).map((r) => Number(r.id)));
+        const hasInvalidSub = submittedSubjectIds.some((id) => !validSubSet.has(id));
+        if (hasInvalidSub) {
+          const err = new Error('One or more selected subjects do not belong to this class and branch.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      // 1. Get or create exam_subject_master scoped by school_id and branch_id
+      let existingSql = `SELECT id FROM exam_subject_master WHERE exam_id = ? AND class_id = ? AND school_id = ?`;
+      const existingParams = [examId, classId, schoolId];
+      if (resolvedBranchId) {
+        existingSql += ` AND branch_id = ?`;
+        existingParams.push(resolvedBranchId);
+      }
+      const [existing] = await connection.query(`${existingSql} LIMIT 1`, existingParams);
 
       let examSubjectId;
       if (existing.length > 0) {
         examSubjectId = existing[0].id;
+        let reactivateSql = `UPDATE exam_subject_master SET status = 1 WHERE id = ? AND school_id = ?`;
+        const reactivateParams = [examSubjectId, schoolId];
         if (resolvedBranchId) {
-          await connection.query(`UPDATE exam_subject_master SET status = 1, branch_id = COALESCE(branch_id, ?) WHERE id = ?`, [resolvedBranchId, examSubjectId]);
-        } else {
-          await connection.query(`UPDATE exam_subject_master SET status = 1 WHERE id = ?`, [examSubjectId]);
+          reactivateSql += ` AND branch_id = ?`;
+          reactivateParams.push(resolvedBranchId);
         }
+        await connection.query(reactivateSql, reactivateParams);
       } else {
         const [ins] = await connection.query(
           `INSERT INTO exam_subject_master (school_id, branch_id, exam_id, class_id, status, created_at) VALUES (?, ?, ?, ?, 1, NOW())`,
@@ -1122,8 +1273,14 @@ class AdminExaminationModel {
         examSubjectId = ins.insertId;
       }
 
-      // 2. Delete existing exam_subject_marks
-      await connection.query(`DELETE FROM exam_subject_marks WHERE exam_subject_id = ?`, [examSubjectId]);
+      // 2. Delete existing exam_subject_marks scoped to school and branch
+      let delMarksSql = `DELETE FROM exam_subject_marks WHERE exam_subject_id = ? AND school_id = ?`;
+      const delMarksParams = [examSubjectId, schoolId];
+      if (resolvedBranchId) {
+        delMarksSql += ` AND branch_id = ?`;
+        delMarksParams.push(resolvedBranchId);
+      }
+      await connection.query(delMarksSql, delMarksParams);
 
       // 3. Bulk insert new configured marks
       const values = validItems.map((it) => [
@@ -1155,46 +1312,61 @@ class AdminExaminationModel {
   }
 
   static async deleteExamSubject(id, schoolId = null, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
 
-      // Security check: Lock pattern if exam is conducted / marks recorded
-      let checkQuery = `SELECT school_id, branch_id, exam_id, class_id FROM exam_subject_master WHERE id = ?`;
+      // Security check: Verify record exists in caller's school & branch BEFORE any mutations
+      let checkQuery = `SELECT school_id, branch_id, exam_id, class_id FROM exam_subject_master WHERE id = ? AND status != 4`;
       const checkParams = [id];
       if (schoolId) {
-        checkQuery += ` AND (school_id = ? OR ? IS NULL)`;
-        checkParams.push(schoolId, schoolId);
+        checkQuery += ` AND school_id = ?`;
+        checkParams.push(schoolId);
       }
-      if (branchId) {
+      if (cleanBranchId) {
         checkQuery += ` AND branch_id = ?`;
-        checkParams.push(Number(branchId));
+        checkParams.push(cleanBranchId);
       }
-      const [existing] = await connection.query(checkQuery, checkParams);
-      if (existing.length > 0) {
-        const lockStatus = await AdminExaminationModel.isExamPatternLocked({
-          schoolId: existing[0].school_id,
-          examId: existing[0].exam_id,
-          classId: existing[0].class_id,
-          branchId,
-        });
-        if (lockStatus.isLocked) {
-          const err = new Error(`Cannot delete this exam configuration: ${lockStatus.lockReason}`);
-          err.statusCode = 400;
-          throw err;
-        }
+      const [existing] = await connection.query(`${checkQuery} LIMIT 1`, checkParams);
+      if (!existing || existing.length === 0) {
+        await connection.rollback();
+        return false;
       }
 
-      await connection.query(`UPDATE exam_subject_marks SET status = 4 WHERE exam_subject_id = ?`, [id]);
+      const lockStatus = await AdminExaminationModel.isExamPatternLocked({
+        schoolId: existing[0].school_id,
+        examId: existing[0].exam_id,
+        classId: existing[0].class_id,
+        branchId: cleanBranchId || existing[0].branch_id,
+      });
+      if (lockStatus.isLocked) {
+        const err = new Error(`Cannot delete this exam configuration: ${lockStatus.lockReason}`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      let marksUpdSql = `UPDATE exam_subject_marks SET status = 4 WHERE exam_subject_id = ?`;
+      const marksUpdParams = [id];
+      if (schoolId) {
+        marksUpdSql += ` AND school_id = ?`;
+        marksUpdParams.push(schoolId);
+      }
+      if (cleanBranchId) {
+        marksUpdSql += ` AND branch_id = ?`;
+        marksUpdParams.push(cleanBranchId);
+      }
+      await connection.query(marksUpdSql, marksUpdParams);
+
       let updateSql = `UPDATE exam_subject_master SET status = 4 WHERE id = ?`;
       const updateParams = [id];
       if (schoolId) {
-        updateSql += ` AND (school_id = ? OR ? IS NULL)`;
-        updateParams.push(schoolId, schoolId);
+        updateSql += ` AND school_id = ?`;
+        updateParams.push(schoolId);
       }
-      if (branchId) {
+      if (cleanBranchId) {
         updateSql += ` AND branch_id = ?`;
-        updateParams.push(Number(branchId));
+        updateParams.push(cleanBranchId);
       }
       const [res] = await connection.query(updateSql, updateParams);
       await connection.commit();
@@ -1267,6 +1439,7 @@ class AdminExaminationModel {
     if (teacherId && classId) {
       const assignedSubjectIds = await AdminExaminationModel.getTeacherAssignedSubjectIds({
         schoolId,
+        branchId,
         teacherId,
         classId,
       });
@@ -1284,10 +1457,14 @@ class AdminExaminationModel {
     }
 
     if (teacherId && !classId && assignedOnly) {
-      const [assignRows] = await pool.query(
-        `SELECT DISTINCT subject_id, class_id FROM teacher_class_assign WHERE school_id = ? AND teacher_id = ? AND status = 1`,
-        [schoolId, teacherId]
-      );
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      let tcaSql = `SELECT DISTINCT subject_id, class_id FROM teacher_class_assign WHERE school_id = ? AND teacher_id = ? AND status = 1`;
+      const tcaParams = [schoolId, teacherId];
+      if (cleanBranchId) {
+        tcaSql += ` AND branch_id = ?`;
+        tcaParams.push(cleanBranchId);
+      }
+      const [assignRows] = await pool.query(tcaSql, tcaParams);
       const assignedMap = new Set(assignRows.map((r) => `${r.class_id}_${r.subject_id}`));
       return rows
         .filter((row) => assignedMap.has(`${row.class_id}_${row.subject_id}`))
@@ -1349,16 +1526,34 @@ class AdminExaminationModel {
     status,
     branchId = null,
   }) {
+    let candidateBranchId = DataScope.parseBranchId(branchId);
+    if (!candidateBranchId && classId) {
+      try {
+        const [cls] = await pool.query(
+          'SELECT branch_id FROM class_master WHERE id = ? AND school_id = ? LIMIT 1',
+          [classId, schoolId]
+        );
+        if (cls && cls[0]?.branch_id) candidateBranchId = Number(cls[0].branch_id);
+      } catch (_) {}
+    }
+    if (!candidateBranchId && examId) {
+      try {
+        const [ex] = await pool.query(
+          'SELECT branch_id FROM exam_master WHERE id = ? AND school_id = ? LIMIT 1',
+          [examId, schoolId]
+        );
+        if (ex && ex[0]?.branch_id) candidateBranchId = Number(ex[0].branch_id);
+      } catch (_) {}
+    }
+    const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+      pool,
+      schoolId,
+      candidateBranchId,
+      { allowDefaultFallback: true }
+    );
     let resolvedYear = academicYearId ? parseInt(academicYearId, 10) : null;
     if (!resolvedYear) {
-      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId);
-    }
-    let resolvedBranchId = branchId ? Number(branchId) : null;
-    if (!resolvedBranchId && classId) {
-      try {
-        const [cls] = await pool.query('SELECT branch_id FROM class_master WHERE id = ? LIMIT 1', [classId]);
-        if (cls && cls[0]?.branch_id) resolvedBranchId = cls[0].branch_id;
-      } catch (_) {}
+      resolvedYear = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId, resolvedBranchId);
     }
     const query = `
       INSERT INTO exam_schedule (school_id, branch_id, academic_year_id, exam_id, class_id, subject_id, date, start_time, end_time, status, created_on)
@@ -1467,6 +1662,7 @@ class AdminExaminationModel {
   // =========================================================
 
   static async getStudentsForExamAttendance({ schoolId, examId, classId, sectionId, subjectId, examScheduleId, academicYearId, roster, page = 1, limit = 10, search, teacherId, branchId = null }) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     // 1. Query existing attendance records for this exam & class (and subject if provided)
     let attQuery = `
       SELECT 
@@ -1506,9 +1702,9 @@ class AdminExaminationModel {
       attQuery += ` AND sm.section = ?`;
       attParams.push(sectionId);
     }
-    if (branchId) {
-      attQuery += ` AND sm.branch_id = ?`;
-      attParams.push(Number(branchId));
+    if (cleanBranchId) {
+      attQuery += ` AND ea.branch_id = ? AND sm.branch_id = ?`;
+      attParams.push(cleanBranchId, cleanBranchId);
     }
     if (search && String(search).trim()) {
       const sp = `%${String(search).trim()}%`;
@@ -1614,6 +1810,7 @@ class AdminExaminationModel {
       if (teacherId && classId && subjectId) {
         const assignedSubjectIds = await AdminExaminationModel.getTeacherAssignedSubjectIds({
           schoolId,
+          branchId: cleanBranchId,
           teacherId,
           classId,
         });
@@ -1643,6 +1840,10 @@ class AdminExaminationModel {
         WHERE ea.status != 4 AND ea.school_id = ? AND ea.exam_id = ? AND ea.class_id = ?
       `;
       const subParams = [schoolId, examId, classId];
+      if (cleanBranchId) {
+        subQuery += ` AND ea.branch_id = ?`;
+        subParams.push(cleanBranchId);
+      }
       if (academicYearId) {
         subQuery += ` AND (ea.academic_year_id = ? OR (ea.academic_year_id IS NULL AND EXISTS (SELECT 1 FROM exam_master em WHERE em.id = ea.exam_id AND em.academic_year = ?)))`;
         subParams.push(academicYearId, academicYearId);
@@ -1742,14 +1943,21 @@ class AdminExaminationModel {
     try {
       await connection.beginTransaction();
 
-      let resolvedBranchId = branchId ? Number(branchId) : null;
-      if (!resolvedBranchId) {
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      let candidateBranchId = cleanBranchId;
+      if (!candidateBranchId) {
         const [eRows] = await connection.query(
-          `SELECT branch_id FROM exam_master WHERE id = ?`,
-          [examId]
+          `SELECT branch_id FROM exam_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [examId, schoolId]
         );
-        resolvedBranchId = eRows[0]?.branch_id || null;
+        candidateBranchId = eRows[0]?.branch_id || null;
       }
+      const resolvedBranchId = await AdminExaminationModel.resolveAndValidateBranchId(
+        connection,
+        schoolId,
+        candidateBranchId,
+        { allowDefaultFallback: true }
+      );
 
       if (!subjectId) {
         throw new Error('Subject ID is required to save exam attendance.');
@@ -1758,38 +1966,49 @@ class AdminExaminationModel {
       // 1. Resolve academic_year_id
       let resolvedYearId = academicYearId ? parseInt(academicYearId, 10) : null;
       if (!resolvedYearId) {
-        resolvedYearId = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId);
+        resolvedYearId = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId, resolvedBranchId);
       }
 
-      // 2. Fetch exam_schedule_id and date directly from exam_schedule table
+      // 2. Fetch exam_schedule_id and date directly from exam_schedule table scoped by school_id and branch_id
       let resolvedScheduleId = examScheduleId ? parseInt(examScheduleId, 10) : null;
       let scheduleDate = null;
 
-      let [schedRows] = await connection.query(
-        resolvedScheduleId
-          ? `SELECT id, date FROM exam_schedule WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL) LIMIT 1`
-          : `SELECT id, date FROM exam_schedule 
-             WHERE school_id = ?
-               AND exam_id = ? 
-               AND class_id = ? 
-               AND subject_id = ? 
-               AND (academic_year_id = ? OR academic_year_id = 0 OR academic_year_id IS NULL)
-               AND (status != 4 OR status IS NULL)
-             ORDER BY id DESC LIMIT 1`,
-        resolvedScheduleId ? [resolvedScheduleId, schoolId] : [schoolId, examId, classId, subjectId, resolvedYearId]
-      );
-
-      if (!schedRows || schedRows.length === 0) {
-        const [fallbackRows] = await connection.query(
-          `SELECT id, date FROM exam_schedule 
+      let schedSql;
+      let schedParams;
+      if (resolvedScheduleId) {
+        schedSql = `SELECT id, date FROM exam_schedule WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+        schedParams = [resolvedScheduleId, schoolId];
+      } else {
+        schedSql = `SELECT id, date FROM exam_schedule 
            WHERE school_id = ?
              AND exam_id = ? 
              AND class_id = ? 
              AND subject_id = ? 
-             AND (status != 4 OR status IS NULL)
-           ORDER BY id DESC LIMIT 1`,
-          [schoolId, examId, classId, subjectId]
-        );
+             AND (academic_year_id = ? OR academic_year_id = 0 OR academic_year_id IS NULL)
+             AND (status != 4 OR status IS NULL)`;
+        schedParams = [schoolId, examId, classId, subjectId, resolvedYearId];
+      }
+      if (resolvedBranchId) {
+        schedSql += ` AND branch_id = ?`;
+        schedParams.push(resolvedBranchId);
+      }
+      schedSql += ` ORDER BY id DESC LIMIT 1`;
+      let [schedRows] = await connection.query(schedSql, schedParams);
+
+      if (!schedRows || schedRows.length === 0) {
+        let fbSql = `SELECT id, date FROM exam_schedule 
+           WHERE school_id = ?
+             AND exam_id = ? 
+             AND class_id = ? 
+             AND subject_id = ? 
+             AND (status != 4 OR status IS NULL)`;
+        const fbParams = [schoolId, examId, classId, subjectId];
+        if (resolvedBranchId) {
+          fbSql += ` AND branch_id = ?`;
+          fbParams.push(resolvedBranchId);
+        }
+        fbSql += ` ORDER BY id DESC LIMIT 1`;
+        const [fallbackRows] = await connection.query(fbSql, fbParams);
         schedRows = fallbackRows;
       }
 
@@ -1800,7 +2019,7 @@ class AdminExaminationModel {
 
       if (!resolvedScheduleId) {
         await connection.rollback();
-        const err = new Error('Cannot save attendance: No active exam schedule found for this exam, class, and subject. Please schedule the exam first.');
+        const err = new Error('Cannot save attendance: No active exam schedule found for this exam, class, and subject in this branch. Please schedule the exam first.');
         err.statusCode = 400;
         throw err;
       }
@@ -1855,32 +2074,63 @@ class AdminExaminationModel {
         }
       }
 
+      // 3b. Strictly verify all submitted students belong to (schoolId, resolvedBranchId)
+      const submittedStudentIds = [
+        ...new Set(
+          (records || [])
+            .map((r) => Number(r?.studentId))
+            .filter((id) => Number.isInteger(id) && id > 0)
+        ),
+      ];
+      if (submittedStudentIds.length > 0) {
+        let stuCheckSql = `SELECT id FROM student_master WHERE id IN (?) AND school_id = ? AND status != 4`;
+        const stuCheckParams = [submittedStudentIds, schoolId];
+        if (resolvedBranchId) {
+          stuCheckSql += ` AND branch_id = ?`;
+          stuCheckParams.push(resolvedBranchId);
+        }
+        const [validStudents] = await connection.query(stuCheckSql, stuCheckParams);
+        const validStudentSet = new Set((validStudents || []).map((r) => Number(r.id)));
+        const hasUnauthorizedStudent = submittedStudentIds.some((sid) => !validStudentSet.has(sid));
+        if (hasUnauthorizedStudent) {
+          const err = new Error('One or more selected students do not belong to the authorized school and branch.');
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+
       // 4. Upsert attendance records for each submitted student (safe for multi-section and updates)
       for (const rec of records) {
         const { studentId, attendanceStatus } = rec;
         const statusVal = attendanceStatus !== undefined && attendanceStatus !== null ? attendanceStatus : 1;
 
-        // Check if attendance already exists for this specific student, exam, and subject
-        const [existingStudentAtt] = await connection.query(
-          `SELECT id FROM exam_attendance 
+        // Check if attendance already exists for this specific student, exam, and subject within branch
+        let existAttSql = `SELECT id FROM exam_attendance 
            WHERE school_id = ?
              AND exam_id = ?
              AND class_id = ?
              AND subject_id = ?
              AND student_id = ?
-             AND status != 4
-           LIMIT 1`,
-          [schoolId, examId, classId, subjectId, studentId]
-        );
+             AND status != 4`;
+        const existAttParams = [schoolId, examId, classId, subjectId, studentId];
+        if (resolvedBranchId) {
+          existAttSql += ` AND branch_id = ?`;
+          existAttParams.push(resolvedBranchId);
+        }
+        existAttSql += ` LIMIT 1`;
+        const [existingStudentAtt] = await connection.query(existAttSql, existAttParams);
 
         if (existingStudentAtt && existingStudentAtt.length > 0) {
           // Update existing record
-          await connection.query(
-            `UPDATE exam_attendance 
+          let updAttSql = `UPDATE exam_attendance 
              SET attendance_status = ?, exam_schedule_id = ?, academic_year_id = ?, branch_id = COALESCE(branch_id, ?)
-             WHERE id = ?`,
-            [statusVal, resolvedScheduleId, resolvedYearId || 1, resolvedBranchId, existingStudentAtt[0].id]
-          );
+             WHERE id = ? AND school_id = ?`;
+          const updAttParams = [statusVal, resolvedScheduleId, resolvedYearId || 1, resolvedBranchId, existingStudentAtt[0].id, schoolId];
+          if (resolvedBranchId) {
+            updAttSql += ` AND branch_id = ?`;
+            updAttParams.push(resolvedBranchId);
+          }
+          await connection.query(updAttSql, updAttParams);
         } else {
           // Insert new record
           await connection.query(
@@ -1917,6 +2167,7 @@ class AdminExaminationModel {
 
   static async getExamResultsList({ schoolId, examId, classId, sectionId, academicYearId, branchId = null }) {
     await AdminExaminationModel.initTable();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let query = `
       SELECT 
         er.id,
@@ -1966,9 +2217,9 @@ class AdminExaminationModel {
       query += ` AND er.academic_year_id = ?`;
       params.push(academicYearId);
     }
-    if (branchId) {
-      query += ` AND s.branch_id = ?`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      query += ` AND er.branch_id = ? AND s.branch_id = ?`;
+      params.push(cleanBranchId, cleanBranchId);
     }
 
     query += ` ORDER BY s.roll_number ASC, s.first_name ASC`;
@@ -1979,8 +2230,7 @@ class AdminExaminationModel {
     }
 
     const resultIds = results.map((r) => r.id);
-    const [marksRows] = await pool.query(
-      `SELECT 
+    let marksRowsSql = `SELECT 
          ers.id,
          ers.exam_result_id,
          ers.subject_id,
@@ -1994,9 +2244,13 @@ class AdminExaminationModel {
        LEFT JOIN subject_master sub ON sub.id = ers.subject_id
        LEFT JOIN exam_type_master et ON et.id = ers.exam_type_id
        LEFT JOIN grade_settings g ON g.id = ers.grade_id
-       WHERE ers.exam_result_id IN (?) AND ers.status != 4`,
-      [resultIds]
-    );
+       WHERE ers.exam_result_id IN (?) AND ers.school_id = ? AND ers.status != 4`;
+    const marksRowsParams = [resultIds, schoolId];
+    if (cleanBranchId) {
+      marksRowsSql += ` AND ers.branch_id = ?`;
+      marksRowsParams.push(cleanBranchId);
+    }
+    const [marksRows] = await pool.query(marksRowsSql, marksRowsParams);
 
     let gradeSql = `
       SELECT id, grade_name, min_percentage, max_percentage
@@ -2004,9 +2258,9 @@ class AdminExaminationModel {
       WHERE (school_id = ? OR ? IS NULL) AND status != 4 AND status != 0
     `;
     const gradeParams = [schoolId, schoolId];
-    if (branchId) {
-      gradeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      gradeParams.push(Number(branchId));
+    if (cleanBranchId) {
+      gradeSql += ` AND branch_id = ?`;
+      gradeParams.push(cleanBranchId);
     }
     gradeSql += ` ORDER BY min_percentage DESC`;
     const [schoolGrades] = await pool.query(gradeSql, gradeParams);
@@ -2015,10 +2269,14 @@ class AdminExaminationModel {
     const componentMaxMap = {};
 
     if (classId) {
-      const [classSubs] = await pool.query(
-        `SELECT id AS subject_id, subject_name FROM subject_master WHERE class_id = ? AND status = 1 ORDER BY sort_order ASC, id ASC`,
-        [classId]
-      );
+      let classSubsSql = `SELECT id AS subject_id, subject_name FROM subject_master WHERE class_id = ? AND school_id = ? AND status = 1`;
+      const classSubsParams = [classId, schoolId];
+      if (cleanBranchId) {
+        classSubsSql += ` AND branch_id = ?`;
+        classSubsParams.push(cleanBranchId);
+      }
+      classSubsSql += ` ORDER BY sort_order ASC, id ASC`;
+      const [classSubs] = await pool.query(classSubsSql, classSubsParams);
       classSubs.forEach((s) => {
         subjectsMap[s.subject_id] = {
           subject_id: s.subject_id,
@@ -2037,9 +2295,9 @@ class AdminExaminationModel {
            WHERE esm.school_id = ?
              AND esm.exam_id = ? AND esm.class_id = ? AND esm.status != 4`;
         const configMarksParams = [schoolId, examId, classId];
-        if (branchId) {
+        if (cleanBranchId) {
           configMarksQuery += ` AND esm.branch_id = ?`;
-          configMarksParams.push(Number(branchId));
+          configMarksParams.push(cleanBranchId);
         }
         const [configMarks] = await pool.query(configMarksQuery, configMarksParams);
         const subjectMaxSum = {};
@@ -2159,6 +2417,7 @@ class AdminExaminationModel {
   }
 
   static async getStudentMarksheet({ studentId, examId, schoolId = null, branchId = null }) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     // 1. Get student & exam meta
     let metaQuery = `
       SELECT 
@@ -2179,18 +2438,18 @@ class AdminExaminationModel {
       FROM student_master s
       LEFT JOIN class_master c ON c.id = s.class
       LEFT JOIN section_master sec ON sec.id = s.section
-      LEFT JOIN exam_result er ON er.student_id = s.id AND er.exam_id = ?
-      LEFT JOIN exam_master e ON e.id = ?
+      LEFT JOIN exam_result er ON er.student_id = s.id AND er.exam_id = ? AND er.school_id = s.school_id AND er.status != 4
+      LEFT JOIN exam_master e ON e.id = ? AND e.school_id = s.school_id
       WHERE s.id = ?
     `;
     const metaParams = [examId, examId, studentId];
     if (schoolId) {
-      metaQuery += ` AND (s.school_id = ? OR ? IS NULL)`;
-      metaParams.push(schoolId, schoolId);
+      metaQuery += ` AND s.school_id = ?`;
+      metaParams.push(schoolId);
     }
-    if (branchId) {
-      metaQuery += ` AND s.branch_id = ?`;
-      metaParams.push(Number(branchId));
+    if (cleanBranchId) {
+      metaQuery += ` AND s.branch_id = ? AND (e.id IS NULL OR e.branch_id = ?)`;
+      metaParams.push(cleanBranchId, cleanBranchId);
     }
     const [metaRows] = await pool.query(metaQuery, metaParams);
     if (metaRows.length === 0) return null;
@@ -2200,7 +2459,7 @@ class AdminExaminationModel {
     // 2. Get subject-wise marks breakdown
     let subjectMarks = [];
     if (studentInfo.exam_result_id) {
-      const marksQuery = `
+      let marksQuery = `
         SELECT 
           ers.id,
           ers.subject_id,
@@ -2214,10 +2473,19 @@ class AdminExaminationModel {
         LEFT JOIN subject_master sub ON sub.id = ers.subject_id
         LEFT JOIN exam_type_master et ON et.id = ers.exam_type_id
         LEFT JOIN grade_settings g ON g.id = ers.grade_id
-        WHERE ers.exam_result_id = ?
-        ORDER BY sub.subject_name ASC, et.sort_order ASC
+        WHERE ers.exam_result_id = ? AND ers.status != 4
       `;
-      const [mRows] = await pool.query(marksQuery, [studentInfo.exam_result_id]);
+      const marksParams = [studentInfo.exam_result_id];
+      if (schoolId) {
+        marksQuery += ` AND ers.school_id = ?`;
+        marksParams.push(schoolId);
+      }
+      if (cleanBranchId) {
+        marksQuery += ` AND ers.branch_id = ?`;
+        marksParams.push(cleanBranchId);
+      }
+      marksQuery += ` ORDER BY sub.subject_name ASC, et.sort_order ASC`;
+      const [mRows] = await pool.query(marksQuery, marksParams);
       subjectMarks = mRows;
     }
 
@@ -2226,9 +2494,13 @@ class AdminExaminationModel {
        FROM exam_attendance
        WHERE student_id = ? AND exam_id = ? AND status != 4`;
     const attParams = [studentId, examId];
-    if (branchId) {
+    if (schoolId) {
+      attSql += ` AND school_id = ?`;
+      attParams.push(schoolId);
+    }
+    if (cleanBranchId) {
       attSql += ` AND branch_id = ?`;
-      attParams.push(Number(branchId));
+      attParams.push(cleanBranchId);
     }
     attSql += ` ORDER BY id DESC`;
     const [attendanceRows] = await pool.query(attSql, attParams);
@@ -2279,7 +2551,7 @@ class AdminExaminationModel {
 
       let resolvedYearId = academicYearId ? parseInt(academicYearId, 10) : null;
       if (!resolvedYearId) {
-        resolvedYearId = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId);
+        resolvedYearId = await AdminExaminationModel.getCurrentAcademicYearId(schoolId, examId, resolvedBranchId);
       }
 
       // Fetch all grades for automatic grade assignment
@@ -2290,7 +2562,7 @@ class AdminExaminationModel {
       `;
       const gradeQueryParams = [schoolId, schoolId];
       if (resolvedBranchId) {
-        gradeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        gradeSql += ` AND branch_id = ?`;
         gradeQueryParams.push(resolvedBranchId);
       }
       gradeSql += ` ORDER BY min_percentage DESC`;
@@ -2422,7 +2694,7 @@ class AdminExaminationModel {
         `;
         const cfgMaxParams = [schoolId, examId, classId];
         if (resolvedBranchId) {
-          cfgMaxSql += ` AND (esm.branch_id = ? OR esm.branch_id IS NULL)`;
+          cfgMaxSql += ` AND esm.branch_id = ?`;
           cfgMaxParams.push(resolvedBranchId);
         }
         const [cfgMaxRows] = await connection.query(cfgMaxSql, cfgMaxParams);
@@ -2438,8 +2710,8 @@ class AdminExaminationModel {
         await connection.query(
           `UPDATE exam_result
            SET total_marks = ?, max_marks = ?, percentage = ?, grade_name = ?
-           WHERE id = ?`,
-          [totalMarks, maxMarks, percentage, overallGrade, examResultId]
+           WHERE id = ? AND school_id = ?`,
+          [totalMarks, maxMarks, percentage, overallGrade, examResultId, schoolId]
         );
       }
 
@@ -2466,16 +2738,11 @@ class AdminExaminationModel {
       UPDATE exam_result
       SET result_status = ?,
           is_marksheet_generated = CASE WHEN ? = 1 THEN is_marksheet_generated ELSE 0 END
-          ${validatedBranchId ? ', branch_id = COALESCE(branch_id, ?)' : ''}
       WHERE id = ? AND school_id = ? AND status != 4
     `;
-    const params = [numericStatus, numericStatus];
+    const params = [numericStatus, numericStatus, Number(resultId), schoolId];
     if (validatedBranchId) {
-      params.push(validatedBranchId);
-    }
-    params.push(Number(resultId), schoolId);
-    if (validatedBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      sql += ` AND branch_id = ?`;
       params.push(validatedBranchId);
     }
     const [res] = await pool.query(sql, params);
@@ -2510,7 +2777,7 @@ class AdminExaminationModel {
     let clsSql = `SELECT id, branch_id FROM class_master WHERE id = ? AND school_id = ? AND status = 1`;
     const clsParams = [Number(classId), schoolId];
     if (validatedBranchId) {
-      clsSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      clsSql += ` AND branch_id = ?`;
       clsParams.push(validatedBranchId);
     }
     const [clsRows] = await pool.query(clsSql + ' LIMIT 1', clsParams);
@@ -2537,7 +2804,7 @@ class AdminExaminationModel {
       checkParams.push(Number(academicYearId));
     }
     if (effectiveBranchId) {
-      checkSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      checkSql += ` AND branch_id = ?`;
       checkParams.push(effectiveBranchId);
     }
 
@@ -2583,7 +2850,6 @@ class AdminExaminationModel {
     let updateSql = `
       UPDATE exam_result
       SET is_marksheet_generated = 1
-          ${effectiveBranchId ? ', branch_id = COALESCE(branch_id, ?)' : ''}
       WHERE school_id = ?
         AND class_id = ?
         AND student_id IN (${placeholders})
@@ -2591,17 +2857,13 @@ class AdminExaminationModel {
         AND COALESCE(is_marksheet_generated, 0) = 0
         AND status = 1
     `;
-    const updateParams = [];
-    if (effectiveBranchId) {
-      updateParams.push(effectiveBranchId);
-    }
-    updateParams.push(schoolId, Number(classId), ...cleanIds);
+    const updateParams = [schoolId, Number(classId), ...cleanIds];
     if (academicYearId) {
       updateSql += ` AND (academic_year_id = ? OR academic_year_id IS NULL)`;
       updateParams.push(Number(academicYearId));
     }
     if (effectiveBranchId) {
-      updateSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      updateSql += ` AND branch_id = ?`;
       updateParams.push(effectiveBranchId);
     }
 
@@ -2645,9 +2907,10 @@ class AdminExaminationModel {
       whereClause += ` AND s.section = ?`;
       params.push(sectionId);
     }
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       whereClause += ` AND s.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     if (search && search.trim()) {
       whereClause += ` AND (s.first_name LIKE ? OR s.last_name LIKE ? OR s.admission_number LIKE ? OR s.roll_number LIKE ? OR s.primary_contact_number LIKE ?)`;
@@ -2661,7 +2924,16 @@ class AdminExaminationModel {
     );
     const total = countRows[0]?.total || 0;
 
-    const dataParams = [schoolId, academicYearId, academicYearId, ...params, l, offset];
+    const erAggBranchSql = cleanBranchId ? ` AND er.branch_id = ?` : '';
+    const dataParams = [
+      schoolId,
+      academicYearId,
+      academicYearId,
+      ...(cleanBranchId ? [cleanBranchId] : []),
+      ...params,
+      l,
+      offset,
+    ];
     const [rows] = await pool.query(
       `SELECT 
         s.id,
@@ -2718,7 +2990,7 @@ class AdminExaminationModel {
          FROM exam_result er
          WHERE er.school_id = ?
            AND (er.academic_year_id = ? OR ? IS NULL)
-           AND er.status = 1
+           AND er.status = 1${erAggBranchSql}
          GROUP BY er.student_id
        ) er_agg ON er_agg.student_id = s.id
        ${whereClause}
@@ -2758,6 +3030,8 @@ class AdminExaminationModel {
     branchId = null,
   }) {
     if (!schoolId) return [];
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    branchId = cleanBranchId;
 
     // 1. Fetch School Information
     const [schoolRows] = await pool.query(
@@ -2784,10 +3058,13 @@ class AdminExaminationModel {
     // 2. Fetch Academic Year Info
     let sessionLabel = '';
     if (academicYearId) {
-      const [yearRows] = await pool.query(
-        `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ?`,
-        [academicYearId, schoolId]
-      );
+      let yrSql = `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+      const yrParams = [academicYearId, schoolId];
+      if (cleanBranchId) {
+        yrSql += ` AND branch_id = ?`;
+        yrParams.push(cleanBranchId);
+      }
+      const [yearRows] = await pool.query(`${yrSql} LIMIT 1`, yrParams);
       if (yearRows.length > 0) {
         const yr = yearRows[0];
         if (yr.start_date && yr.end_date) {
@@ -2807,10 +3084,14 @@ class AdminExaminationModel {
       }
     }
     if (!sessionLabel) {
-      const [defaultYearRows] = await pool.query(
-        `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE school_id = ? ORDER BY id DESC LIMIT 1`,
-        [schoolId]
-      );
+      let defYrSql = `SELECT id, academic_year, start_date, end_date FROM academic_year_master WHERE school_id = ? AND (status != 4 OR status IS NULL)`;
+      const defYrParams = [schoolId];
+      if (cleanBranchId) {
+        defYrSql += ` AND branch_id = ?`;
+        defYrParams.push(cleanBranchId);
+      }
+      defYrSql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
+      const [defaultYearRows] = await pool.query(defYrSql, defYrParams);
       if (defaultYearRows.length > 0) {
         const yr = defaultYearRows[0];
         if (yr.start_date && yr.end_date) {
@@ -2972,7 +3253,7 @@ class AdminExaminationModel {
       `;
       const statusCheckParams = [student.id, schoolId];
       if (branchId) {
-        statusCheckSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        statusCheckSql += ` AND branch_id = ?`;
         statusCheckParams.push(Number(branchId));
       }
       if (academicYearId) {
@@ -3023,7 +3304,7 @@ class AdminExaminationModel {
          AND ea.exam_id = er.exam_id 
          AND ea.subject_id = ers.subject_id 
          AND ea.school_id = er.school_id
-         AND (ea.branch_id = er.branch_id OR er.branch_id IS NULL OR ea.branch_id IS NULL)
+         AND (er.branch_id IS NULL OR ea.branch_id = er.branch_id)
          AND ea.status != 4
         WHERE er.student_id = ? 
           AND (er.status != 4 OR er.status IS NULL) 
@@ -3457,9 +3738,10 @@ class AdminExaminationModel {
       params.push(Number(sectionId));
     }
 
-    if (branchId) {
-      whereClause += ` AND (acr.branch_id = ? OR s.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      whereClause += ` AND COALESCE(acr.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
 
     if (search && search.trim()) {
@@ -3552,22 +3834,27 @@ class AdminExaminationModel {
     );
     const school = schoolRows[0] || null;
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     // 2. Fetch Exam Info strictly from DB (no static/fallback exam name)
     let examName = '';
     let targetExamId = examId ? Number(examId) : null;
     let examAcademicYearId = null;
 
     if (targetExamId) {
-      const [examRows] = await pool.query(
-        `SELECT id, exam AS exam_name, academic_year
+      let exSql = `SELECT id, exam AS exam_name, academic_year
          FROM exam_master
-         WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)
-         LIMIT 1`,
-        [targetExamId, schoolId]
-      );
+         WHERE id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+      const exParams = [targetExamId, schoolId];
+      if (cleanBranchId) {
+        exSql += ` AND branch_id = ?`;
+        exParams.push(cleanBranchId);
+      }
+      const [examRows] = await pool.query(`${exSql} LIMIT 1`, exParams);
       if (examRows.length > 0) {
         examName = examRows[0].exam_name || '';
         examAcademicYearId = examRows[0].academic_year ? Number(examRows[0].academic_year) : null;
+      } else if (cleanBranchId) {
+        return [];
       }
     }
 
@@ -3577,8 +3864,7 @@ class AdminExaminationModel {
     let studentList = [];
     if (Array.isArray(studentIds) && studentIds.length > 0) {
       const placeholders = studentIds.map(() => '?').join(',');
-      const [sRows] = await pool.query(
-        `SELECT 
+      let stuSql = `SELECT 
           s.id,
           s.branch_id,
           s.academic_year,
@@ -3600,11 +3886,15 @@ class AdminExaminationModel {
          LEFT JOIN gender_master g ON g.id = s.gender
          LEFT JOIN student_to_parent stp ON stp.student_id = s.id
          LEFT JOIN parent_info pf ON pf.id = stp.father_id
-         WHERE s.id IN (${placeholders}) AND s.school_id = ? AND s.status IN (1, 2, 3, 5)
-         GROUP BY s.id
-         ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`,
-        [...studentIds, schoolId]
-      );
+         WHERE s.id IN (${placeholders}) AND s.school_id = ? AND s.status IN (1, 2, 3, 5)`;
+      const stuParams = [...studentIds, schoolId];
+      if (cleanBranchId) {
+        stuSql += ` AND s.branch_id = ?`;
+        stuParams.push(cleanBranchId);
+      }
+      stuSql += ` GROUP BY s.id
+         ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`;
+      const [sRows] = await pool.query(stuSql, stuParams);
       studentList = sRows;
     } else if (classId) {
       let q = `SELECT 

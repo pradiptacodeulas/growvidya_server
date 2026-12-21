@@ -238,23 +238,80 @@ async function storageAccessMiddleware(req, res, next) {
 
     const isParentPortalUser =
       decoded.portalType === 'ParentPortal' || roleStr === 'parent' || Boolean(decoded.parentAccountId);
+    const isTeacherPortalUser =
+      decoded.portalType === 'TeacherPortal' || roleStr === 'teacher' || Boolean(decoded.teacherId);
+    const isStudentPortalUser =
+      !isParentPortalUser &&
+      (decoded.portalType === 'StudentPortal' || roleStr === 'student' || Boolean(decoded.studentId));
+    let isSchoolSuperAdmin = callerSchoolId > 0 && adminType === 1;
 
-    // Multi-school parents may read files (e.g. Child Switcher avatars) from any active school
-    // where their global parentAccountId has an active parent_info profile.
+    // Multi-school/multi-branch allowed sets
     const allowedSchoolIds = new Set();
+    const allowedBranchIds = new Set();
     if (callerSchoolId > 0) {
       allowedSchoolIds.add(callerSchoolId);
     }
-    if (isParentPortalUser && decoded.parentAccountId) {
-      const [parentSchoolRows] = await pool.query(
-        `SELECT DISTINCT p.school_id
-         FROM parent_info p
-         JOIN school_master s ON p.school_id = s.id
-         WHERE p.parent_id = ? AND p.status = 1 AND s.status = 1`,
-        [Number(decoded.parentAccountId)]
-      );
-      for (const row of parentSchoolRows || []) {
-        if (row.school_id) allowedSchoolIds.add(Number(row.school_id));
+
+    if (!isPlatformSuperAdmin && callerSchoolId > 0) {
+      if (isParentPortalUser && decoded.parentAccountId) {
+        const [parentProfileRows] = await pool.query(
+          `SELECT DISTINCT p.school_id, p.branch_id
+           FROM parent_info p
+           JOIN school_master s ON p.school_id = s.id
+           WHERE p.parent_id = ? AND p.status = 1 AND s.status = 1`,
+          [Number(decoded.parentAccountId)]
+        );
+        for (const row of parentProfileRows || []) {
+          if (row.school_id) allowedSchoolIds.add(Number(row.school_id));
+          if (row.branch_id) allowedBranchIds.add(Number(row.branch_id));
+        }
+        const [childBranchRows] = await pool.query(
+          `SELECT DISTINCT s.school_id, s.branch_id
+           FROM student_to_parent stp
+           JOIN parent_info p ON p.id IN (stp.father_id, stp.mother_id, stp.guardian_id)
+           JOIN student_master s ON s.id = stp.student_id
+           JOIN school_master sm ON sm.id = s.school_id
+           WHERE p.parent_id = ? AND p.status = 1 AND stp.status != 4 AND s.status != 4 AND sm.status = 1`,
+          [Number(decoded.parentAccountId)]
+        );
+        for (const row of childBranchRows || []) {
+          if (row.school_id) allowedSchoolIds.add(Number(row.school_id));
+          if (row.branch_id) allowedBranchIds.add(Number(row.branch_id));
+        }
+      } else if (isTeacherPortalUser) {
+        const tId = Number(decoded.teacherId || decoded.userId || decoded.id) || 0;
+        if (tId) {
+          const [tRows] = await pool.query(
+            'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+            [tId, callerSchoolId]
+          );
+          if (tRows?.[0]?.branch_id) allowedBranchIds.add(Number(tRows[0].branch_id));
+        }
+      } else if (isStudentPortalUser) {
+        const sId = Number(decoded.studentId || decoded.userId || decoded.id) || 0;
+        if (sId) {
+          const [sRows] = await pool.query(
+            'SELECT branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+            [sId, callerSchoolId]
+          );
+          if (sRows?.[0]?.branch_id) allowedBranchIds.add(Number(sRows[0].branch_id));
+        }
+      } else {
+        const uId = Number(decoded.userId || decoded.id) || 0;
+        if (uId) {
+          const [uRows] = await pool.query(
+            'SELECT admin_type, branch_id FROM user_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1',
+            [uId, callerSchoolId]
+          );
+          if (uRows && uRows.length > 0) {
+            isSchoolSuperAdmin = Number(uRows[0].admin_type) === 1;
+            if (uRows[0].branch_id) allowedBranchIds.add(Number(uRows[0].branch_id));
+          }
+        }
+      }
+      if (!isSchoolSuperAdmin && allowedBranchIds.size === 0) {
+        const tokenBranch = Number(decoded.branchId ?? decoded.branch_id) || 0;
+        if (tokenBranch > 0) allowedBranchIds.add(tokenBranch);
       }
     }
 
@@ -327,6 +384,23 @@ async function storageAccessMiddleware(req, res, next) {
             403
           );
         }
+
+        // Check 2b: Strict branch_id isolation for non-SuperAdmin school users
+        if (!isSchoolSuperAdmin) {
+          const ledgerBranchId = ledgerRecord && Number(ledgerRecord.branch_id) > 0 ? Number(ledgerRecord.branch_id) : null;
+          const branchPathMatch = normalizedPath.match(/^upload\/schools\/\d+\/branches\/(\d+)\//i);
+          const pathBranchId = branchPathMatch ? Number(branchPathMatch[1]) : null;
+          const fileBranchId = ledgerBranchId || pathBranchId;
+
+          if (fileBranchId && !allowedBranchIds.has(fileBranchId)) {
+            return ApiResponse.error(
+              res,
+              'Access denied: You do not have permission to access another branch\'s file.',
+              null,
+              403
+            );
+          }
+        }
       }
 
       // Check 3: Certificate border / template files (/template/)
@@ -343,7 +417,7 @@ async function storageAccessMiddleware(req, res, next) {
 
         if (!isSystemDefault && (!ledgerRecord || !ledgerRecord.school_id)) {
           const [borderRows] = await pool.query(
-            `SELECT id, school_id FROM certificate_border_master WHERE (image LIKE ? OR image = ?) AND status != 4 LIMIT 1`,
+            `SELECT id, school_id, branch_id FROM certificate_border_master WHERE (image LIKE ? OR image = ?) AND status != 4 LIMIT 1`,
             [`%${filename}%`, filename]
           );
           if (!borderRows || borderRows.length === 0) {
@@ -353,6 +427,19 @@ async function storageAccessMiddleware(req, res, next) {
             return ApiResponse.error(
               res,
               'Access denied: You do not have permission to view this certificate asset.',
+              null,
+              403
+            );
+          }
+          if (
+            !isSchoolSuperAdmin &&
+            borderRows[0].branch_id &&
+            Number(borderRows[0].branch_id) > 0 &&
+            !allowedBranchIds.has(Number(borderRows[0].branch_id))
+          ) {
+            return ApiResponse.error(
+              res,
+              'Access denied: You do not have permission to view another branch\'s certificate asset.',
               null,
               403
             );

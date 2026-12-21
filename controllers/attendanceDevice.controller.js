@@ -237,14 +237,19 @@ class AttendanceDeviceController {
       }
 
       const isSuperAdmin =
-        Boolean(user.isSuperAdmin) ||
-        Number(user.adminType ?? user.admin_type) === 1 ||
-        roleLower === 'super admin' ||
-        roleLower === 'superadmin';
-      const tokenBranchId = Number(user.branchId ?? user.branch_id) || null;
+        req.isSuperAdmin !== undefined
+          ? Boolean(req.isSuperAdmin)
+          : Boolean(user.isSuperAdmin) ||
+            Number(user.adminType ?? user.admin_type) === 1 ||
+            roleLower === 'super admin' ||
+            roleLower === 'superadmin';
+      const tokenBranchId =
+        req.branchId !== undefined
+          ? Number(req.branchId) || null
+          : Number(user.branchId ?? user.branch_id) || null;
       const markedBy = Number(user.userId || user.id) || null;
 
-      if (!isSuperAdmin && tokenBranchId && bodyBranchId !== tokenBranchId) {
+      if (!isSuperAdmin && (!tokenBranchId || bodyBranchId !== tokenBranchId)) {
         return ApiResponse.error(
           res,
           'Branch ID mismatch. You are not authorized to upload attendance for another branch.',

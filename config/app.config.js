@@ -54,7 +54,7 @@ module.exports = {
   cookie: {
     secret: cookieSecret,
     name: process.env.COOKIE_NAME || 'growvidya_session',
-    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days persistent session (legacy fallback)
+    maxAge: 30 * 24 * 60 * 60 * 1000,
   },
   corsOrigins,
   corsOrigin: corsOrigins.length > 0 ? corsOrigins : 'http://localhost:5173',

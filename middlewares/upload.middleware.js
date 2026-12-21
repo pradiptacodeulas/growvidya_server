@@ -59,6 +59,20 @@ function wrapWithB2Upload(multerHandler, options = {}) {
         const allowPlatformScope = Boolean(
           options.allowPlatformScope || req?.user?.portalType === 'SaaSAdminPortal' || req?.saasAdmin
         );
+
+        // Multer populates req.body AFTER authMiddleware; re-enforce branch pinning for non-SuperAdmins
+        if (req.user && !allowPlatformScope && !req.isSuperAdmin) {
+          const pinnedBranchId = req.branchId || req.user.branch_id || req.user.branchId || null;
+          if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+            if (pinnedBranchId) {
+              req.body.branch_id = Number(pinnedBranchId);
+              req.body.branchId = Number(pinnedBranchId);
+            } else {
+              delete req.body.branch_id;
+              delete req.body.branchId;
+            }
+          }
+        }
         const allowSupportTicketScope = Boolean(options.allowSupportTicketScope);
 
         // When SaaS SuperAdmin replies to a school's support ticket, resolve the ticket's school_id so the school can view the attachment

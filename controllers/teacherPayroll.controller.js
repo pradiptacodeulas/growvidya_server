@@ -1,3 +1,5 @@
+const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const PayrollModel = require('../models/payroll.model');
 const ApiResponse = require('../utils/api.response');
 
@@ -16,13 +18,27 @@ class TeacherPayrollController {
     return Number(schoolId);
   }
 
+  static async resolveTeacherBranchId(req, schoolId, teacherId) {
+    let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+    if (!branchId && teacherId && schoolId) {
+      try {
+        const [rows] = await pool.query(
+          'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [teacherId, schoolId]
+        );
+        if (rows && rows[0]?.branch_id) {
+          branchId = DataScope.parseBranchId(rows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+    return branchId;
+  }
+
   static async getMySalaries(req, res, next) {
     try {
       const schoolId = TeacherPayrollController.getSchoolId(req);
       const teacherId = TeacherPayrollController.getTeacherId(req);
-      const branchId = PayrollModel.normalizeBranchId(
-        req.branchId || req.query.branch_id || req.query.branchId || null
-      );
+      const branchId = await TeacherPayrollController.resolveTeacherBranchId(req, schoolId, teacherId);
       const { search, salary_month, payment_status } = req.query;
 
       const filters = {

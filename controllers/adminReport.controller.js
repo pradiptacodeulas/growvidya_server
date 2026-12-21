@@ -1,5 +1,6 @@
 const ReportModel = require('../models/report.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminReportController {
   /**
@@ -8,22 +9,7 @@ class AdminReportController {
    */
   static async getClassReportOptions(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (req.query.branch_id ||
-            req.query.branchId ||
-            req.user?.branchId ||
-            req.user?.branch_id ||
-            null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const options = await ReportModel.getFilterOptions(schoolId, branchId);
       return ApiResponse.success(res, 'Report filter options fetched successfully.', options);
     } catch (error) {
@@ -37,10 +23,7 @@ class AdminReportController {
    */
   static async getAcademicReport(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const { schoolId, branchId } = DataScope.getDataScope(req);
 
       const paramsSrc = { ...req.query, ...req.body };
 
@@ -50,18 +33,6 @@ class AdminReportController {
       const sectionId = paramsSrc.sectionId || paramsSrc.section || '';
       const status = paramsSrc.status || '';
       const search = paramsSrc.search || '';
-
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (paramsSrc.branch_id || paramsSrc.branchId || null);
-      const branchId =
-        rawBranch !== null &&
-        rawBranch !== undefined &&
-        rawBranch !== '' &&
-        String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
 
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
@@ -100,7 +71,7 @@ class AdminReportController {
    */
   static async getAttendanceReport(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
 
       const type = paramsSrc.type || 'student';
@@ -111,7 +82,6 @@ class AdminReportController {
       const month = paramsSrc.month || new Date().getMonth() + 1;
       const year = paramsSrc.year || new Date().getFullYear();
       const search = paramsSrc.search || '';
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
       const page = Number(paramsSrc.page) || 1;
       const limit = Number(paramsSrc.limit) || 10;
       const offset = (page - 1) * limit;
@@ -150,14 +120,13 @@ class AdminReportController {
    */
   static async getCalendarEvents(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
 
       const startDate = paramsSrc.startDate || paramsSrc.start || '';
       const endDate = paramsSrc.endDate || paramsSrc.end || '';
       const year = paramsSrc.year || '';
       const month = paramsSrc.month || '';
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
 
       const events = await ReportModel.getCalendarReportEvents(schoolId, {
         startDate,
@@ -181,10 +150,7 @@ class AdminReportController {
    */
   static async getPromotionReport(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const { schoolId, branchId } = DataScope.getDataScope(req);
 
       const paramsSrc = { ...req.query, ...req.body };
 
@@ -205,16 +171,6 @@ class AdminReportController {
           ? paramsSrc.status
           : '';
       const search = paramsSrc.search || '';
-
-      // Strictly respect authMiddleware-resolved branch context (non-superadmins are pinned to their branch)
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (paramsSrc.branch_id || paramsSrc.branchId || req.user?.branchId || req.user?.branch_id || null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
 
       const page = Math.max(1, Number(paramsSrc.page) || 1);
       const limit = Math.min(500, Math.max(1, Number(paramsSrc.limit) || 10));
@@ -252,20 +208,8 @@ class AdminReportController {
    */
   static async getFeeReport(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (paramsSrc.branch_id || paramsSrc.branchId || null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
 
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
@@ -309,19 +253,7 @@ class AdminReportController {
    */
   static async getExamReportOptions(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (req.query.branch_id || req.query.branchId || req.user?.branchId || req.user?.branch_id || null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
 
       const options = await ReportModel.getExamReportOptions(schoolId, branchId);
       return ApiResponse.success(res, 'Exam report filter options fetched successfully.', options);
@@ -336,20 +268,8 @@ class AdminReportController {
    */
   static async getExamReport(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (paramsSrc.branch_id || paramsSrc.branchId || null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
 
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));
@@ -388,20 +308,8 @@ class AdminReportController {
    */
   static async getPayrollReport(req, res, next) {
     try {
-      const schoolId = Number(req.user?.schoolId || req.user?.school_id);
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
-      const rawBranch =
-        req.branchId !== undefined
-          ? req.branchId
-          : (paramsSrc.branch_id || paramsSrc.branchId || null);
-      const branchId =
-        rawBranch !== null && rawBranch !== undefined && rawBranch !== '' && String(rawBranch).toLowerCase() !== 'all'
-          ? Number(rawBranch) || null
-          : null;
 
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(5000, Math.max(1, parseInt(paramsSrc.limit, 10) || 10));

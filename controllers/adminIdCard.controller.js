@@ -1,6 +1,7 @@
 const AdminIdCardModel = require('../models/adminIdCard.model');
 const ApiResponse = require('../utils/api.response');
 const { toBase64DataUri, generateQrDataUri } = require('../utils/pdfAsset.util');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminIdCardController {
   /**
@@ -9,8 +10,7 @@ class AdminIdCardController {
    */
   static async getIdCardStudents(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const academicYearId =
         req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
       const shiftId = req.query.shiftId || req.query.shift_id || null;
@@ -43,8 +43,7 @@ class AdminIdCardController {
    */
   static async getIdCardHistory(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const type = req.query.type || req.query.candidate_type || '';
       const academicYearId =
         req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
@@ -80,7 +79,7 @@ class AdminIdCardController {
    */
   static async downloadIdCardPdf(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const userId = req.user?.id || req.user?.userId || null;
       const params = { ...req.query, ...req.body, ...req.params };
 
@@ -107,8 +106,6 @@ class AdminIdCardController {
       }
 
       let cardData = [];
-
-      const branchId = req.branchId || params.branch_id || params.branchId || null;
 
       let resolvedAcademicYearId = null;
 

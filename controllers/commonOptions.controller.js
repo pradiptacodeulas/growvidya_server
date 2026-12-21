@@ -1,27 +1,27 @@
 const AcademicModel = require('../models/academic.model');
 const PermissionModel = require('../models/permission.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class CommonOptionsController {
+  static getScope(req) {
+    return DataScope.getDataScope(req);
+  }
+
   static getSchoolId(req) {
-    const schoolId = req.user?.schoolId || req.user?.school_id;
-    if (!schoolId) {
-      const err = new Error('School context required. Please log in again.');
-      err.statusCode = 401;
-      throw err;
-    }
-    return Number(schoolId);
+    return CommonOptionsController.getScope(req).schoolId;
   }
 
   static getBranchId(req) {
-    return req.branchId || req.user?.branch_id || req.user?.branchId || req.query?.branch_id || req.query?.branchId || null;
+    const scope = CommonOptionsController.getScope(req);
+    return DataScope.parseBranchId(scope.branchId);
   }
 
   // Academic Years lookup
   static async getAcademicYears(req, res, next) {
     try {
-      const schoolId = CommonOptionsController.getSchoolId(req);
-      const years = await AcademicModel.getAcademicYears(schoolId);
+      const scope = CommonOptionsController.getScope(req);
+      const years = await AcademicModel.getAcademicYears(scope.schoolId, scope.branchId);
       const formatted = (years || []).map((y) => ({
         id: y.id,
         name: y.name || y.academic_year,
@@ -148,16 +148,30 @@ class CommonOptionsController {
     }
   }
 
-  // Roles lookup
+  // Roles lookup (Admin/Staff portals only; filters out system roles for non-SuperAdmins)
   static async getRoles(req, res, next) {
     try {
-      const schoolId = CommonOptionsController.getSchoolId(req);
-      const branchId = CommonOptionsController.getBranchId(req);
-      const roles = await PermissionModel.getAllRoles(schoolId, branchId);
-      const formatted = (roles || []).map((r) => ({
+      const portalType = req.user?.portalType || '';
+      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
+      const isNonAdminPortal =
+        ['TeacherPortal', 'ParentPortal', 'StudentPortal'].includes(portalType) ||
+        ['teacher', 'parent', 'student'].includes(roleStr) ||
+        Boolean(req.user?.teacherId || req.user?.parentId || req.user?.studentId);
+      if (isNonAdminPortal) {
+        return ApiResponse.error(res, 'Access denied. Roles are only accessible to school administrators.', null, 403);
+      }
+
+      const scope = CommonOptionsController.getScope(req);
+      const roles = await PermissionModel.getAllRoles(scope.schoolId, scope.branchId);
+      const visibleRoles = scope.isSuperAdmin
+        ? (roles || [])
+        : (roles || []).filter((r) => !r.is_system_role && Number(r.is_system_role) !== 1);
+
+      const formatted = visibleRoles.map((r) => ({
         id: r.id,
         role_name: r.role_name,
         name: r.role_name,
+        is_system_role: Boolean(r.is_system_role),
         status: r.status,
       }));
       return ApiResponse.success(res, 'Roles fetched successfully.', formatted);
@@ -169,10 +183,11 @@ class CommonOptionsController {
   // Bundled Academic Masters (single request for forms needing years, classes, shifts, houses)
   static async getAcademicBundle(req, res, next) {
     try {
-      const schoolId = CommonOptionsController.getSchoolId(req);
-      const branchId = CommonOptionsController.getBranchId(req);
+      const scope = CommonOptionsController.getScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const [years, classes, shifts, houses] = await Promise.all([
-        AcademicModel.getAcademicYears(schoolId),
+        AcademicModel.getAcademicYears(schoolId, branchId),
         AcademicModel.getClasses(schoolId, true, null, branchId),
         AcademicModel.getShifts(schoolId, true, branchId),
         AcademicModel.getHouses(schoolId, branchId),

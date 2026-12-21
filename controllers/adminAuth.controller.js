@@ -82,8 +82,29 @@ class AdminAuthController {
   static async _issueAdminSession(user, res, message = 'Admin authentication successful.', options = {}) {
     const { rememberMe = false, req = null, legacyLongLived = false } = options || {};
     const adminType = Number(user.admin_type);
-    const isSuperAdmin = adminType === 1 || user.role_name === 'Super Admin';
+    const isSuperAdmin = adminType === 1;
     const roleName = isSuperAdmin ? 'Super Admin' : (user.role_name || null);
+    const registrationType = String(user.registration_type || 'single').toLowerCase();
+
+    if (!isSuperAdmin) {
+      if (registrationType === 'multiple' && !user.branch_id) {
+        return ApiResponse.error(
+          res,
+          'Your staff account is not assigned to an active campus branch. Please contact your Super Admin.',
+          null,
+          403
+        );
+      }
+      if (user.branch_id && user.branch_status !== undefined && user.branch_status !== null && Number(user.branch_status) !== 1) {
+        return ApiResponse.error(
+          res,
+          'Your assigned campus branch is currently inactive. Please contact your Super Admin.',
+          null,
+          403
+        );
+      }
+    }
+
     const permissions = isSuperAdmin ? {} : await PermissionModel.getUserPermissionMap(user.role_id);
     const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
 
@@ -1011,7 +1032,7 @@ class AdminAuthController {
         user.school_id,
         cleanNewEmail,
         userId,
-        user.branch_id || null
+        null
       );
       if (isDuplicate) {
         return ApiResponse.error(
@@ -1098,7 +1119,7 @@ class AdminAuthController {
         user.school_id,
         cleanNewEmail,
         userId,
-        user.branch_id || null
+        null
       );
       if (isDuplicate) {
         return ApiResponse.error(
@@ -1172,7 +1193,7 @@ class AdminAuthController {
           user.school_id,
           requestedEmail,
           userId,
-          user.branch_id || null
+          null
         );
         if (isDuplicate) {
           return ApiResponse.error(
@@ -1361,7 +1382,7 @@ class AdminAuthController {
             res,
             'Session was just refreshed in another request.',
             { code: 'REFRESH_CONCURRENT' },
-            401
+            409
           );
         }
         if (rotated.familyId) {
@@ -1402,8 +1423,27 @@ class AdminAuthController {
       }
 
       const adminType = Number(user.admin_type);
-      const isSuperAdmin = adminType === 1 || user.role_name === 'Super Admin';
+      const isSuperAdmin = adminType === 1;
       const roleName = isSuperAdmin ? 'Super Admin' : (user.role_name || null);
+      const registrationType = String(user.registration_type || 'single').toLowerCase();
+
+      if (!isSuperAdmin) {
+        if (
+          (registrationType === 'multiple' && !user.branch_id) ||
+          (user.branch_id && user.branch_status !== undefined && user.branch_status !== null && Number(user.branch_status) !== 1)
+        ) {
+          await RefreshTokenModel.revokeFamily(rotated.familyId).catch(() => {});
+          SessionRevocationService.revokeSessionFamily(rotated.familyId);
+          AdminAuthController._clearAdminCookies(res);
+          return ApiResponse.error(
+            res,
+            'Your assigned campus branch is inactive or unassigned. Please contact your Super Admin.',
+            null,
+            403
+          );
+        }
+      }
+
       const permissions = isSuperAdmin ? {} : await PermissionModel.getUserPermissionMap(user.role_id);
       const sub = await SubscriptionModel.getSchoolSubscription(user.school_id);
 

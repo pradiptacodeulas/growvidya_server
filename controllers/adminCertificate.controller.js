@@ -4,6 +4,7 @@ const CertificateModel = require('../models/certificate.model');
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
 const { toBase64DataUri } = require('../utils/pdfAsset.util');
+const DataScope = require('../utils/dataScope.util');
 
 // Helper to parse JPEG image dimensions
 function getJpegDimensions(buffer) {
@@ -45,8 +46,7 @@ const getUserId = (req) => {
 // ================= CATEGORIES =================
 exports.getAllCategories = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { search, status } = req.query;
     const categories = await CertificateModel.getAllCategories(schoolId, { search, status, branchId });
     return ApiResponse.success(res, 'Certificate categories retrieved successfully', categories);
@@ -58,8 +58,7 @@ exports.getAllCategories = async (req, res) => {
 
 exports.getCategoryById = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const category = await CertificateModel.getCategoryById(id, schoolId, branchId);
     if (!category) {
@@ -74,9 +73,21 @@ exports.getCategoryById = async (req, res) => {
 
 exports.createCategory = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
     const userId = getUserId(req);
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || null);
+    let branchId;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        branchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      } else {
+        branchId = scope.branchId;
+      }
+    } else {
+      branchId = await scope.resolveBranchForCreate();
+    }
     const { category_name, sort_order, status } = req.body;
 
     const errors = {};
@@ -138,16 +149,35 @@ exports.createCategory = async (req, res) => {
 
 exports.updateCategory = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const userId = getUserId(req);
     const { id } = req.params;
     const { category_name, sort_order, status } = req.body;
 
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || req.query.branchId || null);
-
-    const existingCategory = await CertificateModel.getCategoryById(id, schoolId, branchId);
+    const existingCategory = await CertificateModel.getCategoryById(id, schoolId, null);
     if (!existingCategory) {
       return ApiResponse.error(res, 'Certificate category not found.', null, 404);
+    }
+    if (!scope.isSuperAdmin && (!existingCategory.branch_id || Number(existingCategory.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !existingCategory.branch_id
+          ? 'Only Super Admins can modify school-wide certificate categories.'
+          : 'You do not have permission to modify a certificate category from another branch.',
+        null,
+        403
+      );
+    }
+
+    let targetBranchId = undefined;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        targetBranchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      }
     }
 
     const errors = {};
@@ -162,7 +192,7 @@ exports.updateCategory = async (req, res) => {
         errors.category_name = 'Category name cannot exceed 100 characters.';
       } else {
         cleanName = category_name.trim();
-        const effectiveBranchId = req.body.branch_id !== undefined ? req.body.branch_id : (existingCategory.branch_id || branchId);
+        const effectiveBranchId = targetBranchId !== undefined ? targetBranchId : existingCategory.branch_id;
         const duplicate = await CertificateModel.getCategoryByName(cleanName, schoolId, id, effectiveBranchId);
         if (duplicate) {
           errors.category_name = 'A category with this name already exists in this branch.';
@@ -194,12 +224,12 @@ exports.updateCategory = async (req, res) => {
       category_name: cleanName,
       sort_order: parsedSortOrder,
       status: parsedStatus,
-      branch_id: branchId,
+      branch_id: targetBranchId,
       modify_by: userId,
-    }, branchId);
+    }, callerBranchId);
 
     if (!success) {
-      return ApiResponse.error(res, 'Category not found or no changes made.', null, 400);
+      return ApiResponse.error(res, 'Category not found or no changes made.', null, 404);
     }
 
     return ApiResponse.success(res, 'Certificate category updated successfully.');
@@ -211,10 +241,27 @@ exports.updateCategory = async (req, res) => {
 
 exports.deleteCategory = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
-    const success = await CertificateModel.deleteCategory(id, schoolId, branchId);
+
+    const existing = await CertificateModel.getCategoryById(id, schoolId, null);
+    if (!existing) {
+      return ApiResponse.error(res, 'Category not found', null, 404);
+    }
+    if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !existing.branch_id
+          ? 'Only Super Admins can delete school-wide certificate categories.'
+          : 'You do not have permission to delete a certificate category from another branch.',
+        null,
+        403
+      );
+    }
+
+    const success = await CertificateModel.deleteCategory(id, schoolId, callerBranchId);
     if (!success) {
       return ApiResponse.error(res, 'Category not found', null, 404);
     }
@@ -228,8 +275,7 @@ exports.deleteCategory = async (req, res) => {
 // ================= TEMPLATES =================
 exports.getAllTemplates = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { categoryId, search, status } = req.query;
     const templates = await CertificateModel.getAllTemplates(schoolId, { categoryId, search, status, branchId });
     return ApiResponse.success(res, 'Certificate templates retrieved successfully', templates);
@@ -241,8 +287,7 @@ exports.getAllTemplates = async (req, res) => {
 
 exports.getTemplateById = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const template = await CertificateModel.getTemplateById(id, schoolId, branchId);
     if (!template) {
@@ -257,9 +302,21 @@ exports.getTemplateById = async (req, res) => {
 
 exports.createTemplate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
     const userId = getUserId(req);
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || null);
+    let branchId;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        branchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      } else {
+        branchId = scope.branchId;
+      }
+    } else {
+      branchId = await scope.resolveBranchForCreate();
+    }
     const {
       certificate_category,
       template_name,
@@ -279,6 +336,12 @@ exports.createTemplate = async (req, res) => {
     }
     if (!description || !description.trim()) {
       return ApiResponse.error(res, 'Certificate content/description is required', null, 400);
+    }
+
+    // Verify category belongs to school (and branch when scoped)
+    const cat = await CertificateModel.getCategoryById(certificate_category, schoolId, scope.isSuperAdmin ? null : scope.branchId);
+    if (!cat) {
+      return ApiResponse.error(res, 'Selected certificate category not found in your branch or school.', null, 404);
     }
 
     const insertId = await CertificateModel.createTemplate({
@@ -304,7 +367,9 @@ exports.createTemplate = async (req, res) => {
 
 exports.updateTemplate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const userId = getUserId(req);
     const { id } = req.params;
     const {
@@ -318,7 +383,36 @@ exports.updateTemplate = async (req, res) => {
       status,
     } = req.body;
 
-    const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || req.query.branchId || null);
+    const existing = await CertificateModel.getTemplateById(id, schoolId, null);
+    if (!existing) {
+      return ApiResponse.error(res, 'Template not found', null, 404);
+    }
+    if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !existing.branch_id
+          ? 'Only Super Admins can modify school-wide certificate templates.'
+          : 'You do not have permission to modify a certificate template from another branch.',
+        null,
+        403
+      );
+    }
+
+    let targetBranchId = undefined;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        targetBranchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      }
+    }
+
+    if (certificate_category !== undefined) {
+      const cat = await CertificateModel.getCategoryById(certificate_category, schoolId, scope.isSuperAdmin ? null : scope.branchId);
+      if (!cat) {
+        return ApiResponse.error(res, 'Selected certificate category not found in your branch or school.', null, 404);
+      }
+    }
 
     const success = await CertificateModel.updateTemplate(id, schoolId, {
       certificate_category: certificate_category !== undefined ? Number(certificate_category) : undefined,
@@ -329,9 +423,9 @@ exports.updateTemplate = async (req, res) => {
       border: border !== undefined ? String(border) : undefined,
       certified_by: certified_by !== undefined ? certified_by.trim() : undefined,
       status: status !== undefined ? Number(status) : undefined,
-      branch_id: branchId,
+      branch_id: targetBranchId,
       modify_by: userId,
-    }, branchId);
+    }, callerBranchId);
 
     if (!success) {
       return ApiResponse.error(res, 'Template not found or not modified', null, 404);
@@ -346,10 +440,27 @@ exports.updateTemplate = async (req, res) => {
 
 exports.deleteTemplate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
-    const success = await CertificateModel.deleteTemplate(id, schoolId, branchId);
+
+    const existing = await CertificateModel.getTemplateById(id, schoolId, null);
+    if (!existing) {
+      return ApiResponse.error(res, 'Template not found', null, 404);
+    }
+    if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !existing.branch_id
+          ? 'Only Super Admins can delete school-wide certificate templates.'
+          : 'You do not have permission to delete a certificate template from another branch.',
+        null,
+        403
+      );
+    }
+
+    const success = await CertificateModel.deleteTemplate(id, schoolId, callerBranchId);
     if (!success) {
       return ApiResponse.error(res, 'Template not found', null, 404);
     }
@@ -386,13 +497,15 @@ const isSafeDefaultBorderPath = (rawPath) => {
 exports.getBorderPreview = async (req, res) => {
   try {
     const CloudStorageService = require('../services/cloudStorage.service');
-    const schoolId = getSchoolId(req);
-    const { id } = req.params;
+    const rawSchoolId = req.user?.schoolId || req.user?.school_id;
     const isPlatformAdmin = Boolean(
-      req.user?.portalType === 'SaaSAdminPortal' || Number(schoolId) === 0
+      req.user?.portalType === 'SaaSAdminPortal' || Number(rawSchoolId) === 0
     );
+    const scope = isPlatformAdmin ? { schoolId: 0, branchId: null } : DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const { id } = req.params;
 
-    const border = await CertificateModel.getBorderById(id, schoolId, isPlatformAdmin);
+    const border = await CertificateModel.getBorderById(id, schoolId, isPlatformAdmin, scope.branchId);
     if (!border || !border.image) {
       return ApiResponse.error(res, 'Certificate border not found.', null, 404);
     }
@@ -464,9 +577,9 @@ exports.getBorderPreview = async (req, res) => {
 
 exports.getAllBorders = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { search, status, page, limit } = req.query;
-    const result = await CertificateModel.getAllBorders(schoolId, { search, status, page, limit });
+    const result = await CertificateModel.getAllBorders(schoolId, { search, status, page, limit, branchId });
 
     if (result && Array.isArray(result.borders)) {
       return ApiResponse.success(res, 'Certificate borders retrieved successfully', {
@@ -488,13 +601,14 @@ exports.getAllBorders = async (req, res) => {
 
 exports.getBorderById = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const { id } = req.params;
+    const rawSchoolId = req.user?.schoolId || req.user?.school_id;
     const isPlatformAdmin = Boolean(
-      req.user?.portalType === 'SaaSAdminPortal' || Number(schoolId) === 0
+      req.user?.portalType === 'SaaSAdminPortal' || Number(rawSchoolId) === 0
     );
+    const scope = isPlatformAdmin ? { schoolId: 0, branchId: null } : DataScope.getDataScope(req);
+    const { id } = req.params;
 
-    const border = await CertificateModel.getBorderById(id, schoolId, isPlatformAdmin);
+    const border = await CertificateModel.getBorderById(id, scope.schoolId, isPlatformAdmin, scope.branchId);
     if (!border) {
       return ApiResponse.error(res, 'Certificate border not found', null, 404);
     }
@@ -508,7 +622,22 @@ exports.getBorderById = async (req, res) => {
 exports.createBorder = async (req, res) => {
   try {
     const CloudStorageService = require('../services/cloudStorage.service');
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    // Multer runs after authMiddleware: lock branchId strictly for non-SuperAdmins
+    let targetBranchId;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        targetBranchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      } else {
+        targetBranchId = scope.branchId;
+      }
+    } else {
+      targetBranchId = await scope.resolveBranchForCreate();
+    }
+
     let imagePath = '';
     const status = req.body.status !== undefined && req.body.status !== null ? Number(req.body.status) : 1;
 
@@ -558,6 +687,7 @@ exports.createBorder = async (req, res) => {
         folder: 'template',
         prefix: 'border',
         schoolId,
+        branchId: targetBranchId,
       });
       imagePath = uploaded.file_path;
     } else if (req.body.image && isSafeDefaultBorderPath(req.body.image)) {
@@ -568,12 +698,12 @@ exports.createBorder = async (req, res) => {
 
     const insertId = await CertificateModel.createBorder({
       school_id: schoolId,
-      branch_id: req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null,
+      branch_id: targetBranchId,
       image: imagePath,
       status: status,
     });
 
-    const newBorder = await CertificateModel.getBorderById(insertId, schoolId);
+    const newBorder = await CertificateModel.getBorderById(insertId, schoolId, false, scope.branchId);
 
     return ApiResponse.success(res, 'A4 Portrait Certificate border uploaded successfully', formatBorderResponse(newBorder), 201);
   } catch (err) {
@@ -585,14 +715,27 @@ exports.createBorder = async (req, res) => {
 exports.updateBorder = async (req, res) => {
   try {
     const CloudStorageService = require('../services/cloudStorage.service');
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
     let imagePath = undefined;
+    let uploadedNewPath = null;
     let status = req.body.status !== undefined && req.body.status !== null ? Number(req.body.status) : undefined;
 
-    const existing = await CertificateModel.getBorderById(id, schoolId);
+    const existing = await CertificateModel.getBorderById(id, schoolId, false, null);
     if (!existing) {
       return ApiResponse.error(res, 'Border not found', null, 404);
+    }
+    if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !existing.branch_id
+          ? 'Only Super Admins can modify school-wide certificate borders.'
+          : 'You do not have permission to modify a certificate border from another branch.',
+        null,
+        403
+      );
     }
 
     if (req.file && req.file.buffer) {
@@ -638,13 +781,10 @@ exports.updateBorder = async (req, res) => {
         folder: 'template',
         prefix: 'border',
         schoolId,
+        branchId: existing.branch_id || scope.branchId,
       });
       imagePath = uploaded.file_path;
-
-      // Hard delete replaced old file from Backblaze B2 & ledger
-      if (existing.image && existing.image !== imagePath) {
-        await CloudStorageService.deleteFile(existing.image, { schoolId });
-      }
+      uploadedNewPath = uploaded.file_path;
     } else if (req.body.image) {
       const candidateImg = String(req.body.image).trim();
       if (candidateImg === existing.image) {
@@ -656,12 +796,20 @@ exports.updateBorder = async (req, res) => {
       }
     }
 
-    const success = await CertificateModel.updateBorder(id, schoolId, { image: imagePath, status });
+    const success = await CertificateModel.updateBorder(id, schoolId, { image: imagePath, status }, callerBranchId);
     if (!success) {
+      if (uploadedNewPath) {
+        await CloudStorageService.deleteFile(uploadedNewPath, { schoolId, branchId: existing.branch_id || scope.branchId }).catch(() => {});
+      }
       return ApiResponse.error(res, 'Border not found or no changes made', null, 404);
     }
 
-    const updated = await CertificateModel.getBorderById(id, schoolId);
+    // Hard delete replaced old file ONLY AFTER verified DB update succeeds
+    if (uploadedNewPath && existing.image && existing.image !== uploadedNewPath) {
+      await CloudStorageService.deleteFile(existing.image, { schoolId, branchId: existing.branch_id || scope.branchId }).catch(() => {});
+    }
+
+    const updated = await CertificateModel.getBorderById(id, schoolId, false, scope.branchId);
     return ApiResponse.success(res, 'Certificate border updated successfully', formatBorderResponse(updated));
   } catch (err) {
     console.error('Error in updateBorder:', err);
@@ -672,24 +820,36 @@ exports.updateBorder = async (req, res) => {
 exports.deleteBorder = async (req, res) => {
   try {
     const CloudStorageService = require('../services/cloudStorage.service');
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
 
-    // 1. Fetch border details first to get image file path
-    const border = await CertificateModel.getBorderById(id, schoolId);
+    // 1. Fetch border details first and enforce strict branch ownership before deleting
+    const border = await CertificateModel.getBorderById(id, schoolId, false, null);
     if (!border) {
       return ApiResponse.error(res, 'Border not found', null, 404);
     }
+    if (!scope.isSuperAdmin && (!border.branch_id || Number(border.branch_id) !== Number(scope.branchId))) {
+      return ApiResponse.error(
+        res,
+        !border.branch_id
+          ? 'Only Super Admins can delete school-wide certificate borders.'
+          : 'You do not have permission to delete a certificate border from another branch.',
+        null,
+        403
+      );
+    }
 
-    // 2. Hard delete database record
-    const success = await CertificateModel.deleteBorder(id, schoolId);
+    // 2. Hard delete database record with strict branch enforcement
+    const success = await CertificateModel.deleteBorder(id, schoolId, callerBranchId);
     if (!success) {
       return ApiResponse.error(res, 'Border not found or delete failed', null, 404);
     }
 
-    // 3. Delete image file from Backblaze B2 & ledger
+    // 3. Delete image file from Backblaze B2 & ledger ONLY AFTER DB delete succeeds
     if (border.image) {
-      await CloudStorageService.deleteFile(border.image, { schoolId });
+      await CloudStorageService.deleteFile(border.image, { schoolId, branchId: border.branch_id || scope.branchId }).catch(() => {});
     }
 
     return ApiResponse.success(res, 'Certificate border deleted successfully');
@@ -702,8 +862,7 @@ exports.deleteBorder = async (req, res) => {
 // ================= ISSUED CERTIFICATES (CERTIFICATE CREATE) =================
 exports.getAllIssuedCertificates = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { classId, sectionId, academicYear, studentId, categoryId, templateId, search, page, limit } = req.query;
 
     const list = await CertificateModel.getAllIssuedCertificates(schoolId, {
@@ -728,8 +887,7 @@ exports.getAllIssuedCertificates = async (req, res) => {
 
 exports.getIssuedCertificateById = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const cert = await CertificateModel.getIssuedCertificateById(id, schoolId, branchId);
     if (!cert) {
@@ -753,10 +911,10 @@ const formatCertificateDate = (dateVal) => {
   return `${day}/${month}/${year}`;
 };
 
-// Helper to fetch full student details for certificate placeholder binding
-const fetchStudentForCertificateBinding = async (studentId, schoolId) => {
-  const [studentRows] = await pool.query(
-    `SELECT s.*,
+// Helper to fetch full student details for certificate placeholder binding (branch-scoped)
+const fetchStudentForCertificateBinding = async (studentId, schoolId, branchId = null) => {
+  const cleanBranchId = DataScope.parseBranchId(branchId);
+  let sql = `SELECT s.*,
             COALESCE(scl.roll_number, s.roll_number) AS roll_number,
             COALESCE(scl.class_id, s.class) AS class_id,
             COALESCE(scl.section_id, s.section) AS section_id,
@@ -788,11 +946,15 @@ const fetchStudentForCertificateBinding = async (studentId, schoolId) => {
      LEFT JOIN countries stu_country ON sa.country = stu_country.id
      LEFT JOIN school_master sch ON s.school_id = sch.id
      LEFT JOIN cities sch_city ON sch.city = sch_city.id
-     WHERE s.id = ? AND s.school_id = ?
-     LIMIT 1`,
-    [studentId, schoolId]
-  );
-  return studentRows[0] || {};
+     WHERE s.id = ? AND s.school_id = ? AND s.status != 4`;
+  const params = [studentId, schoolId];
+  if (cleanBranchId) {
+    sql += ` AND s.branch_id = ?`;
+    params.push(cleanBranchId);
+  }
+  sql += ` LIMIT 1`;
+  const [studentRows] = await pool.query(sql, params);
+  return studentRows[0] || null;
 };
 
 // Helper to replace template placeholder tags while preserving HTML & formatting
@@ -838,19 +1000,23 @@ const replaceCertificatePlaceholders = (templateText, student, extra = {}) => {
 
 exports.populateTemplate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { templateId, studentId, date } = req.body;
 
     if (!templateId || !studentId) {
       return ApiResponse.error(res, 'templateId and studentId are required', null, 400);
     }
 
-    const template = await CertificateModel.getTemplateById(templateId, schoolId);
+    const template = await CertificateModel.getTemplateById(templateId, schoolId, branchId);
     if (!template) {
       return ApiResponse.error(res, 'Template not found', null, 404);
     }
 
-    const student = await fetchStudentForCertificateBinding(studentId, schoolId);
+    const student = await fetchStudentForCertificateBinding(studentId, schoolId, branchId);
+    if (!student) {
+      return ApiResponse.error(res, 'Student not found in your branch or school', null, 404);
+    }
+
     const populated = replaceCertificatePlaceholders(template.description, student, { date });
 
     return ApiResponse.success(res, 'Template populated successfully', {
@@ -866,7 +1032,9 @@ exports.populateTemplate = async (req, res) => {
 
 exports.createIssuedCertificate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const branchId = scope.branchId;
     const userId = getUserId(req);
     const {
       certificate_category_id,
@@ -886,21 +1054,37 @@ exports.createIssuedCertificate = async (req, res) => {
       );
     }
 
+    // Strictly verify category, template, and student belong to caller's school & branch
+    const category = await CertificateModel.getCategoryById(certificate_category_id, schoolId, branchId);
+    if (!category) {
+      return ApiResponse.error(res, 'Certificate category not found in your branch or school.', null, 404);
+    }
+
+    const template = await CertificateModel.getTemplateById(certificate_template_id, schoolId, branchId);
+    if (!template) {
+      return ApiResponse.error(res, 'Certificate template not found in your branch or school.', null, 404);
+    }
+
+    const student = await fetchStudentForCertificateBinding(student_id, schoolId, branchId);
+    if (!student) {
+      return ApiResponse.error(res, 'Student not found in your branch or school.', null, 404);
+    }
+
     // Inventory & Library No-Dues Clearance check when issuing a Transfer Certificate (TC)
-    const [catRows] = await pool.query(
-      `SELECT category_name FROM certificate_category WHERE id = ? AND school_id = ? LIMIT 1`,
-      [certificate_category_id, schoolId]
-    );
-    const catName = String(catRows[0]?.category_name || '').trim().toLowerCase();
+    const catName = String(category.category_name || '').trim().toLowerCase();
     const isTransferCertificate = /\btc\b|t\.c\.|transfer|leaving/i.test(catName);
 
     if (isTransferCertificate) {
       try {
         const InventoryIssueModel = require('../models/inventoryIssue.model');
-        const noDues = await InventoryIssueModel.checkNoDues(schoolId, {
-          recipientType: 'STUDENT',
-          recipientId: student_id,
-        });
+        const noDues = await InventoryIssueModel.checkNoDues(
+          schoolId,
+          {
+            recipientType: 'STUDENT',
+            recipientId: student_id,
+          },
+          studentData.branch_id || scope.branchId
+        );
         if (noDues?.blockCertificateGeneration) {
           return ApiResponse.error(
             res,
@@ -959,18 +1143,16 @@ exports.createIssuedCertificate = async (req, res) => {
     let finalDesc = certificate_description;
     if (!finalDesc || !finalDesc.trim()) {
       // Auto populate from template if description not passed
-      const template = await CertificateModel.getTemplateById(certificate_template_id, schoolId);
-      const student = await fetchStudentForCertificateBinding(student_id, schoolId);
       finalDesc = replaceCertificatePlaceholders(template?.description || '', student, {
         date: certificate_date,
       });
     }
 
-    const branchId = req.branchId || req.body?.branch_id || null;
+    const resolvedBranchId = DataScope.parseBranchId(student.branch_id) || branchId;
 
     const insertId = await CertificateModel.createIssuedCertificate({
       school_id: schoolId,
-      branch_id: branchId,
+      branch_id: resolvedBranchId,
       certificate_category_id: Number(certificate_category_id),
       certificate_template_id: Number(certificate_template_id),
       student_id: Number(student_id),
@@ -989,8 +1171,7 @@ exports.createIssuedCertificate = async (req, res) => {
 
 exports.deleteIssuedCertificate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const success = await CertificateModel.deleteIssuedCertificate(id, schoolId, branchId);
     if (!success) {
@@ -1005,8 +1186,7 @@ exports.deleteIssuedCertificate = async (req, res) => {
 
 exports.downloadIssuedCertificate = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
 
     const cert = await CertificateModel.getIssuedCertificateById(id, schoolId, branchId);
@@ -1014,7 +1194,7 @@ exports.downloadIssuedCertificate = async (req, res) => {
       return ApiResponse.error(res, 'Certificate not found', null, 404);
     }
 
-    const allBorders = await CertificateModel.getAllBorders(schoolId);
+    const allBorders = await CertificateModel.getAllBorders(schoolId, { branchId });
     const borderMap = {};
     if (Array.isArray(allBorders)) {
       for (const b of allBorders) {
@@ -1045,8 +1225,7 @@ exports.downloadIssuedCertificate = async (req, res) => {
 
 exports.downloadBulkIssuedCertificates = async (req, res) => {
   try {
-    const schoolId = getSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { ids, categoryId, classId, sectionId } = req.body || {};
 
     let certList = [];
@@ -1080,7 +1259,7 @@ exports.downloadBulkIssuedCertificates = async (req, res) => {
     );
     const schoolInfo = schoolRows[0] || {};
 
-    const allBorders = await CertificateModel.getAllBorders(schoolId);
+    const allBorders = await CertificateModel.getAllBorders(schoolId, { branchId });
     const borderMap = {};
     if (Array.isArray(allBorders)) {
       for (const b of allBorders) {

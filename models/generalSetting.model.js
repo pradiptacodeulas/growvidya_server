@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class GeneralSettingModel {
   /**
@@ -34,9 +35,10 @@ class GeneralSettingModel {
   /**
    * Fetches the general settings / school configuration for the logged in school
    */
-  static async getSchoolSettings(schoolId) {
+  static async getSchoolSettings(schoolId, branchId = null) {
     if (!schoolId) return {};
     const targetId = schoolId;
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const [schools] = await pool.query(
       `SELECT 
         id, 
@@ -69,11 +71,21 @@ class GeneralSettingModel {
 
     const school = schools[0] || {};
 
-    // Fetch weekends for this school
-    const [weekendRows] = await pool.query(
-      `SELECT weekends FROM weekends WHERE school_id = ?`,
-      [schoolId]
-    );
+    // Fetch weekends strictly per-branch when branchId is provided; distinct school-wide for consolidated SuperAdmin view
+    let weekendRows = [];
+    if (cleanBranchId) {
+      const [rows] = await pool.query(
+        `SELECT DISTINCT weekends FROM weekends WHERE school_id = ? AND branch_id = ?`,
+        [schoolId, cleanBranchId]
+      );
+      weekendRows = rows;
+    } else {
+      const [rows] = await pool.query(
+        `SELECT DISTINCT weekends FROM weekends WHERE school_id = ?`,
+        [schoolId]
+      );
+      weekendRows = rows;
+    }
     const weekends = weekendRows.map((w) => Number(w.weekends));
 
     // Fetch countries
@@ -229,20 +241,25 @@ class GeneralSettingModel {
       }
     }
 
-    // Update weekends
+    // Update weekends strictly per-branch (or strictly school-wide NULL when consolidated SuperAdmin)
     if (Array.isArray(weekends)) {
-      const branchVal = data.branch_id || data.branchId || null;
+      const branchVal = DataScope.parseBranchId(
+        data.branch_id !== undefined ? data.branch_id : data.branchId
+      );
       if (branchVal) {
-        await pool.query(`DELETE FROM weekends WHERE school_id = ? AND (branch_id = ? OR branch_id IS NULL)`, [schoolId, Number(branchVal)]);
+        await pool.query(`DELETE FROM weekends WHERE school_id = ? AND branch_id = ?`, [schoolId, branchVal]);
       } else {
-        await pool.query(`DELETE FROM weekends WHERE school_id = ?`, [schoolId]);
+        await pool.query(`DELETE FROM weekends WHERE school_id = ? AND branch_id IS NULL`, [schoolId]);
       }
       if (weekends.length > 0) {
-        const weekendValues = weekends.map((w) => [schoolId, branchVal ? Number(branchVal) : null, Number(w)]);
-        await pool.query(
-          `INSERT INTO weekends (school_id, branch_id, weekends) VALUES ?`,
-          [weekendValues]
-        );
+        const uniqueWeekends = Array.from(new Set(weekends.map((w) => Number(w)).filter((w) => !isNaN(w))));
+        if (uniqueWeekends.length > 0) {
+          const weekendValues = uniqueWeekends.map((w) => [schoolId, branchVal, w]);
+          await pool.query(
+            `INSERT INTO weekends (school_id, branch_id, weekends) VALUES ?`,
+            [weekendValues]
+          );
+        }
       }
     }
 
@@ -252,6 +269,32 @@ class GeneralSettingModel {
     );
 
     return updatedRows[0] || null;
+  }
+
+  /**
+   * Updates ONLY branch-specific weekends (used by non-SuperAdmin Branch Admins)
+   */
+  static async updateBranchWeekends(schoolId, branchId, weekends = []) {
+    const branchVal = DataScope.parseBranchId(branchId);
+    if (!branchVal) {
+      const err = new Error('Branch context is required to update branch weekends.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    await pool.query(`DELETE FROM weekends WHERE school_id = ? AND branch_id = ?`, [schoolId, branchVal]);
+    const uniqueWeekends = Array.isArray(weekends)
+      ? Array.from(new Set(weekends.map((w) => Number(w)).filter((w) => !isNaN(w))))
+      : [];
+    if (uniqueWeekends.length > 0) {
+      const weekendValues = uniqueWeekends.map((w) => [schoolId, branchVal, w]);
+      await pool.query(
+        `INSERT INTO weekends (school_id, branch_id, weekends) VALUES ?`,
+        [weekendValues]
+      );
+    }
+
+    return { weekends: uniqueWeekends };
   }
 }
 

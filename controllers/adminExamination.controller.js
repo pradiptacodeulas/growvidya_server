@@ -1,6 +1,7 @@
 const { pool } = require('../config/db.config');
 const AdminExaminationModel = require('../models/adminExamination.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 const { toBase64DataUri } = require('../utils/pdfAsset.util');
 
 class AdminExaminationController {
@@ -10,8 +11,7 @@ class AdminExaminationController {
 
   static async getAllGrades(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { status } = req.query;
       const grades = await AdminExaminationModel.getAllGrades(schoolId, status, branchId);
       return ApiResponse.success(res, 'Grade settings retrieved successfully.', { grades });
@@ -23,8 +23,7 @@ class AdminExaminationController {
   static async getGradeById(req, res, next) {
     try {
       const { id } = req.params;
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const grade = await AdminExaminationModel.getGradeById(id, schoolId, branchId);
       if (!grade) {
         return ApiResponse.error(res, 'Grade setting not found.', null, 404);
@@ -37,10 +36,8 @@ class AdminExaminationController {
 
   static async createGrade(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id !== undefined
-        ? (req.body.branch_id ? Number(req.body.branch_id) : null)
-        : (req.branchId || req.user?.branch_id || req.user?.branchId || null);
+      const scope = DataScope.getDataScope(req);
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { grade_name, min_percentage, max_percentage, status } = req.body;
 
       if (!grade_name || grade_name.trim() === '') {
@@ -51,7 +48,7 @@ class AdminExaminationController {
       }
 
       const gradeId = await AdminExaminationModel.createGrade({
-        schoolId,
+        schoolId: scope.schoolId,
         branchId,
         gradeName: grade_name.trim(),
         minPercentage: parseInt(min_percentage, 10),
@@ -67,24 +64,35 @@ class AdminExaminationController {
 
   static async updateGrade(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
       const { id } = req.params;
-      const { grade_name, min_percentage, max_percentage, status, branch_id } = req.body;
+      const { grade_name, min_percentage, max_percentage, status, branch_id, branchId: bodyBranchCamel } = req.body;
 
-      const existing = await AdminExaminationModel.getGradeById(id, schoolId, branchId);
+      const existing = await AdminExaminationModel.getGradeById(id, scope.schoolId, scope.branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Grade setting not found.', null, 404);
       }
 
-      await AdminExaminationModel.updateGrade(id, {
+      let newBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawNewBranch = branch_id !== undefined ? branch_id : bodyBranchCamel;
+        if (rawNewBranch !== undefined && rawNewBranch !== null && rawNewBranch !== '') {
+          newBranchId = await scope.resolveBranchForCreate(rawNewBranch);
+        }
+      }
+
+      const updated = await AdminExaminationModel.updateGrade(id, {
         gradeName: grade_name ? grade_name.trim() : undefined,
         minPercentage: min_percentage !== undefined ? parseInt(min_percentage, 10) : undefined,
         maxPercentage: max_percentage !== undefined ? parseInt(max_percentage, 10) : undefined,
         status: status !== undefined ? parseInt(status, 10) : undefined,
-        branchId: branch_id !== undefined ? (branch_id ? Number(branch_id) : null) : undefined,
-        schoolId,
+        branchId: newBranchId,
+        scopeBranchId: scope.branchId,
+        schoolId: scope.schoolId,
       });
+      if (!updated) {
+        return ApiResponse.error(res, 'Grade setting not found.', null, 404);
+      }
 
       return ApiResponse.success(res, 'Grade setting updated successfully.');
     } catch (error) {
@@ -94,15 +102,17 @@ class AdminExaminationController {
 
   static async deleteGrade(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const existing = await AdminExaminationModel.getGradeById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Grade setting not found.', null, 404);
       }
 
-      await AdminExaminationModel.deleteGrade(id, schoolId);
+      const deleted = await AdminExaminationModel.deleteGrade(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Grade setting not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Grade setting deleted successfully.');
     } catch (error) {
       next(error);
@@ -115,8 +125,7 @@ class AdminExaminationController {
 
   static async getAllExams(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const academic_year = req.query.academic_year || req.query.academic_year_id || req.query.academicYear;
       const { status } = req.query;
       const exams = await AdminExaminationModel.getAllExams(schoolId, academic_year, status, branchId);
@@ -128,8 +137,7 @@ class AdminExaminationController {
 
   static async getExamById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const exam = await AdminExaminationModel.getExamById(id, schoolId, branchId);
       if (!exam) {
@@ -143,8 +151,8 @@ class AdminExaminationController {
 
   static async createExam(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.body.branch_id || req.body.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { exam_name, academic_year, status } = req.body;
 
       if (!exam_name || exam_name.trim() === '') {
@@ -152,7 +160,7 @@ class AdminExaminationController {
       }
 
       const examId = await AdminExaminationModel.createExam({
-        schoolId,
+        schoolId: scope.schoolId,
         branchId,
         academicYear: academic_year ? parseInt(academic_year, 10) : undefined,
         examName: exam_name.trim(),
@@ -167,8 +175,7 @@ class AdminExaminationController {
 
   static async updateExam(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.body.branch_id || req.body.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { exam_name, academic_year, status } = req.body;
 
@@ -193,8 +200,7 @@ class AdminExaminationController {
 
   static async deleteExam(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const existing = await AdminExaminationModel.getExamById(id, schoolId, branchId);
       if (!existing) {
@@ -214,8 +220,7 @@ class AdminExaminationController {
 
   static async getAllExamTypes(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, status } = req.query;
       const examTypes = await AdminExaminationModel.getAllExamTypes(schoolId, exam_id, status, branchId);
       return ApiResponse.success(res, 'Exam types retrieved successfully.', { examTypes });
@@ -226,8 +231,7 @@ class AdminExaminationController {
 
   static async getExamTypeById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const examType = await AdminExaminationModel.getExamTypeById(id, schoolId, branchId);
       if (!examType) {
@@ -241,8 +245,8 @@ class AdminExaminationController {
 
   static async createExamType(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.body.branch_id || req.body.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { exam_id, academic_year, exam_type, sort_order, status, items } = req.body;
 
       if (Array.isArray(items) && items.length > 0) {
@@ -250,7 +254,7 @@ class AdminExaminationController {
         for (const item of items) {
           if (item.exam_type && item.exam_type.trim()) {
             const id = await AdminExaminationModel.createExamType({
-              schoolId,
+              schoolId: scope.schoolId,
               branchId,
               academicYear: academic_year ? parseInt(academic_year, 10) : undefined,
               examId: exam_id ? parseInt(exam_id, 10) : undefined,
@@ -269,7 +273,7 @@ class AdminExaminationController {
       }
 
       const examTypeId = await AdminExaminationModel.createExamType({
-        schoolId,
+        schoolId: scope.schoolId,
         branchId,
         academicYear: academic_year ? parseInt(academic_year, 10) : undefined,
         examId: exam_id ? parseInt(exam_id, 10) : undefined,
@@ -286,12 +290,11 @@ class AdminExaminationController {
 
   static async updateExamType(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.body.branch_id || req.body.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { exam_id, academic_year, exam_type, sort_order, status } = req.body;
 
-      await AdminExaminationModel.updateExamType(id, {
+      const updated = await AdminExaminationModel.updateExamType(id, {
         examId: exam_id !== undefined ? parseInt(exam_id, 10) : undefined,
         academicYear: academic_year !== undefined ? parseInt(academic_year, 10) : undefined,
         examType: exam_type ? exam_type.trim() : undefined,
@@ -300,6 +303,9 @@ class AdminExaminationController {
         schoolId,
         branchId,
       });
+      if (!updated) {
+        return ApiResponse.error(res, 'Exam type not found.', null, 404);
+      }
 
       return ApiResponse.success(res, 'Exam type updated successfully.');
     } catch (error) {
@@ -309,10 +315,12 @@ class AdminExaminationController {
 
   static async deleteExamType(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
-      await AdminExaminationModel.deleteExamType(id, schoolId, branchId);
+      const deleted = await AdminExaminationModel.deleteExamType(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Exam type not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Exam type deleted successfully.');
     } catch (error) {
       next(error);
@@ -325,8 +333,7 @@ class AdminExaminationController {
 
   static async getExamSubjectsList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, class_id } = req.query;
 
       const examSubjects = await AdminExaminationModel.getExamSubjectsList(
@@ -340,6 +347,7 @@ class AdminExaminationController {
       if (exam_id && class_id) {
         config = await AdminExaminationModel.getExamSubjectConfig({
           schoolId,
+          branchId,
           examId: parseInt(exam_id, 10),
           classId: parseInt(class_id, 10),
           configuredOnly: true,
@@ -357,8 +365,7 @@ class AdminExaminationController {
 
   static async getExamSubjectConfig(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, class_id, configured_only } = req.query;
 
       if (!exam_id || !class_id) {
@@ -388,8 +395,12 @@ class AdminExaminationController {
 
   static async saveExamSubjectConfig(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = DataScope.parseBranchId(req.body?.branch_id ?? req.body?.branchId);
+      const branchId = scope.isSuperAdmin
+        ? (rawBodyBranch || scope.branchId ? await scope.resolveBranchForCreate(rawBodyBranch || scope.branchId) : null)
+        : scope.branchId;
       const { exam_id, class_id, items } = req.body;
 
       if (!exam_id || !class_id) {
@@ -437,6 +448,7 @@ class AdminExaminationController {
 
       const lockStatus = await AdminExaminationModel.isExamPatternLocked({
         schoolId,
+        branchId,
         examId: parseInt(exam_id, 10),
         classId: parseInt(class_id, 10),
       });
@@ -467,9 +479,11 @@ class AdminExaminationController {
   static async deleteExamSubject(req, res, next) {
     try {
       const { id } = req.params;
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      await AdminExaminationModel.deleteExamSubject(id, schoolId, branchId);
+      const { schoolId, branchId } = DataScope.getDataScope(req);
+      const deleted = await AdminExaminationModel.deleteExamSubject(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Exam subject configuration not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Exam subject configuration deleted successfully.');
     } catch (error) {
       next(error);
@@ -482,7 +496,7 @@ class AdminExaminationController {
 
   static async getExamSchedules(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, class_id, subject_id, assigned_only, assignedOnly } = req.query;
       const academic_year_id = req.query.academic_year_id || req.query.academic_year || req.query.academicYear;
 
@@ -492,7 +506,6 @@ class AdminExaminationController {
         assigned_only === '1' || assigned_only === 'true' || assignedOnly === '1' || assignedOnly === 'true'
       );
 
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
       const schedules = await AdminExaminationModel.getExamSchedules({
         schoolId,
         examId: exam_id ? parseInt(exam_id, 10) : undefined,
@@ -515,8 +528,7 @@ class AdminExaminationController {
 
   static async getExamScheduleById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const schedule = await AdminExaminationModel.getExamScheduleById(id, schoolId, branchId);
       if (!schedule) {
@@ -530,13 +542,14 @@ class AdminExaminationController {
 
   static async createExamSchedule(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body?.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { exam_id, class_id, subject_id, date, start_time, end_time, academic_year_id, status, items } = req.body;
 
       const effectiveAyId = academic_year_id
         ? parseInt(academic_year_id, 10)
-        : await AdminExaminationModel.getCurrentAcademicYearId(schoolId, exam_id);
+        : await AdminExaminationModel.getCurrentAcademicYearId(schoolId, exam_id, branchId);
 
       if (Array.isArray(items) && items.length > 0) {
         if (exam_id && class_id) {
@@ -618,12 +631,11 @@ class AdminExaminationController {
 
   static async updateExamSchedule(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.body?.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || null);
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { exam_id, class_id, subject_id, date, start_time, end_time, academic_year_id, status } = req.body;
 
-      await AdminExaminationModel.updateExamSchedule(id, {
+      const updated = await AdminExaminationModel.updateExamSchedule(id, {
         examId: exam_id !== undefined ? parseInt(exam_id, 10) : undefined,
         classId: class_id !== undefined ? parseInt(class_id, 10) : undefined,
         subjectId: subject_id !== undefined ? parseInt(subject_id, 10) : undefined,
@@ -635,6 +647,9 @@ class AdminExaminationController {
         schoolId,
         branchId,
       });
+      if (!updated) {
+        return ApiResponse.error(res, 'Exam schedule not found.', null, 404);
+      }
 
       return ApiResponse.success(res, 'Exam schedule updated successfully.');
     } catch (error) {
@@ -644,10 +659,12 @@ class AdminExaminationController {
 
   static async deleteExamSchedule(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
-      await AdminExaminationModel.deleteExamSchedule(id, schoolId, branchId);
+      const deleted = await AdminExaminationModel.deleteExamSchedule(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Exam schedule not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Exam schedule deleted successfully.');
     } catch (error) {
       next(error);
@@ -660,7 +677,7 @@ class AdminExaminationController {
 
   static async getStudentsForExamAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, class_id, section_id, subject_id, exam_schedule_id, academic_year_id, roster, page, limit, search } = req.query;
 
       if (!exam_id || !class_id) {
@@ -670,7 +687,6 @@ class AdminExaminationController {
       const isTeacher = req.user?.roleName === 'Teacher' || req.user?.portalType === 'TeacherPortal';
       const teacherId = isTeacher ? (req.user?.teacherId || req.user?.id) : undefined;
 
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
       const result = await AdminExaminationModel.getStudentsForExamAttendance({
         schoolId,
         examId: parseInt(exam_id, 10),
@@ -710,8 +726,12 @@ class AdminExaminationController {
 
   static async saveExamAttendanceBatch(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = DataScope.parseBranchId(req.body?.branch_id ?? req.body?.branchId);
+      const branchId = scope.isSuperAdmin
+        ? (rawBodyBranch || scope.branchId ? await scope.resolveBranchForCreate(rawBodyBranch || scope.branchId) : null)
+        : scope.branchId;
       const userRole = req.user.roleName || req.user.role || '';
       const { exam_id, class_id, section_id, subject_id, exam_schedule_id, schedule_id, academic_year_id, records } = req.body;
 
@@ -728,6 +748,7 @@ class AdminExaminationController {
 
         const assignedSubjectIds = await AdminExaminationModel.getTeacherAssignedSubjectIds({
           schoolId,
+          branchId,
           teacherId,
           classId: parseInt(class_id, 10),
         });
@@ -771,10 +792,9 @@ class AdminExaminationController {
 
   static async getExamResultsList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { exam_id, class_id, section_id, academic_year_id } = req.query;
 
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
       const data = await AdminExaminationModel.getExamResultsList({
         schoolId,
         examId: exam_id ? parseInt(exam_id, 10) : undefined,
@@ -792,8 +812,7 @@ class AdminExaminationController {
 
   static async getStudentMarksheet(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const studentId = req.params.studentId || req.query.student_id || req.query.studentId;
       const examId = req.query.exam_id || req.query.examId;
 
@@ -820,8 +839,12 @@ class AdminExaminationController {
 
   static async saveStudentMarksBatch(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = DataScope.parseBranchId(req.body?.branch_id ?? req.body?.branchId);
+      const branchId = scope.isSuperAdmin
+        ? (rawBodyBranch || scope.branchId ? await scope.resolveBranchForCreate(rawBodyBranch || scope.branchId) : null)
+        : scope.branchId;
       const {
         exam_id,
         examId,
@@ -911,8 +934,19 @@ class AdminExaminationController {
 
       let finalBranchId = branchId ? Number(branchId) : null;
       if (!finalBranchId) {
-        const [eRows] = await pool.query(`SELECT branch_id FROM exam_master WHERE id = ?`, [finalExamId]);
+        const [eRows] = await pool.query(
+          `SELECT branch_id FROM exam_master WHERE id = ? AND school_id = ? LIMIT 1`,
+          [finalExamId, schoolId]
+        );
         finalBranchId = eRows[0]?.branch_id ? Number(eRows[0].branch_id) : null;
+      } else {
+        const [eCheck] = await pool.query(
+          `SELECT id FROM exam_master WHERE id = ? AND school_id = ? AND branch_id = ? AND (status != 4 OR status IS NULL) LIMIT 1`,
+          [finalExamId, schoolId, finalBranchId]
+        );
+        if (!eCheck || eCheck.length === 0) {
+          return ApiResponse.error(res, 'Exam not found in the active campus branch.', null, 404);
+        }
       }
 
       // Fetch exam types involved in this submission to identify Theory types
@@ -926,10 +960,13 @@ class AdminExaminationController {
 
       let theoryTypeIdSet = new Set();
       if (allExamTypeIds.length > 0) {
-        const [typeRows] = await pool.query(
-          `SELECT id, exam_type FROM exam_type_master WHERE id IN (?)`,
-          [allExamTypeIds]
-        );
+        let typeSql = `SELECT id, exam_type FROM exam_type_master WHERE id IN (?) AND school_id = ?`;
+        const typeParams = [allExamTypeIds, schoolId];
+        if (finalBranchId) {
+          typeSql += ` AND branch_id = ?`;
+          typeParams.push(finalBranchId);
+        }
+        const [typeRows] = await pool.query(typeSql, typeParams);
         theoryTypeIdSet = new Set(
           typeRows
             .filter((r) => /theory|written/i.test(r.exam_type || ''))
@@ -968,10 +1005,13 @@ class AdminExaminationController {
           // 1. Check if attendance was recorded at all for each subject
           const unrecordedSubjects = subjectIds.filter((subId) => !attendanceBySubject.has(subId));
           if (unrecordedSubjects.length > 0) {
-            const [unrecRows] = await pool.query(
-              `SELECT subject_name FROM subject_master WHERE id IN (?)`,
-              [unrecordedSubjects]
-            );
+            let unrecSql = `SELECT subject_name FROM subject_master WHERE id IN (?) AND school_id = ?`;
+            const unrecParams = [unrecordedSubjects, schoolId];
+            if (finalBranchId) {
+              unrecSql += ` AND branch_id = ?`;
+              unrecParams.push(finalBranchId);
+            }
+            const [unrecRows] = await pool.query(unrecSql, unrecParams);
             const unrecNames = unrecRows.map((r) => r.subject_name).join(', ') || 'the selected subject(s)';
             return ApiResponse.error(
               res,
@@ -997,10 +1037,13 @@ class AdminExaminationController {
           }
 
           if (absentTheorySubjectIds.length > 0) {
-            const [absRows] = await pool.query(
-              `SELECT subject_name FROM subject_master WHERE id IN (?)`,
-              [[...new Set(absentTheorySubjectIds)]]
-            );
+            let absSql = `SELECT subject_name FROM subject_master WHERE id IN (?) AND school_id = ?`;
+            const absParams = [[...new Set(absentTheorySubjectIds)], schoolId];
+            if (finalBranchId) {
+              absSql += ` AND branch_id = ?`;
+              absParams.push(finalBranchId);
+            }
+            const [absRows] = await pool.query(absSql, absParams);
             const absNames = absRows.map((r) => r.subject_name).join(', ') || 'the selected subject(s)';
             return ApiResponse.error(
               res,
@@ -1014,7 +1057,7 @@ class AdminExaminationController {
 
       await AdminExaminationModel.saveStudentMarksBatch({
         schoolId,
-        branchId,
+        branchId: finalBranchId,
         academicYearId: finalYearId,
         examId: finalExamId,
         classId: finalClassId,
@@ -1032,9 +1075,7 @@ class AdminExaminationController {
 
   static async updateExamResultStatus(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId =
-        req.branchId || req.body?.branch_id || req.body?.branchId || req.query?.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const resultId = parseInt(req.params.id, 10);
       const rawStatus = req.body?.result_status ?? req.body?.resultStatus ?? 0;
 
@@ -1081,7 +1122,7 @@ class AdminExaminationController {
 
   static async getMarksheetStudents(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const {
         academicYearId,
         academic_year_id,
@@ -1098,7 +1139,6 @@ class AdminExaminationController {
       const finalClassId = classId || class_id ? parseInt(classId || class_id, 10) : null;
       const finalSectionId = sectionId || section_id ? parseInt(sectionId || section_id, 10) : null;
 
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
       const result = await AdminExaminationModel.getMarksheetStudentsPaginated({
         schoolId,
         academicYearId: finalYearId,
@@ -1118,9 +1158,7 @@ class AdminExaminationController {
 
   static async generateMarksheets(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId =
-        req.branchId || req.body?.branch_id || req.body?.branchId || req.query?.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const {
         academicYearId,
         academic_year_id,
@@ -1176,7 +1214,7 @@ class AdminExaminationController {
 
   static async downloadMarksheetPdf(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const params = { ...req.query, ...req.body, ...req.params };
       const {
         studentId,
@@ -1203,7 +1241,6 @@ class AdminExaminationController {
       const finalClassId = classId || class_id ? parseInt(classId || class_id, 10) : null;
       const finalSectionId = sectionId || section_id ? parseInt(sectionId || section_id, 10) : null;
       const finalYearId = academicYearId || academic_year_id ? parseInt(academicYearId || academic_year_id, 10) : null;
-      const branchId = req.branchId || params.branch_id || params.branchId || null;
 
       const marksheetData = await AdminExaminationModel.getMarksheetDataForPdf({
         schoolId,
@@ -1251,8 +1288,7 @@ class AdminExaminationController {
 
   static async getAdmitCardStudents(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const academicYearId =
         req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
       const examId = req.query.examId || req.query.exam_id || null;
@@ -1282,8 +1318,7 @@ class AdminExaminationController {
 
   static async getAdmitCardHistory(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const academicYearId =
         req.query.academicYearId || req.query.academic_year_id || req.query.academic_year || null;
       const examId = req.query.examId || req.query.exam_id || null;
@@ -1316,7 +1351,7 @@ class AdminExaminationController {
 
   static async downloadAdmitCardPdf(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const userId = req.user?.id || req.user?.userId || null;
       const params = { ...req.query, ...req.body, ...req.params };
       const {
@@ -1347,7 +1382,6 @@ class AdminExaminationController {
       const finalSectionId = sectionId || section_id ? parseInt(sectionId || section_id, 10) : null;
       const finalYearId = academicYearId || academic_year_id ? parseInt(academicYearId || academic_year_id, 10) : null;
       const finalExamId = examId || exam_id ? parseInt(examId || exam_id, 10) : null;
-      const branchId = req.branchId || params.branch_id || params.branchId || null;
 
       const admitCardData = await AdminExaminationModel.getAdmitCardDataForPdf({
         schoolId,

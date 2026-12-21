@@ -27,7 +27,18 @@ class TeacherModel {
 
   static async resolveDefaultBranchId(schoolId, branchId = null) {
     const parsed = TeacherModel.parseBranchId(branchId);
-    if (parsed) return parsed;
+    if (parsed) {
+      const [rows] = await pool.query(
+        `SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        [parsed, schoolId]
+      );
+      if (!rows || rows.length === 0) {
+        const err = new Error('Invalid or unauthorized branch selected for this school.');
+        err.statusCode = 400;
+        throw err;
+      }
+      return Number(rows[0].id);
+    }
     try {
       const [rows] = await pool.query(
         `SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1`,
@@ -114,57 +125,83 @@ class TeacherModel {
   }
 
   /**
-   * Normalizes and validates class-subject pairs against subject_master for the given school,
-   * ensuring every assigned subject belongs to its selected class.
+   * Normalizes and validates class-subject pairs against class_master and subject_master
+   * for the given school & branch, ensuring every assigned class and subject belongs to the branch.
    */
-  static async validateAndNormalizeClassAssignments(schoolId, rawAssignments = []) {
+  static async validateAndNormalizeClassAssignments(schoolId, rawAssignments = [], branchId = null) {
     const normalized = TeacherModel.normalizeClassAssignments(rawAssignments);
     if (normalized.length === 0) return [];
 
+    const cleanBranchId = TeacherModel.parseBranchId(branchId);
+    const classIds = [...new Set(normalized.map((item) => item.class_id).filter((cid) => cid > 0))];
     const subjectIds = [...new Set(normalized.map((item) => item.subject_id).filter((sid) => sid > 0))];
+
+    if (classIds.length > 0) {
+      let clsSql = `SELECT id FROM class_master WHERE school_id = ? AND id IN (?) AND (status != 4 OR status IS NULL)`;
+      const clsParams = [schoolId, classIds];
+      if (cleanBranchId) {
+        clsSql += ` AND branch_id = ?`;
+        clsParams.push(cleanBranchId);
+      }
+      const [clsRows] = await pool.query(clsSql, clsParams);
+      const validClassIdSet = new Set((clsRows || []).map((r) => Number(r.id)));
+      for (const cid of classIds) {
+        if (!validClassIdSet.has(cid)) {
+          const err = new Error('One or more selected classes do not belong to this school/branch.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+    }
+
     if (subjectIds.length === 0) return normalized;
 
-    try {
-      const [subRows] = await pool.query(
-        `SELECT id, class_id FROM subject_master WHERE school_id = ? AND id IN (?) AND (status != 4 OR status IS NULL)`,
-        [schoolId, subjectIds]
-      );
-      const validSubjectClassMap = new Map();
-      for (const row of subRows || []) {
-        validSubjectClassMap.set(Number(row.id), row.class_id ? Number(row.class_id) : null);
-      }
-
-      const classSubjectsMap = new Map();
-      const classOrder = [];
-      for (const item of normalized) {
-        if (!classSubjectsMap.has(item.class_id)) {
-          classSubjectsMap.set(item.class_id, new Set());
-          classOrder.push(item.class_id);
-        }
-        if (item.subject_id > 0 && validSubjectClassMap.has(item.subject_id)) {
-          const subjectClassId = validSubjectClassMap.get(item.subject_id);
-          if (!subjectClassId || subjectClassId === item.class_id) {
-            classSubjectsMap.get(item.class_id).add(item.subject_id);
-          }
-        }
-      }
-
-      const validated = [];
-      for (const cid of classOrder) {
-        const subSet = classSubjectsMap.get(cid);
-        if (subSet && subSet.size > 0) {
-          for (const sid of subSet) {
-            validated.push({ class_id: cid, subject_id: sid });
-          }
-        } else {
-          validated.push({ class_id: cid, subject_id: 0 });
-        }
-      }
-      return validated;
-    } catch (err) {
-      console.warn('[TeacherModel.validateAndNormalizeClassAssignments] Validation fallback:', err.message);
-      return normalized;
+    let subSql = `SELECT id, class_id FROM subject_master WHERE school_id = ? AND id IN (?) AND (status != 4 OR status IS NULL)`;
+    const subParams = [schoolId, subjectIds];
+    if (cleanBranchId) {
+      subSql += ` AND branch_id = ?`;
+      subParams.push(cleanBranchId);
     }
+    const [subRows] = await pool.query(subSql, subParams);
+    const validSubjectClassMap = new Map();
+    for (const row of subRows || []) {
+      validSubjectClassMap.set(Number(row.id), row.class_id ? Number(row.class_id) : null);
+    }
+    for (const sid of subjectIds) {
+      if (!validSubjectClassMap.has(sid)) {
+        const err = new Error('One or more selected subjects do not belong to this school/branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    const classSubjectsMap = new Map();
+    const classOrder = [];
+    for (const item of normalized) {
+      if (!classSubjectsMap.has(item.class_id)) {
+        classSubjectsMap.set(item.class_id, new Set());
+        classOrder.push(item.class_id);
+      }
+      if (item.subject_id > 0 && validSubjectClassMap.has(item.subject_id)) {
+        const subjectClassId = validSubjectClassMap.get(item.subject_id);
+        if (!subjectClassId || subjectClassId === item.class_id) {
+          classSubjectsMap.get(item.class_id).add(item.subject_id);
+        }
+      }
+    }
+
+    const validated = [];
+    for (const cid of classOrder) {
+      const subSet = classSubjectsMap.get(cid);
+      if (subSet && subSet.size > 0) {
+        for (const sid of subSet) {
+          validated.push({ class_id: cid, subject_id: sid });
+        }
+      } else {
+        validated.push({ class_id: cid, subject_id: 0 });
+      }
+    }
+    return validated;
   }
 
   /**
@@ -512,7 +549,7 @@ class TeacherModel {
           CAST(t.marital_status AS CHAR) = CAST(mm.id AS CHAR) OR
           (t.marital_status NOT IN ('0', 0, '') AND CAST(t.marital_status AS CHAR) COLLATE utf8mb4_unicode_ci = mm.marital_status)
         )
-       WHERE t.id = ? AND t.school_id = ? AND t.status != 4 ${cleanBranchId ? ' AND (t.branch_id = ? OR t.branch_id IS NULL)' : ''}
+       WHERE t.id = ? AND t.school_id = ? AND t.status != 4 ${cleanBranchId ? ' AND t.branch_id = ?' : ''}
        LIMIT 1`,
       cleanBranchId ? [id, schoolId, cleanBranchId] : [id, schoolId]
     );
@@ -698,10 +735,10 @@ class TeacherModel {
 
     // Fetch Leave Types & Quotas (Role 2 = Teacher)
     try {
-      let leaveMasterSql = `SELECT * FROM leave_master WHERE (school_id = ? OR ? IS NULL) AND role = 2 AND status = 1`;
-      const leaveMasterParams = [teacher.school_id, teacher.school_id];
+      let leaveMasterSql = `SELECT * FROM leave_master WHERE school_id = ? AND role = 2 AND status = 1`;
+      const leaveMasterParams = [teacher.school_id];
       if (teacher.branch_id) {
-        leaveMasterSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        leaveMasterSql += ` AND branch_id = ?`;
         leaveMasterParams.push(teacher.branch_id);
       }
       leaveMasterSql += ` ORDER BY sort_order ASC, id ASC`;
@@ -713,9 +750,9 @@ class TeacherModel {
                 COALESCE(SUM(CASE WHEN ld.status = 1 AND l.status IN (1, 2) THEN (CASE WHEN l.duration = 2 THEN 0.5 ELSE 1 END) ELSE 0 END), 0) AS pending_days
          FROM leaves_date ld
          JOIN leaves l ON ld.staff_leave_id = l.id
-         WHERE l.staff_id = ? AND (l.school_id = ? OR ? IS NULL) AND l.role = 2 AND l.status != 4 AND l.status != 0
+         WHERE l.staff_id = ? AND l.school_id = ? AND l.role = 2 AND l.status != 4 AND l.status != 0
          GROUP BY l.leave_id`,
-        [id, teacher.school_id, teacher.school_id]
+        [id, teacher.school_id]
       );
 
       const [standaloneLeaves] = await pool.query(
@@ -723,10 +760,10 @@ class TeacherModel {
                 COALESCE(SUM(CASE WHEN l.status = 2 THEN (CASE WHEN l.duration = 2 THEN 0.5 ELSE 1 END) ELSE 0 END), 0) AS standalone_approved,
                 COALESCE(SUM(CASE WHEN l.status = 1 THEN (CASE WHEN l.duration = 2 THEN 0.5 ELSE 1 END) ELSE 0 END), 0) AS standalone_pending
          FROM leaves l
-         WHERE l.staff_id = ? AND (l.school_id = ? OR ? IS NULL) AND l.role = 2 AND l.status IN (1, 2)
+         WHERE l.staff_id = ? AND l.school_id = ? AND l.role = 2 AND l.status IN (1, 2)
            AND NOT EXISTS (SELECT 1 FROM leaves_date ld WHERE ld.staff_leave_id = l.id)
          GROUP BY l.leave_id`,
-        [id, teacher.school_id, teacher.school_id]
+        [id, teacher.school_id]
       );
 
       const usedMap = {};
@@ -767,13 +804,13 @@ class TeacherModel {
       teacher.leave_types = [];
     }
 
-    // Fetch Applied Leaves List
+    // Fetch Applied Leaves List (Role 2 = Teacher)
     try {
       const [leaveRows] = await pool.query(
         `SELECT l.*, lm.leave_name
          FROM leaves l
          LEFT JOIN leave_master lm ON l.leave_id = lm.id
-         WHERE (l.staff_id = ? OR l.staff_id = ?) AND (l.school_id = ? OR l.school_id IS NULL) AND l.role = 1
+         WHERE (l.staff_id = ? OR l.staff_id = ?) AND l.school_id = ? AND l.role = 2
          ORDER BY l.id DESC LIMIT 50`,
         [id, teacher.teacher_id || '', schoolId]
       );
@@ -808,7 +845,7 @@ class TeacherModel {
     try {
       const [attRows] = await pool.query(
         `SELECT * FROM teacher_attendance 
-         WHERE (teacher_id = ? OR teacher_id = ?) AND (school_id = ? OR school_id IS NULL)
+         WHERE (teacher_id = ? OR teacher_id = ?) AND school_id = ?
          ORDER BY date DESC`,
         [id, teacher.teacher_id || '', schoolId]
       );
@@ -869,10 +906,14 @@ class TeacherModel {
 
     // Fetch Routine Schedule (Time Table)
     try {
-      const [allDays] = await pool.query(
-        `SELECT * FROM days_master WHERE (school_id = ? OR school_id IS NULL) AND (branch_id = ? OR branch_id IS NULL) AND status = 1 ORDER BY id ASC`,
-        [teacher.school_id, teacher.branch_id || null]
-      );
+      let daysSql = `SELECT * FROM days_master WHERE school_id = ? AND status = 1`;
+      const daysParams = [teacher.school_id];
+      if (teacher.branch_id) {
+        daysSql += ` AND branch_id = ?`;
+        daysParams.push(teacher.branch_id);
+      }
+      daysSql += ` ORDER BY id ASC`;
+      const [allDays] = await pool.query(daysSql, daysParams);
 
       let routineSql = `
         SELECT r.*, cm.class_name, sm.section_name, pm.period_name, pm.start_time, pm.end_time, subm.subject_name
@@ -885,7 +926,7 @@ class TeacherModel {
       `;
       const routineParams = [id, teacher.teacher_id || '', schoolId];
       if (teacher.branch_id) {
-        routineSql += ` AND (r.branch_id = ? OR r.branch_id IS NULL)`;
+        routineSql += ` AND r.branch_id = ?`;
         routineParams.push(teacher.branch_id);
       }
       routineSql += ` ORDER BY r.day ASC, pm.id ASC`;
@@ -940,7 +981,7 @@ class TeacherModel {
       let aySql = `SELECT id, start_date, end_date, is_current, branch_id FROM academic_year_master WHERE status = 1 AND school_id = ?`;
       const ayParams = [schoolId];
       if (cleanBranchId) {
-        aySql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        aySql += ` AND branch_id = ?`;
         ayParams.push(cleanBranchId);
       }
       aySql += ` ORDER BY id DESC`;
@@ -949,7 +990,7 @@ class TeacherModel {
       let classSql = `SELECT id, class_name, branch_id FROM class_master WHERE status = 1 AND school_id = ?`;
       const classParams = [schoolId];
       if (cleanBranchId) {
-        classSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        classSql += ` AND branch_id = ?`;
         classParams.push(cleanBranchId);
       }
       classSql += ` ORDER BY sort_order ASC, id ASC`;
@@ -963,7 +1004,7 @@ class TeacherModel {
       let shiftSql = `SELECT id, shift_name, branch_id FROM shift_master WHERE status = 1 AND school_id = ?`;
       const shiftParams = [schoolId];
       if (cleanBranchId) {
-        shiftSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        shiftSql += ` AND branch_id = ?`;
         shiftParams.push(cleanBranchId);
       }
       const [workShifts] = await pool.query(shiftSql, shiftParams);
@@ -971,7 +1012,7 @@ class TeacherModel {
       let routeSql = `SELECT id, transport_route, branch_id FROM trans_route_master WHERE status = 1 AND school_id = ?`;
       const routeParams = [schoolId];
       if (cleanBranchId) {
-        routeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        routeSql += ` AND branch_id = ?`;
         routeParams.push(cleanBranchId);
       }
       const [transportRoutes] = await pool.query(routeSql, routeParams);
@@ -979,7 +1020,7 @@ class TeacherModel {
       let hostelSql = `SELECT id, hostel_name, branch_id FROM hostel_name_master WHERE status = 1 AND school_id = ?`;
       const hostelParams = [schoolId];
       if (cleanBranchId) {
-        hostelSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        hostelSql += ` AND branch_id = ?`;
         hostelParams.push(cleanBranchId);
       }
       const [hostels] = await pool.query(hostelSql, hostelParams);
@@ -987,7 +1028,7 @@ class TeacherModel {
       let docTypeSql = `SELECT id, document_type_name, branch_id FROM document_type_master WHERE school_id = ? AND (status = 1 OR status IS NULL)`;
       const docTypeParams = [schoolId];
       if (cleanBranchId) {
-        docTypeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        docTypeSql += ` AND branch_id = ?`;
         docTypeParams.push(cleanBranchId);
       }
       const [documentTypes] = await pool.query(docTypeSql, docTypeParams);
@@ -1121,7 +1162,8 @@ class TeacherModel {
         : [];
     const normalizedCreateAssignments = await TeacherModel.validateAndNormalizeClassAssignments(
       schoolId,
-      rawCreateAssignments
+      rawCreateAssignments,
+      branchId
     );
     const firstCreateSubjectId =
       normalizedCreateAssignments.find((item) => Number(item.subject_id) > 0)?.subject_id || null;
@@ -1448,8 +1490,9 @@ class TeacherModel {
     return newId;
   }
 
-  static async updateTeacher(id, schoolId, data, filterBranchId = null) {
+  static async updateTeacher(id, schoolId, data, filterBranchId = null, options = {}) {
     const cleanFilterBranchId = TeacherModel.parseBranchId(filterBranchId);
+    const isSuperAdmin = Boolean(options?.isSuperAdmin);
     let selectSql = `SELECT * FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4`;
     const selectParams = [id, schoolId];
     if (cleanFilterBranchId) {
@@ -1460,12 +1503,20 @@ class TeacherModel {
     const [existingRows] = await pool.query(selectSql, selectParams);
     if (!existingRows || existingRows.length === 0) return false;
     const existing = existingRows[0];
+    const existingBranchId = TeacherModel.parseBranchId(existing.branch_id);
 
-    const requestedBranchId = TeacherModel.parseBranchId(data.branch_id ?? data.branchId);
+    let targetBranchId = null;
+    if (isSuperAdmin && (data.branch_id !== undefined || data.branchId !== undefined)) {
+      const requestedBranchId = TeacherModel.parseBranchId(data.branch_id ?? data.branchId);
+      if (requestedBranchId) {
+        targetBranchId = await TeacherModel.resolveDefaultBranchId(schoolId, requestedBranchId);
+      }
+    }
+
     const teacherBranchId =
+      targetBranchId ||
+      existingBranchId ||
       cleanFilterBranchId ||
-      requestedBranchId ||
-      TeacherModel.parseBranchId(existing.branch_id) ||
       (await TeacherModel.resolveDefaultBranchId(schoolId, null));
 
     const newStatus = data.status !== undefined ? Number(data.status) : existing.status;
@@ -1515,7 +1566,7 @@ class TeacherModel {
         : undefined;
     const hasClassAssignmentsUpdate = rawUpdateAssignments !== undefined && Array.isArray(rawUpdateAssignments);
     const normalizedUpdateAssignments = hasClassAssignmentsUpdate
-      ? await TeacherModel.validateAndNormalizeClassAssignments(schoolId, rawUpdateAssignments)
+      ? await TeacherModel.validateAndNormalizeClassAssignments(schoolId, rawUpdateAssignments, teacherBranchId)
       : null;
 
     const explicitSubject = data.subject !== undefined ? data.subject : data.subject_id;
@@ -1557,7 +1608,7 @@ class TeacherModel {
         take_attendance = ?`;
 
     const params = [
-      teacherBranchId,
+      targetBranchId || null,
       academic_year || null,
       teacher_id,
       first_name,
@@ -1587,6 +1638,7 @@ class TeacherModel {
     ];
 
     let savedTeacherPic = null;
+    const isNewBase64Pic = typeof data.picture === 'string' && data.picture.startsWith('data:');
     if (data.picture) {
       const { saveBase64File } = require('../utils/file.util');
       savedTeacherPic = await saveBase64File(data.picture, 'teacher', 'Teacher', {
@@ -1609,11 +1661,19 @@ class TeacherModel {
       params.push(cleanFilterBranchId);
     }
 
-    await pool.query(updateSql, params);
+    const [updateResult] = await pool.query(updateSql, params);
+    if (!updateResult || updateResult.affectedRows === 0) {
+      if (isNewBase64Pic && savedTeacherPic && savedTeacherPic !== existing.picture) {
+        const { hardDeleteFile } = require('../utils/file.util');
+        await hardDeleteFile(savedTeacherPic, { schoolId, branchId: teacherBranchId }).catch(() => {});
+      }
+      return false;
+    }
 
+    const oldBranchForDelete = existingBranchId || cleanFilterBranchId || null;
     if (savedTeacherPic && existing.picture && existing.picture !== savedTeacherPic) {
       const { hardDeleteFile } = require('../utils/file.util');
-      await hardDeleteFile(existing.picture, { schoolId });
+      await hardDeleteFile(existing.picture, { schoolId, branchId: oldBranchForDelete });
     }
 
     // 1. Update Address (only if current_address is provided)
@@ -1696,7 +1756,9 @@ class TeacherModel {
           );
         }
 
-        // Unassign teacher from routine slots for any removed class or subject assignments
+        // Unassign teacher from routine slots for any removed class or subject assignments (strictly branch-scoped)
+        const routineBranchId = existingBranchId || cleanFilterBranchId || teacherBranchId;
+        const routineBranchClause = routineBranchId ? ' AND branch_id = ?' : '';
         const newClassIds = new Set(uniqueAssignments.map((u) => Number(u.class_id)).filter(Boolean));
         for (const prev of existingAssigns) {
           const prevClassId = Number(prev.class_id);
@@ -1706,20 +1768,24 @@ class TeacherModel {
           // If the specific (class_id, subject_id) pair was removed
           if (!seenPairs.has(pairKey)) {
             if (prevSubjectId > 0) {
+              const rParams = [schoolId, id, prevClassId, prevSubjectId];
+              if (routineBranchId) rParams.push(routineBranchId);
               await pool.query(
                 `UPDATE routine SET teacher_id = NULL 
-                 WHERE school_id = ? AND teacher_id = ? AND class_id = ? AND subject_id = ? AND (status != 4 OR status IS NULL)`,
-                [schoolId, id, prevClassId, prevSubjectId]
+                 WHERE school_id = ? AND teacher_id = ? AND class_id = ? AND subject_id = ?${routineBranchClause} AND (status != 4 OR status IS NULL)`,
+                rParams
               );
             }
           }
 
           // If the entire class is no longer assigned to this teacher
           if (!newClassIds.has(prevClassId)) {
+            const rParams = [schoolId, id, prevClassId];
+            if (routineBranchId) rParams.push(routineBranchId);
             await pool.query(
               `UPDATE routine SET teacher_id = NULL 
-               WHERE school_id = ? AND teacher_id = ? AND class_id = ? AND (status != 4 OR status IS NULL)`,
-              [schoolId, id, prevClassId]
+               WHERE school_id = ? AND teacher_id = ? AND class_id = ?${routineBranchClause} AND (status != 4 OR status IS NULL)`,
+              rParams
             );
           }
         }
@@ -1962,12 +2028,12 @@ class TeacherModel {
 
         for (const oldPath of oldDocPaths) {
           if (!keptDocPaths.has(oldPath)) {
-            await hardDeleteFile(oldPath, { schoolId });
+            await hardDeleteFile(oldPath, { schoolId, branchId: oldBranchForDelete });
           }
         }
       } catch (docErr) {
         for (const p of newlyUploadedDocPaths) {
-          await hardDeleteFile(p, { schoolId }).catch(() => {});
+          await hardDeleteFile(p, { schoolId, branchId: teacherBranchId }).catch(() => {});
         }
         if (docErr.statusCode === 403 || docErr.quota) {
           throw docErr;
@@ -2214,9 +2280,10 @@ class TeacherModel {
     const { hardDeleteFile } = require('../utils/file.util');
 
     let existingPicture = null;
+    let existingBranchId = null;
     let oldDocPaths = [];
     try {
-      let existingSql = `SELECT picture FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4`;
+      let existingSql = `SELECT picture, branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4`;
       const existingParams = [id, schoolId];
       if (cleanBranchId) {
         existingSql += ` AND branch_id = ?`;
@@ -2224,6 +2291,7 @@ class TeacherModel {
       }
       const [tRows] = await pool.query(existingSql + ' LIMIT 1', existingParams);
       existingPicture = tRows?.[0]?.picture || null;
+      existingBranchId = TeacherModel.parseBranchId(tRows?.[0]?.branch_id);
 
       const [docRows] = await pool.query(
         `SELECT attachments FROM teacher_document WHERE teacher_id = ? AND school_id = ? AND status != 4`,
@@ -2232,7 +2300,7 @@ class TeacherModel {
       oldDocPaths = (docRows || []).map((r) => (r.attachments || '').trim()).filter(Boolean);
     } catch (_) {}
 
-    let sql = `UPDATE teacher_master SET status = 4, picture = NULL WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE teacher_master SET status = 4, picture = NULL WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
     if (cleanBranchId) {
       sql += ` AND branch_id = ?`;
@@ -2243,6 +2311,8 @@ class TeacherModel {
       return false;
     }
 
+    const deleteBranchId = cleanBranchId || existingBranchId || null;
+
     // Soft-delete teacher documents & clean up B2 files
     try {
       await pool.query(
@@ -2252,10 +2322,10 @@ class TeacherModel {
     } catch (_) {}
 
     if (existingPicture) {
-      await hardDeleteFile(existingPicture, { schoolId: Number(schoolId) }).catch(() => {});
+      await hardDeleteFile(existingPicture, { schoolId: Number(schoolId), branchId: deleteBranchId }).catch(() => {});
     }
     for (const docPath of oldDocPaths) {
-      await hardDeleteFile(docPath, { schoolId: Number(schoolId) }).catch(() => {});
+      await hardDeleteFile(docPath, { schoolId: Number(schoolId), branchId: deleteBranchId }).catch(() => {});
     }
 
     // Also soft-delete teacher class assignments
@@ -2268,12 +2338,15 @@ class TeacherModel {
       console.error('Error soft-deleting teacher class assignments:', e.message);
     }
 
-    // Unassign teacher from any active routine timetable slots
+    // Unassign teacher from any active routine timetable slots (branch-scoped)
     try {
-      await pool.query(
-        `UPDATE routine SET teacher_id = NULL WHERE teacher_id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`,
-        [id, schoolId]
-      );
+      let rDelSql = `UPDATE routine SET teacher_id = NULL WHERE teacher_id = ? AND school_id = ? AND (status != 4 OR status IS NULL)`;
+      const rDelParams = [id, schoolId];
+      if (deleteBranchId) {
+        rDelSql += ` AND branch_id = ?`;
+        rDelParams.push(deleteBranchId);
+      }
+      await pool.query(rDelSql, rDelParams);
     } catch (e) {
       console.error('Error unassigning teacher from routines:', e.message);
     }

@@ -3,6 +3,7 @@ const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
 const { hashPassword } = require('../utils/password.util');
 const { generateEntityCode, withEntityCodeRetry } = require('../utils/entityCode.util');
 const SubscriptionModel = require('./subscription.model');
+const DataScope = require('../utils/dataScope.util');
 
 class StudentModel {
   static _examTableInitPromise = null;
@@ -394,6 +395,7 @@ class StudentModel {
   static async getById(id, schoolId, branchId = null) {
     const ParentModel = require('./parent.model');
     await ParentModel.repairCorruptedStudentParentLinks();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     const sql = `
       SELECT 
@@ -588,10 +590,10 @@ class StudentModel {
       LEFT JOIN hostel_name_master hnm ON sh.hostel_name = hnm.id
       LEFT JOIN hostel_room_master hrm ON sh.room_number = hrm.id
       LEFT JOIN academic_year_master aym ON (s.academic_year = aym.id OR s.academic_year = aym.academic_year)
-      WHERE s.id = ? AND s.school_id = ? ${branchId ? 'AND (s.branch_id = ? OR s.branch_id IS NULL)' : ''}
+      WHERE s.id = ? AND s.school_id = ? ${cleanBranchId ? 'AND s.branch_id = ?' : ''}
       LIMIT 1
     `;
-    const [rows] = await pool.execute(sql, branchId ? [id, schoolId, Number(branchId)] : [id, schoolId]);
+    const [rows] = await pool.execute(sql, cleanBranchId ? [id, schoolId, cleanBranchId] : [id, schoolId]);
     const student = rows[0];
     if (!student) return null;
 
@@ -802,7 +804,12 @@ class StudentModel {
       student.previous_school = null;
     }
 
-    // Fetch activities across current and previous academic session records of this student
+    // Fetch activities across current and previous academic session records of this student (strictly within same branch)
+    const studentBranchId = DataScope.parseBranchId(student.branch_id);
+    const trimmedAdmNo = student.admission_number ? String(student.admission_number).trim() : '';
+    const actParams = [id, trimmedAdmNo, student.school_id, trimmedAdmNo];
+    if (studentBranchId) actParams.push(studentBranchId);
+    actParams.push(student.school_id, student.school_id);
     const [actRows] = await pool.execute(`
       SELECT 
         sa.id,
@@ -819,6 +826,7 @@ class StudentModel {
             SELECT sm_hist.id FROM student_master sm_hist
             WHERE sm_hist.school_id = ?
               AND LOWER(TRIM(sm_hist.admission_number)) = LOWER(TRIM(?))
+              ${studentBranchId ? 'AND sm_hist.branch_id = ?' : ''}
               AND sm_hist.status != 4
           )
         )
@@ -826,14 +834,7 @@ class StudentModel {
       AND (sa.school_id = ? OR ? IS NULL)
       AND sa.status = 1
       ORDER BY sa.date DESC, sa.id DESC
-    `, [
-      id,
-      student.admission_number ? String(student.admission_number).trim() : '',
-      student.school_id,
-      student.admission_number ? String(student.admission_number).trim() : '',
-      student.school_id,
-      student.school_id,
-    ]);
+    `, actParams);
 
     student.activities = actRows || [];
 
@@ -955,9 +956,11 @@ class StudentModel {
       student.siblings = [];
     }
 
-    // Fetch promotion history for this student across academic years
+    // Fetch promotion history for this student across academic years (strictly within same branch)
     student.promotion_history = [];
     try {
+      const promoParams = [student.school_id, id, id, trimmedAdmNo, student.school_id, trimmedAdmNo];
+      if (studentBranchId) promoParams.push(studentBranchId);
       const [promoRows] = await pool.execute(
         `SELECT 
            sph.*,
@@ -984,18 +987,12 @@ class StudentModel {
                ? != '' AND sph.student_id IN (
                  SELECT sm_p.id FROM student_master sm_p
                  WHERE sm_p.school_id = ? AND LOWER(TRIM(sm_p.admission_number)) = LOWER(TRIM(?))
+                   ${studentBranchId ? 'AND sm_p.branch_id = ?' : ''}
                )
              )
            )
          ORDER BY sph.id DESC`,
-        [
-          student.school_id,
-          id,
-          id,
-          student.admission_number ? String(student.admission_number).trim() : '',
-          student.school_id,
-          student.admission_number ? String(student.admission_number).trim() : '',
-        ]
+        promoParams
       );
       student.promotion_history = promoRows || [];
     } catch (_) {
@@ -1022,14 +1019,17 @@ class StudentModel {
     student.promoted_to_academic_year = outgoingPromo?.to_academic_year_name || null;
     student.promotion_action = outgoingPromo?.promotion_status ? Number(outgoingPromo.promotion_status) : null;
 
-    if (student.is_archived_record && !student.promoted_to_student_id && Number(student.status) === 3 && student.admission_number) {
+    if (student.is_archived_record && !student.promoted_to_student_id && Number(student.status) === 3 && trimmedAdmNo) {
       try {
+        const activeParams = [student.school_id, student.id, trimmedAdmNo];
+        if (studentBranchId) activeParams.push(studentBranchId);
         const [activeRows] = await pool.execute(
           `SELECT id FROM student_master
            WHERE school_id = ? AND id != ? AND status = 1
              AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
+             ${studentBranchId ? 'AND branch_id = ?' : ''}
            ORDER BY id DESC LIMIT 1`,
-          [student.school_id, student.id, String(student.admission_number).trim()]
+          activeParams
         );
         if (activeRows && activeRows.length > 0) {
           student.promoted_to_student_id = Number(activeRows[0].id);
@@ -1078,13 +1078,23 @@ class StudentModel {
 
   static async addActivity(studentId, schoolId, activities, branchId = null) {
     if (!Array.isArray(activities) || activities.length === 0) return true;
-    let resolvedBranchId = branchId ? Number(branchId) : null;
-    if (!resolvedBranchId) {
-      try {
-        const [st] = await pool.query('SELECT branch_id FROM student_master WHERE id = ? LIMIT 1', [studentId]);
-        if (st && st[0]?.branch_id) resolvedBranchId = st[0].branch_id;
-      } catch (e) {}
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+
+    let stuCheckSql = `SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
+    const stuCheckParams = [studentId, schoolId];
+    if (cleanBranchId) {
+      stuCheckSql += ` AND branch_id = ?`;
+      stuCheckParams.push(cleanBranchId);
     }
+    stuCheckSql += ` LIMIT 1`;
+    const [stRows] = await pool.query(stuCheckSql, stuCheckParams);
+    if (!stRows || stRows.length === 0) {
+      const err = new Error('Student not found or unauthorized for this branch.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const resolvedBranchId = DataScope.parseBranchId(stRows[0].branch_id) || cleanBranchId || null;
     for (const act of activities) {
       if (act.date && act.activity_description) {
         await pool.execute(
@@ -1113,24 +1123,32 @@ class StudentModel {
       return { insertedCount: 0, studentIds: [] };
     }
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const uniqueStudentIds = [...new Set(validEntries.map((e) => e.student_id))];
     const studentBranchMap = new Map();
-    try {
-      const [stRows] = await pool.query(
-        `SELECT id, branch_id FROM student_master WHERE school_id = ? AND status != 4 AND id IN (${uniqueStudentIds.map(() => '?').join(',')})`,
-        [schoolId, ...uniqueStudentIds]
-      );
-      for (const r of stRows || []) {
-        studentBranchMap.set(Number(r.id), r.branch_id ? Number(r.branch_id) : null);
-      }
-    } catch (e) {}
 
-    const defaultBranchId = branchId && branchId !== 'all' ? Number(branchId) : null;
+    let stCheckSql = `SELECT id, branch_id FROM student_master WHERE school_id = ? AND status != 4 AND id IN (${uniqueStudentIds.map(() => '?').join(',')})`;
+    const stCheckParams = [schoolId, ...uniqueStudentIds];
+    if (cleanBranchId) {
+      stCheckSql += ` AND branch_id = ?`;
+      stCheckParams.push(cleanBranchId);
+    }
+    const [stRows] = await pool.query(stCheckSql, stCheckParams);
+    for (const r of stRows || []) {
+      studentBranchMap.set(Number(r.id), DataScope.parseBranchId(r.branch_id));
+    }
+
+    if (studentBranchMap.size !== uniqueStudentIds.length) {
+      const err = new Error('One or more selected students do not belong to your school or branch.');
+      err.statusCode = 403;
+      throw err;
+    }
+
     const values = [];
     const placeholders = [];
 
     for (const item of validEntries) {
-      const resolvedBranch = studentBranchMap.get(item.student_id) || defaultBranchId || null;
+      const resolvedBranch = studentBranchMap.get(item.student_id) || cleanBranchId || null;
       placeholders.push('(?, ?, ?, ?, ?, 1)');
       values.push(schoolId, resolvedBranch, item.student_id, item.date, item.activity_description);
     }
@@ -1166,13 +1184,14 @@ class StudentModel {
     const safePage = Math.max(1, parseInt(page, 10) || 1);
     const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 20));
     const offset = (safePage - 1) * safeLimit;
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     const whereClauses = ['sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
     const params = [schoolId];
 
-    if (branchId && branchId !== 'all') {
-      whereClauses.push('(sa.branch_id = ? OR s.branch_id = ?)');
-      params.push(Number(branchId), Number(branchId));
+    if (cleanBranchId) {
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
+      params.push(cleanBranchId);
     }
 
     if (teacherId) {
@@ -1190,22 +1209,31 @@ class StudentModel {
     }
 
     if (studentId) {
+      const subBranchClause = cleanBranchId ? ' AND sm_act.branch_id = ?' : '';
       whereClauses.push(`(
         sa.student_id = ?
         OR sa.student_id IN (
           SELECT sm_act.id FROM student_master sm_act
           WHERE sm_act.school_id = ?
             AND sm_act.status != 4
+            ${subBranchClause}
             AND sm_act.admission_number IS NOT NULL
             AND TRIM(sm_act.admission_number) != ''
             AND LOWER(TRIM(sm_act.admission_number)) = (
               SELECT LOWER(TRIM(sm_curr.admission_number))
               FROM student_master sm_curr
-              WHERE sm_curr.id = ? LIMIT 1
+              WHERE sm_curr.id = ? AND sm_curr.school_id = ? LIMIT 1
+            )
+            AND sm_act.branch_id <=> (
+              SELECT sm_b.branch_id
+              FROM student_master sm_b
+              WHERE sm_b.id = ? AND sm_b.school_id = ? LIMIT 1
             )
         )
       )`);
-      params.push(Number(studentId), schoolId, Number(studentId));
+      params.push(Number(studentId), schoolId);
+      if (cleanBranchId) params.push(cleanBranchId);
+      params.push(Number(studentId), schoolId, Number(studentId), schoolId);
     }
 
     if (classId) {
@@ -1303,30 +1331,42 @@ class StudentModel {
   }
 
   static async updateActivity(activityId, schoolId, { date, activity_description }, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE student_activity SET date = ?, activity_description = ? WHERE id = ? AND school_id = ? AND status = 1`;
     const params = [String(date).split('T')[0], String(activity_description).trim(), activityId, schoolId];
-    if (branchId && branchId !== 'all') {
+    if (cleanBranchId) {
       sql += ` AND branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [result] = await pool.execute(sql, params);
     return result.affectedRows > 0;
   }
 
   static async deleteActivity(activityId, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE student_activity SET status = 4 WHERE id = ? AND school_id = ?`;
     const params = [activityId, schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       sql += ` AND branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [result] = await pool.execute(sql, params);
     return result.affectedRows > 0;
   }
 
   static async resolveBranchId(schoolId, branchId = null) {
-    if (branchId && branchId !== 'all' && branchId !== '0' && !isNaN(Number(branchId)) && Number(branchId) > 0) {
-      return Number(branchId);
+    const parsed = DataScope.parseBranchId(branchId);
+    if (parsed) {
+      const [rows] = await pool.query(
+        'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+        [parsed, schoolId]
+      );
+      if (!rows || rows.length === 0) {
+        const err = new Error('Invalid or unauthorized branch selected for this school.');
+        err.statusCode = 400;
+        throw err;
+      }
+      return Number(rows[0].id);
     }
     if (!schoolId) return null;
     try {
@@ -1339,6 +1379,91 @@ class StudentModel {
       }
     } catch (e) {}
     return null;
+  }
+
+  static async validateBranchScopedReferences(schoolId, branchId, data = {}) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const branchClause = cleanBranchId ? ' AND branch_id = ?' : '';
+    const branchArgs = cleanBranchId ? [cleanBranchId] : [];
+
+    // 1. Validate class_id
+    const rawClassId = data.class_id ?? data.class_student ?? data.class;
+    const parsedClassId = rawClassId !== undefined && rawClassId !== null && String(rawClassId).trim() !== ''
+      ? Number(rawClassId)
+      : null;
+    if (parsedClassId) {
+      if (!Number.isInteger(parsedClassId) || parsedClassId <= 0) {
+        const err = new Error('Invalid class selected.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const [clsRows] = await pool.query(
+        `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`,
+        [parsedClassId, schoolId, ...branchArgs]
+      );
+      if (!clsRows || clsRows.length === 0) {
+        const err = new Error('Selected class does not belong to this school/branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // 2. Validate section_id (when provided)
+    const rawSectionId = data.section_id ?? data.section_student ?? data.section;
+    if (rawSectionId !== undefined && rawSectionId !== null && String(rawSectionId).trim() !== '' && Number(rawSectionId) > 0) {
+      const parsedSectionId = Number(rawSectionId);
+      const secSql = parsedClassId
+        ? `SELECT id FROM section_master WHERE id = ? AND class_id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`
+        : `SELECT id FROM section_master WHERE id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`;
+      const secParams = parsedClassId
+        ? [parsedSectionId, parsedClassId, schoolId, ...branchArgs]
+        : [parsedSectionId, schoolId, ...branchArgs];
+      const [secRows] = await pool.query(secSql, secParams);
+      if (!secRows || secRows.length === 0) {
+        const err = new Error('Selected section does not belong to this class/branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // 3. Validate house (when provided as numeric ID)
+    if (data.house !== undefined && data.house !== null && String(data.house).trim() !== '' && /^\d+$/.test(String(data.house).trim()) && Number(data.house) > 0) {
+      const [houseRows] = await pool.query(
+        `SELECT id FROM house_master WHERE id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`,
+        [Number(data.house), schoolId, ...branchArgs]
+      );
+      if (!houseRows || houseRows.length === 0) {
+        const err = new Error('Selected house does not belong to this branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // 4. Validate transport_info.route (when provided)
+    if (data.transport_required === '1' && data.transport_info && data.transport_info.route && Number(data.transport_info.route) > 0) {
+      const [routeRows] = await pool.query(
+        `SELECT id FROM trans_route_master WHERE id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`,
+        [Number(data.transport_info.route), schoolId, ...branchArgs]
+      );
+      if (!routeRows || routeRows.length === 0) {
+        const err = new Error('Selected transport route does not belong to this branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // 5. Validate hostel_info.hostel_name (when provided)
+    if (data.hostel_required === '1' && data.hostel_info && data.hostel_info.hostel_name && Number(data.hostel_info.hostel_name) > 0) {
+      const [hostelRows] = await pool.query(
+        `SELECT id FROM hostel_name_master WHERE id = ? AND school_id = ? AND status != 4${branchClause} LIMIT 1`,
+        [Number(data.hostel_info.hostel_name), schoolId, ...branchArgs]
+      );
+      if (!hostelRows || hostelRows.length === 0) {
+        const err = new Error('Selected hostel does not belong to this branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
   }
 
   static async isMainBranch(schoolId, branchId) {
@@ -1370,12 +1495,7 @@ class StudentModel {
     const params = [schoolId, cleanEmail];
 
     if (targetBranchId) {
-      const isMain = await StudentModel.isMainBranch(schoolId, targetBranchId);
-      if (isMain) {
-        query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      } else {
-        query += ` AND branch_id = ?`;
-      }
+      query += ` AND branch_id = ?`;
       params.push(Number(targetBranchId));
     }
 
@@ -1387,8 +1507,8 @@ class StudentModel {
           if (/^\d+$/.test(decoded)) cleanExcludeId = decoded;
         } catch (e) {}
       }
-      query += ` AND id != ? AND (admission_number IS NULL OR LOWER(TRIM(admission_number)) != COALESCE((SELECT LOWER(TRIM(sm_ex.admission_number)) FROM student_master sm_ex WHERE sm_ex.id = ? LIMIT 1), ''))`;
-      params.push(cleanExcludeId, cleanExcludeId);
+      query += ` AND id != ? AND (admission_number IS NULL OR LOWER(TRIM(admission_number)) != COALESCE((SELECT LOWER(TRIM(sm_ex.admission_number)) FROM student_master sm_ex WHERE sm_ex.id = ? AND sm_ex.school_id = ? LIMIT 1), ''))`;
+      params.push(cleanExcludeId, cleanExcludeId, schoolId);
     }
 
     query += ` LIMIT 1`;
@@ -1597,12 +1717,7 @@ class StudentModel {
     }
 
     if (targetBranchId) {
-      const isMain = await StudentModel.isMainBranch(schoolId, targetBranchId);
-      if (isMain) {
-        query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      } else {
-        query += ` AND branch_id = ?`;
-      }
+      query += ` AND branch_id = ?`;
       params.push(Number(targetBranchId));
     }
 
@@ -1623,6 +1738,7 @@ class StudentModel {
   static async checkDuplicateAdmissionNumber(schoolId, admissionNumber, excludeStudentId = null, branchId = null) {
     if (!admissionNumber || !String(admissionNumber).trim()) return null;
     const cleanNum = String(admissionNumber).trim().toLowerCase();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     let query = `
       SELECT id, first_name, last_name, admission_number, branch_id 
@@ -1633,6 +1749,11 @@ class StudentModel {
     `;
     const params = [schoolId, cleanNum];
 
+    if (cleanBranchId) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+
     if (excludeStudentId) {
       let cleanExcludeId = excludeStudentId;
       if (typeof cleanExcludeId === 'string' && !/^\d+$/.test(cleanExcludeId)) {
@@ -1641,8 +1762,8 @@ class StudentModel {
           if (/^\d+$/.test(decoded)) cleanExcludeId = decoded;
         } catch (e) {}
       }
-      query += ` AND id != ? AND LOWER(TRIM(admission_number)) != COALESCE((SELECT LOWER(TRIM(sm_ex.admission_number)) FROM student_master sm_ex WHERE sm_ex.id = ? LIMIT 1), '')`;
-      params.push(cleanExcludeId, cleanExcludeId);
+      query += ` AND id != ? AND LOWER(TRIM(admission_number)) != COALESCE((SELECT LOWER(TRIM(sm_ex.admission_number)) FROM student_master sm_ex WHERE sm_ex.id = ? AND sm_ex.school_id = ? LIMIT 1), '')`;
+      params.push(cleanExcludeId, cleanExcludeId, schoolId);
     }
 
     query += ` LIMIT 1`;
@@ -1653,6 +1774,9 @@ class StudentModel {
 
   static async create(data) {
     const branchId = await StudentModel.resolveBranchId(data.school_id, data.branch_id || data.branchId);
+
+    // 0. Validate branch-scoped master references (class, section, house, route, hostel)
+    await StudentModel.validateBranchScopedReferences(data.school_id, branchId, data);
 
     // 1. Validate & Normalize Admission Date
     const admDateCheck = StudentModel.parseAndValidateDate(data.admission_date, {
@@ -1970,7 +2094,7 @@ class StudentModel {
     }
 
     // Sync parents and guardians
-    await StudentModel.syncParents(studentId, data.school_id, data);
+    await StudentModel.syncParents(studentId, data.school_id, { ...data, branch_id: branchId });
 
     // Sync student addresses
     await StudentModel.syncAddresses(studentId, data.school_id, data, branchId);
@@ -1998,33 +2122,38 @@ class StudentModel {
     return studentId;
   }
 
-  static async update(id, schoolId, data, branchId = null) {
-    let resolvedBranchId = branchId || data.branch_id || data.branchId || null;
-    let oldStudentPic = null;
-    let oldStudentStatus = null;
-    let existingAdmissionDate = null;
-    let existingAcademicYear = null;
-    let existingClassId = null;
-    let existingSectionId = null;
-    let existingAdmissionNumber = null;
-    try {
-      const [stRow] = await pool.query(
-        'SELECT branch_id, picture, status, admission_date, academic_year, class, section, admission_number FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
-        [id, schoolId]
-      );
-      if (stRow && stRow.length > 0) {
-        if (!resolvedBranchId && stRow[0].branch_id) {
-          resolvedBranchId = stRow[0].branch_id;
-        }
-        oldStudentPic = stRow[0].picture || null;
-        oldStudentStatus = Number(stRow[0].status);
-        existingAdmissionDate = stRow[0].admission_date ? String(stRow[0].admission_date).slice(0, 10) : null;
-        existingAcademicYear = stRow[0].academic_year || null;
-        existingClassId = stRow[0].class || null;
-        existingSectionId = stRow[0].section || null;
-        existingAdmissionNumber = stRow[0].admission_number ? String(stRow[0].admission_number).trim() : null;
+  static async update(id, schoolId, data, branchId = null, options = {}) {
+    const filterBranchId = DataScope.parseBranchId(branchId);
+    const isSuperAdmin = Boolean(options?.isSuperAdmin);
+    let targetBranchId = null;
+    if (isSuperAdmin && (data.branch_id !== undefined || data.branchId !== undefined)) {
+      const parsedTarget = DataScope.parseBranchId(data.branch_id ?? data.branchId);
+      if (parsedTarget) {
+        targetBranchId = await StudentModel.resolveBranchId(schoolId, parsedTarget);
       }
-    } catch (e) {}
+    }
+
+    let selectSql = 'SELECT branch_id, picture, status, admission_date, academic_year, class, section, admission_number FROM student_master WHERE id = ? AND school_id = ?';
+    const selectParams = [id, schoolId];
+    if (filterBranchId) {
+      selectSql += ' AND branch_id = ?';
+      selectParams.push(filterBranchId);
+    }
+    selectSql += ' LIMIT 1';
+
+    const [stRow] = await pool.query(selectSql, selectParams);
+    if (!stRow || stRow.length === 0) {
+      return false;
+    }
+
+    const existingBranchId = DataScope.parseBranchId(stRow[0].branch_id);
+    const oldStudentPic = stRow[0].picture || null;
+    const oldStudentStatus = Number(stRow[0].status);
+    const existingAdmissionDate = stRow[0].admission_date ? String(stRow[0].admission_date).slice(0, 10) : null;
+    const existingAcademicYear = stRow[0].academic_year || null;
+    const existingClassId = stRow[0].class || null;
+    const existingSectionId = stRow[0].section || null;
+    const existingAdmissionNumber = stRow[0].admission_number ? String(stRow[0].admission_number).trim() : null;
 
     // Lifecycle guard: Archived Promoted (3) and Graduated (5) student records are immutable
     if (oldStudentStatus === 3 || oldStudentStatus === 5) {
@@ -2037,18 +2166,27 @@ class StudentModel {
       throw err;
     }
 
+    const resolvedBranchId =
+      targetBranchId ||
+      existingBranchId ||
+      filterBranchId ||
+      (await StudentModel.resolveBranchId(schoolId, null));
+
     const targetStatus = Number(data.status) === 2 ? 2 : 1;
     // Lifecycle guard: Prevent re-activating an inactive/legacy record if the student is already promoted or active in another session
     if (oldStudentStatus !== 1 && targetStatus === 1) {
       const checkAdmNum = String(existingAdmissionNumber || data.admission_number || '').trim();
       if (checkAdmNum) {
-        const [activeSiblingRows] = await pool.query(
-          `SELECT id FROM student_master
+        let activeSibSql = `SELECT id FROM student_master
            WHERE school_id = ? AND id != ? AND status = 1
-             AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
-           LIMIT 1`,
-          [schoolId, id, checkAdmNum]
-        );
+             AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))`;
+        const activeSibParams = [schoolId, id, checkAdmNum];
+        if (resolvedBranchId) {
+          activeSibSql += ` AND branch_id = ?`;
+          activeSibParams.push(resolvedBranchId);
+        }
+        activeSibSql += ` LIMIT 1`;
+        const [activeSiblingRows] = await pool.query(activeSibSql, activeSibParams);
         if (activeSiblingRows && activeSiblingRows.length > 0) {
           const err = new Error(
             'This student already has an active record in another academic session and cannot be re-activated here.'
@@ -2086,7 +2224,8 @@ class StudentModel {
       }
     }
 
-    resolvedBranchId = await StudentModel.resolveBranchId(schoolId, resolvedBranchId);
+    // Validate branch-scoped master references (class, section, house, route, hostel)
+    await StudentModel.validateBranchScopedReferences(schoolId, resolvedBranchId, data);
 
     // 1. Validate & Normalize Admission Date
     let normalizedAdmissionDate = existingAdmissionDate;
@@ -2176,6 +2315,7 @@ class StudentModel {
       );
     }
 
+    const isNewBase64Pic = typeof data.picture === 'string' && data.picture.startsWith('data:');
     const savedStudentPic =
       data.picture !== undefined
         ? data.picture
@@ -2213,7 +2353,7 @@ class StudentModel {
       WHERE id = ? AND school_id = ?
     `;
     const updateParams = [
-      data.branch_id || null,
+      targetBranchId || null,
       data.academic_year || null,
       data.admission_number || null,
       normalizedAdmissionDate || null,
@@ -2239,9 +2379,9 @@ class StudentModel {
       schoolId,
     ];
 
-    if (resolvedBranchId) {
-      sql += ' AND (branch_id = ? OR branch_id IS NULL)';
-      updateParams.push(Number(resolvedBranchId));
+    if (filterBranchId) {
+      sql += ' AND branch_id = ?';
+      updateParams.push(filterBranchId);
     }
 
     let result;
@@ -2264,8 +2404,8 @@ class StudentModel {
         await conn.commit();
       } catch (txErr) {
         await conn.rollback();
-        if (savedStudentPic && savedStudentPic !== oldStudentPic) {
-          await hardDeleteFile(savedStudentPic, { schoolId }).catch(() => {});
+        if (isNewBase64Pic && savedStudentPic && savedStudentPic !== oldStudentPic) {
+          await hardDeleteFile(savedStudentPic, { schoolId, branchId: resolvedBranchId }).catch(() => {});
         }
         throw txErr;
       } finally {
@@ -2275,9 +2415,19 @@ class StudentModel {
       [result] = await pool.execute(sql, updateParams);
     }
 
-    if (result.affectedRows > 0 && savedStudentPic && oldStudentPic && oldStudentPic !== savedStudentPic) {
-      await hardDeleteFile(oldStudentPic, { schoolId });
+    if (!result || result.affectedRows === 0) {
+      if (isNewBase64Pic && savedStudentPic && savedStudentPic !== oldStudentPic) {
+        await hardDeleteFile(savedStudentPic, { schoolId, branchId: resolvedBranchId }).catch(() => {});
+      }
+      return false;
     }
+
+    const oldBranchForDelete = existingBranchId || filterBranchId || null;
+    if (savedStudentPic && oldStudentPic && oldStudentPic !== savedStudentPic) {
+      await hardDeleteFile(oldStudentPic, { schoolId, branchId: oldBranchForDelete });
+    }
+
+    const studentBranchId = resolvedBranchId;
 
     // Handle Transport update
     if (data.transport_required === '1' && data.transport_info && data.transport_info.route) {
@@ -2288,17 +2438,10 @@ class StudentModel {
         );
         if (existingTransport.length > 0) {
           await pool.execute(
-            `UPDATE student_transport SET route = ?, pickup_point = ?, drop_point = ?, status = 1 WHERE id = ?`,
-            [data.transport_info.route, data.transport_info.pickup_point || '', data.transport_info.drop_point || '', existingTransport[0].id]
+            `UPDATE student_transport SET branch_id = COALESCE(?, branch_id), route = ?, pickup_point = ?, drop_point = ?, status = 1 WHERE id = ? AND school_id = ?`,
+            [studentBranchId, data.transport_info.route, data.transport_info.pickup_point || '', data.transport_info.drop_point || '', existingTransport[0].id, schoolId]
           );
         } else {
-          let studentBranchId = data.branch_id || data.branchId || null;
-          if (!studentBranchId) {
-            try {
-              const [stRow] = await pool.query('SELECT branch_id FROM student_master WHERE id = ? LIMIT 1', [id]);
-              if (stRow.length && stRow[0].branch_id) studentBranchId = stRow[0].branch_id;
-            } catch (e) {}
-          }
           await pool.execute(
             `INSERT INTO student_transport (school_id, branch_id, student_id, route, vehicle_number, pickup_point, drop_point, status) VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
             [schoolId, studentBranchId, id, data.transport_info.route, 0, data.transport_info.pickup_point || '', data.transport_info.drop_point || '']
@@ -2317,15 +2460,6 @@ class StudentModel {
         // ignore
       }
     }
-
-    let studentBranchId = data.branch_id || data.branchId || null;
-    if (!studentBranchId) {
-      try {
-        const [stRow] = await pool.query('SELECT branch_id FROM student_master WHERE id = ? LIMIT 1', [id]);
-        if (stRow.length && stRow[0].branch_id) studentBranchId = stRow[0].branch_id;
-      } catch (e) {}
-    }
-    if (studentBranchId) data.branch_id = studentBranchId;
 
     // Handle Hostel update
     if (data.hostel_required === '1' && data.hostel_info && data.hostel_info.hostel_name) {
@@ -2508,12 +2642,12 @@ class StudentModel {
 
         for (const oldPath of oldDocPaths) {
           if (!keptDocPaths.has(oldPath)) {
-            await hardDeleteFile(oldPath, { schoolId });
+            await hardDeleteFile(oldPath, { schoolId, branchId: oldBranchForDelete });
           }
         }
       } catch (docErr) {
         for (const p of newlyUploadedDocPaths) {
-          await hardDeleteFile(p, { schoolId }).catch(() => {});
+          await hardDeleteFile(p, { schoolId, branchId: studentBranchId }).catch(() => {});
         }
         if (docErr.statusCode === 403 || docErr.quota) {
           throw docErr;
@@ -2523,7 +2657,7 @@ class StudentModel {
     }
 
     // Update parents and guardians
-    await StudentModel.syncParents(id, schoolId, data);
+    await StudentModel.syncParents(id, schoolId, { ...data, branch_id: studentBranchId });
 
     // Update student addresses
     await StudentModel.syncAddresses(id, schoolId, data, studentBranchId);
@@ -2627,15 +2761,21 @@ class StudentModel {
         const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
 
         if (existingLinkedId) {
-          const [curRows] = await pool.query(
-            `SELECT p.id, p.parent_id, pm.email AS email, p.picture
+          let curSql = `SELECT p.id, p.parent_id, pm.email AS email, p.picture
              FROM parent_info p
              LEFT JOIN parent_master pm ON p.parent_id = pm.id
-             WHERE p.id = ? AND p.school_id = ?
-             LIMIT 1`,
-            [existingLinkedId, schoolId]
-          );
-          const cur = curRows?.[0] || null;
+             WHERE p.id = ? AND p.school_id = ?`;
+          const curParams = [existingLinkedId, schoolId];
+          if (normalizedBranchId) {
+            curSql += ` AND p.branch_id = ?`;
+            curParams.push(normalizedBranchId);
+          }
+          curSql += ` LIMIT 1`;
+          const [curRows] = await pool.query(curSql, curParams);
+          if (!curRows || curRows.length === 0) {
+            return null;
+          }
+          const cur = curRows[0];
           const oldPic = cur?.picture || null;
           const curEmail = ParentModel.normalizeEmail(cur?.email);
           const oldParentAccountId = cur?.parent_id ? Number(cur.parent_id) : null;
@@ -2665,9 +2805,13 @@ class StudentModel {
           }
           updateSql += ` WHERE id = ? AND school_id = ?`;
           params.push(existingLinkedId, schoolId);
+          if (normalizedBranchId) {
+            updateSql += ` AND branch_id = ?`;
+            params.push(normalizedBranchId);
+          }
           await pool.execute(updateSql, params);
           if (picturePath && oldPic && oldPic !== picturePath) {
-            await hardDeleteFile(oldPic, { schoolId });
+            await hardDeleteFile(oldPic, { schoolId, branchId: normalizedBranchId });
           }
           if (oldParentAccountId && oldParentAccountId !== nextParentAccountId) {
             await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
@@ -2678,62 +2822,72 @@ class StudentModel {
         // Reuse an existing parent_info row ONLY when explicitly selected (e.g. "Select Existing Parent" for siblings).
         // Never auto-match by phone or email so new parents never silently overwrite another family's parent_info row.
         if (explicitId) {
-          const [curRows] = await pool.query(
-            `SELECT p.id, p.parent_id, pm.email AS email
+          let expSql = `SELECT p.id, p.parent_id, pm.email AS email
              FROM parent_info p
              LEFT JOIN parent_master pm ON p.parent_id = pm.id
-             WHERE p.id = ? AND p.school_id = ? AND p.status != 4
-             LIMIT 1`,
-            [explicitId, schoolId]
-          );
-          if (curRows && curRows.length > 0) {
-            const cur = curRows[0];
-            const effectiveEmail = cleanEmail || ParentModel.normalizeEmail(cur?.email);
-            const oldParentAccountId = cur?.parent_id ? Number(cur.parent_id) : null;
-            let nextParentAccountId = oldParentAccountId;
-            if (effectiveEmail && (effectiveEmail !== ParentModel.normalizeEmail(cur?.email) || !nextParentAccountId)) {
-              nextParentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: effectiveEmail });
-            }
-
-            let updateSql = `UPDATE parent_info SET
-              parent_id = COALESCE(?, parent_id),
-              first_name = COALESCE(NULLIF(?, ''), first_name),
-              last_name = COALESCE(NULLIF(?, ''), last_name),
-              phone = COALESCE(NULLIF(?, ''), phone),
-              occupation = COALESCE(NULLIF(?, ''), occupation),
-              relation = COALESCE(NULLIF(?, ''), relation),
-              country = COALESCE(?, country),
-              state = COALESCE(?, state),
-              city = COALESCE(?, city),
-              postal_code = COALESCE(NULLIF(?, ''), postal_code),
-              address1 = COALESCE(NULLIF(?, ''), address1),
-              address2 = COALESCE(NULLIF(?, ''), address2)`;
-            const params = [
-              nextParentAccountId,
-              firstName || '',
-              lastName || '',
-              cleanPhone || '',
-              occupation || '',
-              relationLabel || '',
-              country || null,
-              state || null,
-              city || null,
-              postalCode || '',
-              address1 || '',
-              address2 || '',
-            ];
-            if (picturePath) {
-              updateSql += `, picture = ?`;
-              params.push(picturePath);
-            }
-            updateSql += ` WHERE id = ? AND school_id = ?`;
-            params.push(explicitId, schoolId);
-            await pool.execute(updateSql, params);
-            if (oldParentAccountId && nextParentAccountId && oldParentAccountId !== nextParentAccountId) {
-              await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
-            }
-            return explicitId;
+             WHERE p.id = ? AND p.school_id = ? AND p.status != 4`;
+          const expParams = [explicitId, schoolId];
+          if (normalizedBranchId) {
+            expSql += ` AND p.branch_id = ?`;
+            expParams.push(normalizedBranchId);
           }
+          expSql += ` LIMIT 1`;
+          const [curRows] = await pool.query(expSql, expParams);
+          if (!curRows || curRows.length === 0) {
+            const err = new Error('Selected parent does not belong to this student\'s branch.');
+            err.statusCode = 400;
+            throw err;
+          }
+          const cur = curRows[0];
+          const effectiveEmail = cleanEmail || ParentModel.normalizeEmail(cur?.email);
+          const oldParentAccountId = cur?.parent_id ? Number(cur.parent_id) : null;
+          let nextParentAccountId = oldParentAccountId;
+          if (effectiveEmail && (effectiveEmail !== ParentModel.normalizeEmail(cur?.email) || !nextParentAccountId)) {
+            nextParentAccountId = await ParentModel.resolveOrCreateGlobalCredential({ email: effectiveEmail });
+          }
+
+          let updateSql = `UPDATE parent_info SET
+            parent_id = COALESCE(?, parent_id),
+            first_name = COALESCE(NULLIF(?, ''), first_name),
+            last_name = COALESCE(NULLIF(?, ''), last_name),
+            phone = COALESCE(NULLIF(?, ''), phone),
+            occupation = COALESCE(NULLIF(?, ''), occupation),
+            relation = COALESCE(NULLIF(?, ''), relation),
+            country = COALESCE(?, country),
+            state = COALESCE(?, state),
+            city = COALESCE(?, city),
+            postal_code = COALESCE(NULLIF(?, ''), postal_code),
+            address1 = COALESCE(NULLIF(?, ''), address1),
+            address2 = COALESCE(NULLIF(?, ''), address2)`;
+          const params = [
+            nextParentAccountId,
+            firstName || '',
+            lastName || '',
+            cleanPhone || '',
+            occupation || '',
+            relationLabel || '',
+            country || null,
+            state || null,
+            city || null,
+            postalCode || '',
+            address1 || '',
+            address2 || '',
+          ];
+          if (picturePath) {
+            updateSql += `, picture = ?`;
+            params.push(picturePath);
+          }
+          updateSql += ` WHERE id = ? AND school_id = ?`;
+          params.push(explicitId, schoolId);
+          if (normalizedBranchId) {
+            updateSql += ` AND branch_id = ?`;
+            params.push(normalizedBranchId);
+          }
+          await pool.execute(updateSql, params);
+          if (oldParentAccountId && nextParentAccountId && oldParentAccountId !== nextParentAccountId) {
+            await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
+          }
+          return explicitId;
         }
 
         // Check ONLY email in parent_master (reuse existing id or create new),
@@ -2919,6 +3073,9 @@ class StudentModel {
         );
       }
     } catch (parentErr) {
+      if (parentErr && parentErr.statusCode) {
+        throw parentErr;
+      }
       console.error('[StudentModel.syncParents] Error syncing parent records:', parentErr.message);
     }
   }
@@ -3276,28 +3433,28 @@ class StudentModel {
   }
 
   static async delete(id, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let linkedParentIds = [];
     let oldStudentPic = null;
     let oldDocPaths = [];
     let existingStatus = null;
+    let existingBranchId = null;
 
-    try {
-      let stSql = `SELECT picture, status FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
-      const stParams = [id, schoolId];
-      if (branchId) {
-        stSql += ` AND branch_id = ?`;
-        stParams.push(Number(branchId));
-      }
-      const [stRows] = await pool.execute(stSql + ' LIMIT 1', stParams);
-      oldStudentPic = stRows?.[0]?.picture || null;
-      existingStatus = stRows?.[0]?.status !== undefined ? Number(stRows[0].status) : null;
+    let stSql = `SELECT picture, status, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
+    const stParams = [id, schoolId];
+    if (cleanBranchId) {
+      stSql += ` AND branch_id = ?`;
+      stParams.push(cleanBranchId);
+    }
+    const [stRows] = await pool.execute(stSql + ' LIMIT 1', stParams);
+    if (!stRows || stRows.length === 0) {
+      return false;
+    }
 
-      const [docRows] = await pool.execute(
-        `SELECT attachments FROM student_document WHERE student_id = ? AND school_id = ? AND status != 4`,
-        [id, schoolId]
-      );
-      oldDocPaths = (docRows || []).map((r) => (r.attachments || '').trim()).filter(Boolean);
-    } catch (_) {}
+    oldStudentPic = stRows[0].picture || null;
+    existingStatus = stRows[0].status !== undefined ? Number(stRows[0].status) : null;
+    existingBranchId = DataScope.parseBranchId(stRows[0].branch_id);
+    const deleteBranchId = cleanBranchId || existingBranchId || null;
 
     if (existingStatus === 3 || existingStatus === 5) {
       const statusLabel = existingStatus === 5 ? 'graduated' : 'promoted';
@@ -3308,6 +3465,14 @@ class StudentModel {
       err.code = 'ARCHIVED_STUDENT_DELETE_FORBIDDEN';
       throw err;
     }
+
+    try {
+      const [docRows] = await pool.execute(
+        `SELECT attachments FROM student_document WHERE student_id = ? AND school_id = ? AND status != 4`,
+        [id, schoolId]
+      );
+      oldDocPaths = (docRows || []).map((r) => (r.attachments || '').trim()).filter(Boolean);
+    } catch (_) {}
 
     try {
       const [stpRows] = await pool.execute(
@@ -3325,46 +3490,47 @@ class StudentModel {
       console.error('[StudentModel.delete] Error fetching linked parent IDs:', stpErr.message);
     }
 
-    let sql = `UPDATE student_master SET status = 4, picture = NULL WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE student_master SET status = 4, picture = NULL WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       sql += ` AND branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [result] = await pool.execute(sql, params);
+    if (!result || result.affectedRows === 0) {
+      return false;
+    }
 
-    if (result.affectedRows > 0) {
-      try {
-        await pool.execute(
-          `UPDATE student_document SET status = 4, attachments = '' WHERE student_id = ? AND school_id = ?`,
-          [id, schoolId]
-        );
-      } catch (_) {}
+    try {
+      await pool.execute(
+        `UPDATE student_document SET status = 4, attachments = '' WHERE student_id = ? AND school_id = ?`,
+        [id, schoolId]
+      );
+    } catch (_) {}
 
-      if (oldStudentPic) {
-        const [picRefs] = await pool.execute(
-          `SELECT COUNT(*) AS cnt FROM student_master WHERE school_id = ? AND id != ? AND status != 4 AND picture = ?`,
-          [schoolId, id, oldStudentPic]
-        ).catch(() => [[{ cnt: 0 }]]);
-        if (Number(picRefs?.[0]?.cnt || 0) === 0) {
-          await hardDeleteFile(oldStudentPic, { schoolId: Number(schoolId) }).catch(() => {});
-        }
+    if (oldStudentPic) {
+      const [picRefs] = await pool.execute(
+        `SELECT COUNT(*) AS cnt FROM student_master WHERE school_id = ? AND id != ? AND status != 4 AND picture = ?`,
+        [schoolId, id, oldStudentPic]
+      ).catch(() => [[{ cnt: 0 }]]);
+      if (Number(picRefs?.[0]?.cnt || 0) === 0) {
+        await hardDeleteFile(oldStudentPic, { schoolId: Number(schoolId), branchId: deleteBranchId }).catch(() => {});
       }
-      for (const docPath of oldDocPaths) {
-        const [docRefs] = await pool.execute(
-          `SELECT COUNT(*) AS cnt FROM student_document WHERE school_id = ? AND student_id != ? AND status != 4 AND attachments = ?`,
-          [schoolId, id, docPath]
-        ).catch(() => [[{ cnt: 0 }]]);
-        if (Number(docRefs?.[0]?.cnt || 0) === 0) {
-          await hardDeleteFile(docPath, { schoolId: Number(schoolId) }).catch(() => {});
-        }
+    }
+    for (const docPath of oldDocPaths) {
+      const [docRefs] = await pool.execute(
+        `SELECT COUNT(*) AS cnt FROM student_document WHERE school_id = ? AND student_id != ? AND status != 4 AND attachments = ?`,
+        [schoolId, id, docPath]
+      ).catch(() => [[{ cnt: 0 }]]);
+      if (Number(docRefs?.[0]?.cnt || 0) === 0) {
+        await hardDeleteFile(docPath, { schoolId: Number(schoolId), branchId: deleteBranchId }).catch(() => {});
       }
     }
 
-    // Cascade soft delete to student associations
+    // Cascade soft delete to student associations (only after confirmed student_master soft-delete)
     try {
-      const cascadeBranchClause = branchId ? ' AND (branch_id = ? OR branch_id IS NULL)' : '';
-      const cascadeParams = branchId ? [id, schoolId, Number(branchId)] : [id, schoolId];
+      const cascadeBranchClause = cleanBranchId ? ' AND branch_id = ?' : '';
+      const cascadeParams = cleanBranchId ? [id, schoolId, cleanBranchId] : [id, schoolId];
       await pool.execute(
         `UPDATE student_to_parent SET status = 4 WHERE student_id = ? AND school_id = ?${cascadeBranchClause}`,
         cascadeParams
@@ -3417,17 +3583,18 @@ class StudentModel {
           [parentId, parentId, parentId]
         );
         if (Number(remainingRows[0]?.remaining_children || 0) === 0) {
+          const pParams = cleanBranchId ? [parentId, schoolId, cleanBranchId] : [parentId, schoolId];
           const [pPicRows] = await pool.execute(
-            `SELECT picture FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1`,
-            [parentId, schoolId]
+            `SELECT picture FROM parent_info WHERE id = ? AND school_id = ?${cascadeBranchClause} LIMIT 1`,
+            pParams
           );
           const oldParentPic = pPicRows?.[0]?.picture || null;
-          await pool.execute(
-            `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND school_id = ?`,
-            [parentId, schoolId]
+          const [pDelRes] = await pool.execute(
+            `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND school_id = ?${cascadeBranchClause}`,
+            pParams
           );
-          if (oldParentPic) {
-            await hardDeleteFile(oldParentPic, { schoolId: Number(schoolId) }).catch(() => {});
+          if (pDelRes && pDelRes.affectedRows > 0 && oldParentPic) {
+            await hardDeleteFile(oldParentPic, { schoolId: Number(schoolId), branchId: deleteBranchId }).catch(() => {});
           }
         }
       }
@@ -3435,19 +3602,20 @@ class StudentModel {
       console.error('[StudentModel.delete] Error cascading soft delete:', cascadeErr.message);
     }
 
-    return result.affectedRows > 0;
+    return true;
   }
 
   static async getPromotionTargetStatus(schoolId, { toAcademicYear, toClassId, branchId = null }) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let secSql = `
       SELECT id, class_id, section_name, capacity, sort_order
       FROM section_master
       WHERE school_id = ? AND class_id = ? AND status = 1
     `;
     const secParams = [schoolId, Number(toClassId)];
-    if (branchId && branchId !== 'all') {
-      secSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      secParams.push(Number(branchId));
+    if (cleanBranchId) {
+      secSql += ` AND branch_id = ?`;
+      secParams.push(cleanBranchId);
     }
     secSql += ` ORDER BY sort_order ASC, section_name ASC, id ASC`;
 
@@ -3459,9 +3627,9 @@ class StudentModel {
       WHERE school_id = ? AND academic_year = ? AND class = ? AND status = 1
     `;
     const stuParams = [schoolId, Number(toAcademicYear), Number(toClassId)];
-    if (branchId && branchId !== 'all') {
-      stuSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      stuParams.push(Number(branchId));
+    if (cleanBranchId) {
+      stuSql += ` AND branch_id = ?`;
+      stuParams.push(cleanBranchId);
     }
     const [stuRows] = await pool.query(stuSql, stuParams);
 
@@ -3622,7 +3790,7 @@ class StudentModel {
       `;
       const targetYearParams = [nextAcademicYear, schoolId];
       if (validatedReqBranchId) {
-        targetYearSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        targetYearSql += ` AND branch_id = ?`;
         targetYearParams.push(validatedReqBranchId);
       }
       targetYearSql += ` LIMIT 1`;
@@ -3660,7 +3828,7 @@ class StudentModel {
         let fetchSql = `SELECT * FROM student_master WHERE id = ? AND school_id = ? AND status = 1`;
         const fetchParams = [studentId, schoolId];
         if (validatedReqBranchId) {
-          fetchSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          fetchSql += ` AND branch_id = ?`;
           fetchParams.push(validatedReqBranchId);
         }
         fetchSql += ` LIMIT 1 FOR UPDATE`;
@@ -3789,7 +3957,7 @@ class StudentModel {
             examCheckParams.push(currentYearId);
           }
           if (effectiveBranchId) {
-            examCheckSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+            examCheckSql += ` AND branch_id = ?`;
             examCheckParams.push(effectiveBranchId);
           }
           const [examRows] = await connection.query(examCheckSql, examCheckParams);
@@ -3984,16 +4152,19 @@ class StudentModel {
               [studentId, schoolId]
             ).catch(() => {});
           } else {
-            // Check if a record for this student in the target academic year already exists
+            // Check if a record for this student in the target academic year already exists (strictly within same branch)
             let existingTargetRows = [];
             if (current.admission_number) {
-              [existingTargetRows] = await connection.query(
-                `SELECT id, status FROM student_master
+              const targetLookupParams = [schoolId, current.admission_number, nextAcademicYear];
+              let targetLookupSql = `SELECT id, status FROM student_master
                  WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
-                   AND academic_year = ? AND status != 4
-                 LIMIT 1`,
-                [schoolId, current.admission_number, nextAcademicYear]
-              );
+                   AND academic_year = ? AND status != 4`;
+              if (effectiveBranchId) {
+                targetLookupSql += ` AND branch_id = ?`;
+                targetLookupParams.push(effectiveBranchId);
+              }
+              targetLookupSql += ` LIMIT 1`;
+              [existingTargetRows] = await connection.query(targetLookupSql, targetLookupParams);
             }
 
             // Ensure immutable student_code carries over across academic years
@@ -4227,12 +4398,16 @@ class StudentModel {
                   if (promoSucc && promoSucc.length > 0) {
                     resolvedOtherId = Number(promoSucc[0].id);
                   } else if (partnerMeta.admission_number) {
-                    const [admSucc] = await connection.query(
-                      `SELECT id FROM student_master
-                       WHERE school_id = ? AND status = 1 AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))
-                       ORDER BY id DESC LIMIT 1`,
-                      [schoolId, partnerMeta.admission_number]
-                    );
+                    const partnerBranchForAdm = DataScope.parseBranchId(partnerMeta.branch_id) || effectiveBranchId;
+                    const admSuccParams = [schoolId, partnerMeta.admission_number];
+                    let admSuccSql = `SELECT id FROM student_master
+                       WHERE school_id = ? AND status = 1 AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?))`;
+                    if (partnerBranchForAdm) {
+                      admSuccSql += ` AND branch_id = ?`;
+                      admSuccParams.push(partnerBranchForAdm);
+                    }
+                    admSuccSql += ` ORDER BY id DESC LIMIT 1`;
+                    const [admSucc] = await connection.query(admSuccSql, admSuccParams);
                     if (admSucc && admSucc.length > 0) {
                       resolvedOtherId = Number(admSucc[0].id);
                     } else {
@@ -4434,9 +4609,10 @@ class StudentModel {
       `;
       const params = [schoolId];
 
-      if (branchId && branchId !== 'all') {
-        sql += ` AND (sph.branch_id = ? OR s.branch_id = ?)`;
-        params.push(Number(branchId), Number(branchId));
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      if (cleanBranchId) {
+        sql += ` AND COALESCE(sph.branch_id, s.branch_id) = ?`;
+        params.push(cleanBranchId);
       }
       if (fromAcademicYear) {
         sql += ` AND sph.from_academic_year = ?`;

@@ -151,6 +151,8 @@ class StorageQuotaService {
       remainingBytes,
       remainingFormatted,
       usagePercent,
+      totalFilesCount: Number(usage?.totalFilesCount || 0),
+      schoolWideUsage: usage?.schoolWideUsage || null,
       categoriesBreakdown: Array.isArray(usage?.categoriesBreakdown) ? usage.categoriesBreakdown : [],
       branchesUsage: Array.isArray(usage?.branchesUsage) ? usage.branchesUsage : [],
     };

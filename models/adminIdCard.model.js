@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminIdCardModel {
   static _idCardTableReady = false;
@@ -116,9 +117,10 @@ class AdminIdCardModel {
       whereClause += ` AND c.shift_id = ?`;
       params.push(Number(shiftId));
     }
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       whereClause += ` AND s.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     if (search && search.trim()) {
       whereClause += ` AND (
@@ -212,6 +214,7 @@ class AdminIdCardModel {
     await AdminIdCardModel.ensureIdCardRecordsTable();
     if (!schoolId || !Array.isArray(items) || items.length === 0) return 0;
 
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let saved = 0;
     for (const item of items) {
       const person = item?.candidate || item?.student || item?.teacher || item?.staff;
@@ -223,11 +226,7 @@ class AdminIdCardModel {
           ? Number(academicYearId || item?.academic_year_id || person?.academic_year_id || person?.academic_year || 0)
           : 0;
 
-      const resolvedBranchId = branchId
-        ? Number(branchId)
-        : person?.branch_id
-          ? Number(person.branch_id)
-          : null;
+      const resolvedBranchId = DataScope.parseBranchId(person?.branch_id) || cleanBranchId;
 
       const identifierCode =
         type === 'student'
@@ -327,14 +326,17 @@ class AdminIdCardModel {
       params.push(Number(sectionId));
     }
 
-    if (branchId) {
-      whereClause += ` AND (
-        icr.branch_id = ? OR
-        (icr.candidate_type = 'student' AND s.branch_id = ?) OR
-        (icr.candidate_type = 'teacher' AND t.branch_id = ?) OR
-        (icr.candidate_type = 'staff' AND u.branch_id = ?)
-      )`;
-      params.push(Number(branchId), Number(branchId), Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      whereClause += ` AND COALESCE(
+        icr.branch_id,
+        CASE icr.candidate_type
+          WHEN 'student' THEN s.branch_id
+          WHEN 'teacher' THEN t.branch_id
+          ELSE u.branch_id
+        END
+      ) = ?`;
+      params.push(cleanBranchId);
     }
 
     if (search && search.trim()) {
@@ -497,9 +499,10 @@ class AdminIdCardModel {
       }
     }
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND s.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     query += ` GROUP BY s.id ORDER BY CAST(s.roll_number AS UNSIGNED) ASC, s.roll_number ASC, s.first_name ASC`;
@@ -562,9 +565,10 @@ class AdminIdCardModel {
       query += ` AND (t.status = '1' OR t.status = 1)`;
     }
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND t.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     query += ` ORDER BY t.first_name ASC, t.id ASC`;
@@ -625,9 +629,10 @@ class AdminIdCardModel {
       }
     }
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND u.branch_id = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     query += ` ORDER BY u.first_name ASC, u.id ASC`;

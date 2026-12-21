@@ -8,7 +8,7 @@ class ParentInventoryController {
     try {
       const ctx = await resolveParentChildContext(req);
       const [issues, applicableKits, noDues] = await Promise.all([
-        InventoryIssueModel.getIssues(ctx.schoolId, null, {
+        InventoryIssueModel.getIssues(ctx.schoolId, ctx.branchId, {
           recipientType: 'STUDENT',
           studentId: ctx.studentId,
         }),
@@ -16,10 +16,14 @@ class ParentInventoryController {
           classId: ctx.classId,
           status: 1,
         }),
-        InventoryIssueModel.checkNoDues(ctx.schoolId, {
-          recipientType: 'STUDENT',
-          recipientId: ctx.studentId,
-        }),
+        InventoryIssueModel.checkNoDues(
+          ctx.schoolId,
+          {
+            recipientType: 'STUDENT',
+            recipientId: ctx.studentId,
+          },
+          ctx.branchId
+        ),
       ]);
 
       return ApiResponse.success(res, 'Child inventory kits, issuances, and dues loaded.', {

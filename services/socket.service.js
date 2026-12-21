@@ -6,10 +6,12 @@ const MessageModel = require('../models/message.model');
 const PushNotificationService = require('./pushNotification.service');
 const SessionRevocationService = require('./sessionRevocation.service');
 const { resolveActiveStudentRecord } = require('../utils/studentSession.util');
+const DataScope = require('../utils/dataScope.util');
 
 let io = null;
 
-// Tenant-isolated map: schoolId (number) -> Map(key = "${role}_${userId}" -> Set of socket.id strings)
+// Tenant-isolated map:
+// schoolId (number) -> Map(key = "${role}_${userId}" -> { sockets: Set<string>, branchId: number|null, isSuperAdmin: boolean, role: string, userId: number })
 const onlineUsersBySchool = new Map();
 
 function getSchoolOnlineMap(schoolId, createIfMissing = false) {
@@ -29,6 +31,18 @@ function getUserRoom(schoolId, role, userId) {
 
 function getRoleRoom(schoolId, role) {
   return `school_${Number(schoolId)}_role_${String(role).toLowerCase()}`;
+}
+
+function getBranchRoom(schoolId, branchId) {
+  return `school_${Number(schoolId)}_branch_${Number(branchId)}`;
+}
+
+function getBranchRoleRoom(schoolId, branchId, role) {
+  return `school_${Number(schoolId)}_branch_${Number(branchId)}_role_${String(role).toLowerCase()}`;
+}
+
+function getSuperAdminRoom(schoolId) {
+  return `school_${Number(schoolId)}_superadmin`;
 }
 
 /**
@@ -151,12 +165,13 @@ function initSocket(server, config = {}) {
 
       // Verify school is active & has an active/trial subscription
       const [schoolRows] = await pool.query(
-        'SELECT status FROM school_master WHERE id = ? LIMIT 1',
+        'SELECT status, registration_type FROM school_master WHERE id = ? LIMIT 1',
         [schoolId]
       );
       if (!schoolRows.length || Number(schoolRows[0].status) !== 1) {
         return next(new Error('Access denied: School account is inactive'));
       }
+      const registrationType = String(schoolRows[0].registration_type || 'single').toLowerCase();
 
       const sub = await SubscriptionModel.getSchoolSubscription(schoolId);
       if (
@@ -167,12 +182,12 @@ function initSocket(server, config = {}) {
         return next(new Error('Subscription inactive: Real-time messaging is paused'));
       }
 
-      let branchId = Number(decoded.branchId || decoded.branch_id) || null;
+      let branchId = null;
+      let isSuperAdmin = false;
       let email = decoded.email || decoded.email_address || '';
       let name = `${decoded.firstName || decoded.first_name || ''} ${decoded.lastName || decoded.last_name || ''}`.trim();
 
-      // For students, remap promoted JWTs to the latest active student_master record
-      // so reconnecting Socket.IO joins the new active student room immediately.
+      // Live DB verification for status, branch_id, and SuperAdmin role across ALL portals
       if (role === 'student') {
         const resolved = await resolveActiveStudentRecord(
           decoded.studentId || userId,
@@ -183,15 +198,96 @@ function initSocket(server, config = {}) {
           return next(new Error('Access denied: Student account is inactive or not found'));
         }
         userId = Number(resolved.student.id);
-        if (resolved.student.branch_id) {
-          branchId = Number(resolved.student.branch_id);
-        }
+        branchId = DataScope.parseBranchId(resolved.student.branch_id);
         if (resolved.student.email_address) {
           email = resolved.student.email_address;
         }
         const liveName = `${resolved.student.first_name || ''} ${resolved.student.last_name || ''}`.trim();
         if (liveName) {
           name = liveName;
+        }
+      } else if (role === 'teacher') {
+        const [tRows] = await pool.query(
+          'SELECT id, branch_id, status, first_name, last_name, email_address FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [userId, schoolId]
+        );
+        if (!tRows || tRows.length === 0) {
+          return next(new Error('Access denied: Teacher account not found'));
+        }
+        const tStatus = tRows[0].status;
+        const isTeacherActive =
+          (typeof tStatus === 'string' && tStatus.trim().toLowerCase() === 'active') ||
+          Number(tStatus) === 1;
+        if (!isTeacherActive) {
+          return next(new Error('Access denied: Teacher account is inactive'));
+        }
+        branchId = DataScope.parseBranchId(tRows[0].branch_id);
+        if (tRows[0].email_address) email = tRows[0].email_address;
+        const liveName = `${tRows[0].first_name || ''} ${tRows[0].last_name || ''}`.trim();
+        if (liveName) name = liveName;
+      } else if (role === 'parent') {
+        const [pRows] = await pool.query(
+          'SELECT id, parent_id, branch_id, status, first_name, last_name FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1',
+          [userId, schoolId]
+        );
+        if (!pRows || pRows.length === 0 || Number(pRows[0].status) !== 1) {
+          return next(new Error('Access denied: Parent account is inactive or not found'));
+        }
+        if (decoded.parentAccountId && Number(pRows[0].parent_id) !== Number(decoded.parentAccountId)) {
+          return next(new Error('Access denied: Parent session mismatch'));
+        }
+        branchId = DataScope.parseBranchId(pRows[0].branch_id);
+        if (!branchId) {
+          const [childRows] = await pool.query(
+            `SELECT s.branch_id
+             FROM student_to_parent stp
+             JOIN student_master s ON stp.student_id = s.id
+             WHERE (stp.father_id = ? OR stp.mother_id = ? OR stp.guardian_id = ?)
+               AND s.school_id = ? AND (s.status = 1 OR s.status = '1') AND s.branch_id IS NOT NULL
+             ORDER BY s.id ASC LIMIT 1`,
+            [userId, userId, userId, schoolId]
+          );
+          if (childRows && childRows.length > 0) {
+            branchId = DataScope.parseBranchId(childRows[0].branch_id);
+          }
+        }
+        const liveName = `${pRows[0].first_name || ''} ${pRows[0].last_name || ''}`.trim();
+        if (liveName) name = liveName;
+      } else {
+        // Admin / Staff (user_master)
+        const [uRows] = await pool.query(
+          'SELECT id, branch_id, admin_type, status, first_name, last_name, email FROM user_master WHERE id = ? AND school_id = ? LIMIT 1',
+          [userId, schoolId]
+        );
+        if (!uRows || uRows.length === 0 || Number(uRows[0].status) !== 1) {
+          return next(new Error('Access denied: Account is inactive or not found'));
+        }
+        isSuperAdmin = Number(uRows[0].admin_type) === 1;
+        branchId = isSuperAdmin ? null : DataScope.parseBranchId(uRows[0].branch_id);
+        if (uRows[0].email) email = uRows[0].email;
+        const liveName = `${uRows[0].first_name || ''} ${uRows[0].last_name || ''}`.trim();
+        if (liveName) name = liveName;
+      }
+
+      // Single-branch fallback & multi-branch fail-closed verification for non-SuperAdmins
+      if (!isSuperAdmin && !branchId) {
+        if (registrationType !== 'multiple') {
+          branchId = await DataScope.getMainBranchId(schoolId);
+        } else if (role !== 'parent') {
+          return next(new Error('Access denied: Account is not assigned to an active campus branch'));
+        }
+      }
+
+      if (!isSuperAdmin && branchId) {
+        const [bRows] = await pool.query(
+          'SELECT id, status FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [branchId, schoolId]
+        );
+        if (!bRows || bRows.length === 0) {
+          return next(new Error('Access denied: Assigned branch is invalid or removed'));
+        }
+        if (role !== 'parent' && Number(bRows[0].status) !== 1) {
+          return next(new Error('Access denied: Assigned campus branch is inactive'));
         }
       }
 
@@ -200,6 +296,7 @@ function initSocket(server, config = {}) {
         role,
         schoolId,
         branchId,
+        isSuperAdmin,
         email,
         name,
       };
@@ -212,30 +309,64 @@ function initSocket(server, config = {}) {
   });
 
   io.on('connection', (socket) => {
-    const { userId, role, schoolId, branchId } = socket.user;
+    const { userId, role, schoolId, branchId, isSuperAdmin } = socket.user;
     const userRoom = getUserRoom(schoolId, role, userId);
     const roleRoom = getRoleRoom(schoolId, role);
     const schoolRoom = `school_${schoolId}`;
+    const superAdminRoom = getSuperAdminRoom(schoolId);
+    const branchRoom = branchId ? getBranchRoom(schoolId, branchId) : null;
+    const branchRoleRoom = branchId ? getBranchRoleRoom(schoolId, branchId, role) : null;
     const userKey = `${role}_${userId}`;
 
     socket.join(userRoom);
     socket.join(roleRoom);
     socket.join(schoolRoom);
+    if (branchRoom) socket.join(branchRoom);
+    if (branchRoleRoom) socket.join(branchRoleRoom);
+    if (isSuperAdmin) socket.join(superAdminRoom);
 
-    // Track online presence scoped strictly to this school
+    // Track online presence scoped strictly to this school + branch metadata
     const schoolMap = getSchoolOnlineMap(schoolId, true);
-    const userSockets = schoolMap.get(userKey) || new Set();
-    const isFirstConnection = userSockets.size === 0;
-    userSockets.add(socket.id);
-    schoolMap.set(userKey, userSockets);
+    let entry = schoolMap.get(userKey);
+    const isFirstConnection = !entry || entry.sockets.size === 0;
+    if (!entry) {
+      entry = {
+        sockets: new Set(),
+        branchId: branchId || null,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        role,
+        userId,
+      };
+      schoolMap.set(userKey, entry);
+    } else {
+      entry.branchId = branchId || null;
+      entry.isSuperAdmin = Boolean(isSuperAdmin);
+    }
+    entry.sockets.add(socket.id);
 
-    // If first socket connection, notify others in the same school
+    // If first socket connection, notify only authorized peers (branch-scoped + SuperAdmins)
     if (isFirstConnection) {
-      socket.to(schoolRoom).emit('user_online', { userId, role });
+      if (isSuperAdmin) {
+        socket.to(schoolRoom).emit('user_online', { userId, role });
+      } else if (branchRoom) {
+        socket.to(branchRoom).to(superAdminRoom).emit('user_online', { userId, role });
+      } else {
+        socket.to(superAdminRoom).emit('user_online', { userId, role });
+      }
     }
 
-    // Send current list of online users in THIS school only
-    const currentOnline = Array.from(schoolMap.keys());
+    // Send current list of online users visible to this socket (SuperAdmin sees all; branch users see own branch + SuperAdmins)
+    const currentOnline = [];
+    for (const [key, info] of schoolMap.entries()) {
+      if (!info || info.sockets.size === 0) continue;
+      if (
+        isSuperAdmin ||
+        info.isSuperAdmin ||
+        (branchId && info.branchId && Number(info.branchId) === Number(branchId))
+      ) {
+        currentOnline.push(key);
+      }
+    }
     socket.emit('online_users_list', currentOnline);
 
     // Event: send_message
@@ -269,14 +400,15 @@ function initSocket(server, config = {}) {
           return socket.emit('chat_error', { message: err });
         }
 
-        // Enforce same-school recipient membership
-        const recipientBelongsToSchool = await MessageModel.isUserInSchool(
+        // Enforce same-school + same-branch recipient membership (SuperAdmin exempt from branch check)
+        const recipientBelongsToScope = await MessageModel.isUserInSchool(
           schoolId,
           normalizedReceiverRole,
-          numericReceiverId
+          numericReceiverId,
+          { branchId, isSuperAdmin }
         );
-        if (!recipientBelongsToSchool) {
-          const err = 'Recipient not found in your school.';
+        if (!recipientBelongsToScope) {
+          const err = 'Recipient not found in your school/branch.';
           if (typeof callback === 'function') {
             return callback({ success: false, error: err });
           }
@@ -321,6 +453,7 @@ function initSocket(server, config = {}) {
 
         PushNotificationService.sendToUser({
           school_id: schoolId,
+          branch_id: branchId,
           user_id: numericReceiverId,
           role: normalizedReceiverRole,
           title: savedMessage.sender_name || 'New Message',
@@ -349,23 +482,47 @@ function initSocket(server, config = {}) {
     });
 
     // Event: typing
-    socket.on('typing', ({ receiverId, receiverRole }) => {
-      if (!receiverId || !receiverRole) return;
-      const receiverRoom = getUserRoom(schoolId, receiverRole, receiverId);
-      socket.to(receiverRoom).emit('user_typing', {
-        senderId: userId,
-        senderRole: role,
-      });
+    socket.on('typing', async ({ receiverId, receiverRole } = {}) => {
+      try {
+        if (!receiverId || !receiverRole) return;
+        const normalizedReceiverRole = String(receiverRole).toLowerCase();
+        const numericReceiverId = Number(receiverId);
+        if (!numericReceiverId || !isCommunicationAllowed(role, normalizedReceiverRole)) return;
+        const allowed = await MessageModel.isUserInSchool(
+          schoolId,
+          normalizedReceiverRole,
+          numericReceiverId,
+          { branchId, isSuperAdmin }
+        );
+        if (!allowed) return;
+        const receiverRoom = getUserRoom(schoolId, normalizedReceiverRole, numericReceiverId);
+        socket.to(receiverRoom).emit('user_typing', {
+          senderId: userId,
+          senderRole: role,
+        });
+      } catch (_) {}
     });
 
     // Event: stop_typing
-    socket.on('stop_typing', ({ receiverId, receiverRole }) => {
-      if (!receiverId || !receiverRole) return;
-      const receiverRoom = getUserRoom(schoolId, receiverRole, receiverId);
-      socket.to(receiverRoom).emit('user_stop_typing', {
-        senderId: userId,
-        senderRole: role,
-      });
+    socket.on('stop_typing', async ({ receiverId, receiverRole } = {}) => {
+      try {
+        if (!receiverId || !receiverRole) return;
+        const normalizedReceiverRole = String(receiverRole).toLowerCase();
+        const numericReceiverId = Number(receiverId);
+        if (!numericReceiverId || !isCommunicationAllowed(role, normalizedReceiverRole)) return;
+        const allowed = await MessageModel.isUserInSchool(
+          schoolId,
+          normalizedReceiverRole,
+          numericReceiverId,
+          { branchId, isSuperAdmin }
+        );
+        if (!allowed) return;
+        const receiverRoom = getUserRoom(schoolId, normalizedReceiverRole, numericReceiverId);
+        socket.to(receiverRoom).emit('user_stop_typing', {
+          senderId: userId,
+          senderRole: role,
+        });
+      } catch (_) {}
     });
 
     // Event: mark_read
@@ -427,6 +584,8 @@ function initSocket(server, config = {}) {
           messageId,
           userId,
           role,
+          branchId,
+          isSuperAdmin,
         });
 
         if (!result.success) {
@@ -466,12 +625,18 @@ function initSocket(server, config = {}) {
     socket.on('disconnect', () => {
       const currentSchoolMap = getSchoolOnlineMap(schoolId, false);
       if (currentSchoolMap) {
-        const sockets = currentSchoolMap.get(userKey);
-        if (sockets) {
-          sockets.delete(socket.id);
-          if (sockets.size === 0) {
+        const userEntry = currentSchoolMap.get(userKey);
+        if (userEntry && userEntry.sockets) {
+          userEntry.sockets.delete(socket.id);
+          if (userEntry.sockets.size === 0) {
             currentSchoolMap.delete(userKey);
-            socket.to(schoolRoom).emit('user_offline', { userId, role });
+            if (isSuperAdmin) {
+              socket.to(schoolRoom).emit('user_offline', { userId, role });
+            } else if (branchRoom) {
+              socket.to(branchRoom).to(superAdminRoom).emit('user_offline', { userId, role });
+            } else {
+              socket.to(superAdminRoom).emit('user_offline', { userId, role });
+            }
           }
         }
         if (currentSchoolMap.size === 0) {
@@ -501,10 +666,12 @@ function isUserOnline(role, userId, schoolId = null) {
   const userKey = `${String(role).toLowerCase()}_${Number(userId)}`;
   if (schoolId) {
     const schoolMap = getSchoolOnlineMap(schoolId, false);
-    return Boolean(schoolMap && schoolMap.has(userKey) && schoolMap.get(userKey).size > 0);
+    const entry = schoolMap ? schoolMap.get(userKey) : null;
+    return Boolean(entry && entry.sockets && entry.sockets.size > 0);
   }
   for (const schoolMap of onlineUsersBySchool.values()) {
-    if (schoolMap.has(userKey) && schoolMap.get(userKey).size > 0) {
+    const entry = schoolMap.get(userKey);
+    if (entry && entry.sockets && entry.sockets.size > 0) {
       return true;
     }
   }
@@ -516,6 +683,9 @@ module.exports = {
   getIO,
   getUserRoom,
   getRoleRoom,
+  getBranchRoom,
+  getBranchRoleRoom,
+  getSuperAdminRoom,
   isUserOnline,
   isCommunicationAllowed,
 };

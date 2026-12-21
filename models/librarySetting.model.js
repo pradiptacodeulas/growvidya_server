@@ -1466,18 +1466,24 @@ class LibrarySettingModel {
    * Dynamically query allowed dropdown options directly from MySQL INFORMATION_SCHEMA.COLUMNS
    * so the frontend never uses hardcoded static <option> lists.
    */
-  static async getDynamicDropdownOptions(schoolId = null) {
+  static async getDynamicDropdownOptions(schoolId = null, branchId = null) {
     // Tenant-scoped paymentMethods (always queried fresh, zero cache, zero INFORMATION_SCHEMA/cities scan)
     let paymentMethods = [];
     if (schoolId) {
       try {
+        const pmParams = [Number(schoolId)];
+        let pmBranchSql = '';
+        if (branchId) {
+          pmBranchSql = ' AND branch_id = ?';
+          pmParams.push(Number(branchId));
+        }
         const [pmRows] = await pool.query(
           `SELECT DISTINCT TRIM(payment_method) AS code
            FROM fee_payments
-           WHERE school_id = ? AND status != 4
+           WHERE school_id = ? AND status != 4${pmBranchSql}
              AND payment_method IS NOT NULL AND TRIM(payment_method) != ''
            ORDER BY code ASC`,
-          [Number(schoolId)]
+          pmParams
         );
         paymentMethods = pmRows.map((r) => ({ code: r.code, label: r.code }));
       } catch (err) {
@@ -1657,7 +1663,7 @@ class LibrarySettingModel {
         }
         const [[validComp]] = await pool.query(
           `SELECT id FROM fee_components
-           WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1
+           WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1
            LIMIT 1`,
           [compId, parsedSchoolId, validBranchId]
         );
@@ -1686,7 +1692,7 @@ class LibrarySettingModel {
     const params = [Number(schoolId)];
     let branchSql = '';
     if (branchId) {
-      branchSql = ' AND (fc.branch_id = ? OR fc.branch_id IS NULL)';
+      branchSql = ' AND fc.branch_id = ?';
       params.push(Number(branchId));
     }
     const [rows] = await pool.query(
@@ -1859,7 +1865,7 @@ class LibrarySettingModel {
       }
       const [[validClass]] = await pool.query(
         `SELECT id FROM class_master
-         WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1
+         WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1
          LIMIT 1`,
         [parsedClassId, Number(schoolId), validBranchId]
       );
@@ -2051,7 +2057,7 @@ class LibrarySettingModel {
           }
           const [[validClass]] = await conn.query(
             `SELECT id FROM class_master
-             WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1
+             WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1
              LIMIT 1`,
             [parsedClassId, parsedSchoolId, targetBranchId]
           );
@@ -2063,7 +2069,7 @@ class LibrarySettingModel {
       } else if (isBranchChanged && classId) {
         const [[validExistingClass]] = await conn.query(
           `SELECT id FROM class_master
-           WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1
+           WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1
            LIMIT 1`,
           [Number(classId), parsedSchoolId, targetBranchId]
         );

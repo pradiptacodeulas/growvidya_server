@@ -1,12 +1,14 @@
 const { pool } = require('../config/db.config');
 const InventoryAuditReportModel = require('./inventoryAuditReport.model');
 const LibraryFineAuditReportModel = require('./libraryFineAuditReport.model');
+const DataScope = require('../utils/dataScope.util');
 
 class DashboardModel {
   static async getDashboardStats(schoolId, branchId = null) {
     if (!schoolId) {
       throw new Error('schoolId is required for DashboardModel.getDashboardStats');
     }
+    const parsedBranchId = DataScope.parseBranchId(branchId);
     try {
       // 1. Students Count (1 = Active, 2 = Inactive, 4 = Soft Delete; deduplicated across promoted sessions)
       const stuParams = [schoolId];
@@ -17,9 +19,9 @@ class DashboardModel {
         FROM student_master
         WHERE school_id = ? AND status IN (1, 2)
       `;
-      if (branchId) {
+      if (parsedBranchId) {
         stuSql += ` AND branch_id = ?`;
-        stuParams.push(Number(branchId));
+        stuParams.push(parsedBranchId);
       }
       const [stuRows] = await pool.query(stuSql, stuParams);
 
@@ -30,9 +32,9 @@ class DashboardModel {
       // 2. Teachers Count (1 = Active, 2 = Inactive, 4 = Soft Delete)
       const tchParams = [schoolId];
       let tchSql = `SELECT status, COUNT(*) as count FROM teacher_master WHERE school_id = ? AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         tchSql += ` AND branch_id = ?`;
-        tchParams.push(Number(branchId));
+        tchParams.push(parsedBranchId);
       }
       tchSql += ` GROUP BY status`;
       const [tchRows] = await pool.query(tchSql, tchParams);
@@ -47,9 +49,9 @@ class DashboardModel {
       // 3. Staff Users Count (1 = Active, 2 = Inactive, 4 = Soft Delete)
       const usrParams = [schoolId];
       let usrSql = `SELECT status, COUNT(*) as count FROM user_master WHERE school_id = ? AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         usrSql += ` AND branch_id = ?`;
-        usrParams.push(Number(branchId));
+        usrParams.push(parsedBranchId);
       }
       usrSql += ` GROUP BY status`;
       const [usrRows] = await pool.query(usrSql, usrParams);
@@ -64,12 +66,13 @@ class DashboardModel {
       // 4. Parents Count (1 = Active, 2 = Inactive, 4 = Soft Delete)
       let prnSql = `SELECT status, COUNT(*) as count FROM parent_info WHERE school_id = ? AND status != 4`;
       const prnParams = [schoolId];
-      if (branchId) {
+      if (parsedBranchId) {
         prnSql = `SELECT p.status, COUNT(DISTINCT p.id) as count FROM parent_info p
-                  INNER JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id)
-                  INNER JOIN student_master sm ON stp.student_id = sm.id AND sm.branch_id = ? AND sm.status != 4
-                  WHERE p.school_id = ? AND p.status != 4 GROUP BY p.status`;
-        prnParams.unshift(Number(branchId));
+                  INNER JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status != 4 AND stp.school_id = p.school_id
+                  INNER JOIN student_master sm ON stp.student_id = sm.id AND sm.school_id = p.school_id AND sm.branch_id = ? AND sm.status != 4
+                  WHERE p.school_id = ? AND p.branch_id = ? AND p.status != 4 GROUP BY p.status`;
+        prnParams.unshift(parsedBranchId);
+        prnParams.push(parsedBranchId);
       } else {
         prnSql += ` GROUP BY status`;
       }
@@ -86,9 +89,9 @@ class DashboardModel {
       // Student Attendance
       const stuAttParams = [schoolId];
       let stuAttSql = `SELECT attendance, COUNT(*) as count FROM student_attendance WHERE school_id = ? AND date = CURDATE() AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         stuAttSql += ` AND branch_id = ?`;
-        stuAttParams.push(Number(branchId));
+        stuAttParams.push(parsedBranchId);
       }
       stuAttSql += ` GROUP BY attendance`;
       const [stuAtt] = await pool.query(stuAttSql, stuAttParams);
@@ -102,9 +105,9 @@ class DashboardModel {
       // Teacher Attendance
       const tchAttParams = [schoolId];
       let tchAttSql = `SELECT attendance, COUNT(*) as count FROM teacher_attendance WHERE school_id = ? AND date = CURDATE() AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         tchAttSql += ` AND branch_id = ?`;
-        tchAttParams.push(Number(branchId));
+        tchAttParams.push(parsedBranchId);
       }
       tchAttSql += ` GROUP BY attendance`;
       const [tchAtt] = await pool.query(tchAttSql, tchAttParams);
@@ -120,9 +123,9 @@ class DashboardModel {
       // Staff Attendance
       const staffAttParams = [schoolId];
       let staffAttSql = `SELECT attendance, COUNT(*) as count FROM user_master_attendance WHERE school_id = ? AND date = CURDATE() AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         staffAttSql += ` AND branch_id = ?`;
-        staffAttParams.push(Number(branchId));
+        staffAttParams.push(parsedBranchId);
       }
       staffAttSql += ` GROUP BY attendance`;
       const [staffAtt] = await pool.query(staffAttSql, staffAttParams);
@@ -156,9 +159,9 @@ class DashboardModel {
          LEFT JOIN teacher_master tm ON (l.role = 2 AND l.staff_id = tm.id AND tm.school_id = l.school_id)
          LEFT JOIN operator_master op ON (l.role = 3 AND l.staff_id = op.id AND op.school_id = l.school_id)
          WHERE l.school_id = ? AND l.status != 4 AND l.status != 0`;
-      if (branchId) {
-        leaveSql += ` AND (l.branch_id = ? OR um.branch_id = ? OR tm.branch_id = ? OR op.branch_id = ?)`;
-        leaveParams.push(Number(branchId), Number(branchId), Number(branchId), Number(branchId));
+      if (parsedBranchId) {
+        leaveSql += ` AND COALESCE(l.branch_id, um.branch_id, tm.branch_id, op.branch_id) = ?`;
+        leaveParams.push(parsedBranchId);
       }
       leaveSql += ` ORDER BY l.id DESC LIMIT 10`;
       const [leaveRows] = await pool.query(leaveSql, leaveParams);
@@ -175,15 +178,15 @@ class DashboardModel {
         gender: lr.gender,
       }));
 
-      // 7. Notice Board (Active published notices only — excludes Draft=2, Scheduled=3, Deleted=4)
+      // 7. Notice Board (Active published notices only — intentionally allows school-wide branch_id IS NULL notices for status = 1)
       const noticeParams = [schoolId];
       let noticeSql = `SELECT id, title, message, notice_date, publish_on, created_at,
            DATEDIFF(publish_on, CURDATE()) AS days_diff
          FROM notice
          WHERE school_id = ? AND status = 1`;
-      if (branchId) {
+      if (parsedBranchId) {
         noticeSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        noticeParams.push(Number(branchId));
+        noticeParams.push(parsedBranchId);
       }
       noticeSql += ` ORDER BY id DESC LIMIT 6`;
       const [noticeRows] = await pool.query(noticeSql, noticeParams);
@@ -202,11 +205,11 @@ class DashboardModel {
       const actParams = [schoolId];
       let actSql = `SELECT sa.*, sm.first_name, sm.last_name, sm.picture, sm.gender
          FROM student_activity sa
-         LEFT JOIN student_master sm ON sa.student_id = sm.id
+         LEFT JOIN student_master sm ON sa.student_id = sm.id AND sm.school_id = sa.school_id
          WHERE sa.school_id = ? AND sa.status != 4`;
-      if (branchId) {
-        actSql += ` AND (sa.branch_id = ? OR sm.branch_id = ?)`;
-        actParams.push(Number(branchId), Number(branchId));
+      if (parsedBranchId) {
+        actSql += ` AND COALESCE(sa.branch_id, sm.branch_id) = ?`;
+        actParams.push(parsedBranchId);
       }
       actSql += ` ORDER BY sa.id DESC LIMIT 20`;
       const [activityRows] = await pool.query(actSql, actParams);
@@ -230,9 +233,9 @@ class DashboardModel {
          FROM fee_invoices fi
          LEFT JOIN class_master cm ON fi.class_id = cm.id
          WHERE fi.school_id = ? AND fi.status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         feeClassSql += ` AND fi.branch_id = ?`;
-        feeClassParams.push(Number(branchId));
+        feeClassParams.push(parsedBranchId);
       }
       feeClassSql += ` GROUP BY fi.class_id, cm.class_name ORDER BY cm.class_name ASC`;
       const [invoicesByClass] = await pool.query(feeClassSql, feeClassParams);
@@ -244,9 +247,9 @@ class DashboardModel {
            COALESCE(SUM(due_amount), 0) AS total_due
          FROM fee_invoices
          WHERE school_id = ? AND status != 4`;
-      if (branchId) {
+      if (parsedBranchId) {
         feeTotalSql += ` AND branch_id = ?`;
-        feeTotalParams.push(Number(branchId));
+        feeTotalParams.push(parsedBranchId);
       }
       const [totalInvoices] = await pool.query(feeTotalSql, feeTotalParams);
 
@@ -254,14 +257,14 @@ class DashboardModel {
       const recentPayParams = [schoolId];
       let recentPaySql = `SELECT fp.*, sm.first_name, sm.last_name, sm.picture, sm.gender, cm.class_name, sec.section_name, fi.title AS invoice_title
          FROM fee_payments fp
-         JOIN student_master sm ON fp.student_id = sm.id
+         JOIN student_master sm ON fp.student_id = sm.id AND sm.school_id = fp.school_id
          LEFT JOIN class_master cm ON sm.class = cm.id
          LEFT JOIN section_master sec ON sm.section = sec.id
          LEFT JOIN fee_invoices fi ON fp.invoice_id = fi.id
          WHERE fp.school_id = ?`;
-      if (branchId) {
-        recentPaySql += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-        recentPayParams.push(Number(branchId), Number(branchId));
+      if (parsedBranchId) {
+        recentPaySql += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+        recentPayParams.push(parsedBranchId);
       }
       recentPaySql += ` ORDER BY fp.id DESC LIMIT 1`;
       const [latestPay] = await pool.query(recentPaySql, recentPayParams);
@@ -288,10 +291,10 @@ class DashboardModel {
 
       // 11. Active Branch Info (if branch-filtered)
       let branchInfo = null;
-      if (branchId) {
+      if (parsedBranchId) {
         const [bRows] = await pool.query(
           `SELECT id, branch_name, branch_code, is_main_branch FROM branch_master WHERE id = ? AND school_id = ? LIMIT 1`,
-          [Number(branchId), schoolId]
+          [parsedBranchId, schoolId]
         );
         if (bRows[0]) {
           branchInfo = {
@@ -318,7 +321,7 @@ class DashboardModel {
         lowStockAlerts: [],
       };
       try {
-        inventorySummary = await InventoryAuditReportModel.getInventoryOverviewMetrics(schoolId, branchId);
+        inventorySummary = await InventoryAuditReportModel.getInventoryOverviewMetrics(schoolId, parsedBranchId);
       } catch (invErr) {
         console.warn('[DashboardModel] Inventory summary warning:', invErr.message);
       }
@@ -343,7 +346,7 @@ class DashboardModel {
         overdueAlerts: [],
       };
       try {
-        librarySummary = await LibraryFineAuditReportModel.getLibraryOverviewMetrics(schoolId, branchId);
+        librarySummary = await LibraryFineAuditReportModel.getLibraryOverviewMetrics(schoolId, parsedBranchId);
       } catch (libErr) {
         console.warn('[DashboardModel] Library summary warning:', libErr.message);
       }

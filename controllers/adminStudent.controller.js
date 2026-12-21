@@ -1,6 +1,7 @@
 const StudentModel = require('../models/student.model');
 const SubscriptionModel = require('../models/subscription.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 const { isUnsafeExecutable } = require('../utils/imageCompression.util');
 const { pool } = require('../config/db.config');
 
@@ -23,10 +24,8 @@ class AdminStudentController {
 
   static async getAllStudents(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const paramsSrc = { ...req.query, ...req.body };
       
       const search = paramsSrc.search || paramsSrc.name || '';
@@ -36,7 +35,7 @@ class AdminStudentController {
       const status = paramsSrc.status !== undefined ? paramsSrc.status : '';
       const admissionDate = paramsSrc.admissionDate || paramsSrc.date || paramsSrc.admission_date || '';
       const sortBy = paramsSrc.sortBy || paramsSrc.sort_by || '';
-      const branchId = req.branchId || paramsSrc.branch_id || paramsSrc.branchId || null;
+      const branchId = scope.branchId;
       const page = Math.max(1, parseInt(paramsSrc.page, 10) || 1);
       const limit = Math.min(100, Math.max(1, parseInt(paramsSrc.limit, 10) || 12));
       const offset = (page - 1) * limit;
@@ -81,8 +80,9 @@ class AdminStudentController {
 
   static async getStudentById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       let studentId = req.params.id;
 
       if (typeof studentId === 'string' && !/^\d+$/.test(studentId)) {
@@ -108,12 +108,10 @@ class AdminStudentController {
 
   static async checkEmail(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-      const branchId = req.query.branch_id || req.query.branchId || req.body?.branch_id || req.branchId || null;
-      const email = req.query.email || req.body.email;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
+      const email = req.query.email || req.body?.email;
       const studentId = req.query.studentId || req.query.id || null;
 
       if (!email || !String(email).trim()) {
@@ -140,11 +138,9 @@ class AdminStudentController {
 
   static async checkAdmissionNumber(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-      const branchId = req.query.branch_id || req.query.branchId || req.body?.branch_id || req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const admissionNumber = req.query.admission_number || req.query.admissionNumber || req.body?.admission_number;
       const studentId = req.query.studentId || req.query.id || null;
 
@@ -172,11 +168,9 @@ class AdminStudentController {
 
   static async checkRollNumber(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-      const branchId = req.query.branch_id || req.query.branchId || req.body?.branch_id || req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const rollNumber = req.query.roll_number || req.query.rollNumber || req.body?.roll_number;
       const classId = req.query.class_id || req.query.classId || req.body?.class_id || req.body?.class_student;
       const sectionId = req.query.section_id || req.query.sectionId || req.body?.section_id || req.body?.section_student;
@@ -230,22 +224,9 @@ class AdminStudentController {
 
   static async searchSiblingCandidates(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-
-      const rawBranchId =
-        req.query.branch_id ??
-        req.query.branchId ??
-        req.branchId ??
-        req.user?.branch_id ??
-        req.user?.branchId ??
-        null;
-      const branchId =
-        rawBranchId !== null && rawBranchId !== undefined && String(rawBranchId).trim() !== '' && String(rawBranchId).toLowerCase() !== 'all'
-          ? Number(rawBranchId)
-          : null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
 
       let excludeStudentId = req.query.exclude_student_id || req.query.excludeStudentId || null;
       if (typeof excludeStudentId === 'string' && excludeStudentId.trim() && !/^\d+$/.test(excludeStudentId.trim())) {
@@ -275,8 +256,9 @@ class AdminStudentController {
 
   static async createStudent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = await scope.resolveBranchForCreate(req.body?.branch_id ?? req.body?.branchId);
       const { first_name, class_id, section_id, roll_number, admission_date, date_of_birth, academic_year, email_address, admission_number } = req.body || {};
 
       if (!first_name || !class_id) {
@@ -397,7 +379,8 @@ class AdminStudentController {
 
   static async updateStudent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       let studentId = req.params.id;
       if (typeof studentId === 'string' && !/^\d+$/.test(studentId)) {
         try {
@@ -408,20 +391,51 @@ class AdminStudentController {
         } catch (e) {}
       }
 
-      const branchId = req.body.branch_id || req.body.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
-      const { first_name, class_id, section_id, roll_number, admission_date, date_of_birth, academic_year, email_address, admission_number } = req.body || {};
+      const filterBranchId = scope.branchId;
+      const { branch_id: rawBodyBranchId, branchId: rawBodyBranchIdCamel, ...cleanBody } = req.body || {};
+      let targetBranchId = undefined;
+      if (rawBodyBranchId !== undefined || rawBodyBranchIdCamel !== undefined) {
+        const rawCandidate = rawBodyBranchId !== undefined ? rawBodyBranchId : rawBodyBranchIdCamel;
+        const parsedCandidate = DataScope.parseBranchId(rawCandidate);
+        if (!scope.isSuperAdmin) {
+          if (parsedCandidate && filterBranchId && parsedCandidate !== Number(filterBranchId)) {
+            return ApiResponse.error(res, 'Only Super Admin can move a student to a different branch.', null, 403);
+          }
+        } else if (rawCandidate !== null && String(rawCandidate).trim() !== '') {
+          if (!parsedCandidate) {
+            return ApiResponse.error(res, 'Invalid branch selected for this school.', null, 400);
+          }
+          targetBranchId = await scope.resolveBranchForCreate(parsedCandidate);
+        }
+      }
+
+      const { first_name, class_id, section_id, roll_number, admission_date, date_of_birth, academic_year, email_address, admission_number } = cleanBody;
 
       if (!first_name || !class_id) {
         return ApiResponse.error(res, 'First name and Class selection are required.', null, 400);
       }
 
-      // Check existing lifecycle status upfront to block edits to archived (Promoted = 3 / Graduated = 5) records
+      // Check existing lifecycle status upfront (strictly branch-scoped) to block edits to archived (Promoted = 3 / Graduated = 5) records
       // and prevent student quota bypass when restoring soft-deleted (status = 4) records
-      const [existingStatusRows] = await pool.query(
-        'SELECT status FROM student_master WHERE id = ? AND school_id = ? LIMIT 1',
-        [studentId, schoolId]
-      );
-      const currentRecordStatus = existingStatusRows.length > 0 ? Number(existingStatusRows[0].status) : null;
+      let preCheckSql = 'SELECT status, branch_id FROM student_master WHERE id = ? AND school_id = ?';
+      const preCheckParams = [studentId, schoolId];
+      if (filterBranchId) {
+        preCheckSql += ' AND branch_id = ?';
+        preCheckParams.push(filterBranchId);
+      }
+      preCheckSql += ' LIMIT 1';
+      const [existingStatusRows] = await pool.query(preCheckSql, preCheckParams);
+      if (!existingStatusRows || existingStatusRows.length === 0) {
+        return ApiResponse.error(res, 'Student record not found.', null, 404);
+      }
+
+      const currentRecordStatus = Number(existingStatusRows[0].status);
+      const effectiveBranchId =
+        targetBranchId ||
+        DataScope.parseBranchId(existingStatusRows[0].branch_id) ||
+        filterBranchId ||
+        null;
+
       if (currentRecordStatus === 3 || currentRecordStatus === 5) {
         const statusLabel = currentRecordStatus === 5 ? 'Graduated' : 'Promoted';
         return ApiResponse.error(
@@ -444,7 +458,7 @@ class AdminStudentController {
           return ApiResponse.error(res, admDateCheck.error, null, 400);
         }
         effectiveAdmissionDate = admDateCheck.value;
-        req.body.admission_date = effectiveAdmissionDate;
+        cleanBody.admission_date = effectiveAdmissionDate;
       }
 
       // Validate Date of Birth if provided
@@ -458,7 +472,7 @@ class AdminStudentController {
         if (!dobCheck.valid) {
           return ApiResponse.error(res, dobCheck.error, null, 400);
         }
-        req.body.date_of_birth = dobCheck.value;
+        cleanBody.date_of_birth = dobCheck.value;
       }
 
       // Validate Roll Number format and duplicate check if provided
@@ -467,15 +481,15 @@ class AdminStudentController {
         if (!rollCheck.valid) {
           return ApiResponse.error(res, rollCheck.error, null, 400);
         }
-        req.body.roll_number = rollCheck.value;
+        cleanBody.roll_number = rollCheck.value;
 
         const existingRoll = await StudentModel.checkDuplicateRollNumber(schoolId, {
           rollNumber: rollCheck.value,
           classId: class_id,
-          sectionId: section_id || req.body.section_student,
+          sectionId: section_id || cleanBody.section_student,
           academicYear: academic_year,
           excludeStudentId: studentId,
-          branchId,
+          branchId: effectiveBranchId,
         });
         if (existingRoll) {
           return ApiResponse.error(
@@ -488,7 +502,7 @@ class AdminStudentController {
       }
 
       // Prevent student quota bypass via restoring a soft-deleted student (status: 4 -> 1 or 2)
-      if (req.body.status !== undefined && [1, 2].includes(Number(req.body.status)) && currentRecordStatus === 4) {
+      if (cleanBody.status !== undefined && [1, 2].includes(Number(cleanBody.status)) && currentRecordStatus === 4) {
         const quotaCheck = await SubscriptionModel.checkQuota(schoolId, 'students');
         if (!quotaCheck.allowed) {
           return ApiResponse.error(
@@ -505,7 +519,7 @@ class AdminStudentController {
 
       // Check duplicate admission number within school + branch scope (excluding current student)
       if (admission_number && String(admission_number).trim()) {
-        const existingAdm = await StudentModel.checkDuplicateAdmissionNumber(schoolId, admission_number, studentId, branchId);
+        const existingAdm = await StudentModel.checkDuplicateAdmissionNumber(schoolId, admission_number, studentId, effectiveBranchId);
         if (existingAdm) {
           return ApiResponse.error(res, 'A student with this admission number already exists.', null, 400);
         }
@@ -513,27 +527,30 @@ class AdminStudentController {
 
       // Normalize and check duplicate email within branch scope (excluding current student, only if email is provided)
       const cleanStudentEmail = email_address && String(email_address).trim() ? String(email_address).trim() : null;
-      req.body.email_address = cleanStudentEmail;
+      cleanBody.email_address = cleanStudentEmail;
       if (cleanStudentEmail) {
-        const existingStudent = await StudentModel.checkDuplicateEmail(schoolId, cleanStudentEmail, studentId, branchId);
+        const existingStudent = await StudentModel.checkDuplicateEmail(schoolId, cleanStudentEmail, studentId, effectiveBranchId);
         if (existingStudent) {
           return ApiResponse.error(res, 'A student with this email address already exists.', null, 400);
         }
       }
 
-      const docError = AdminStudentController.validateStudentDocuments(req.body.documents);
+      const docError = AdminStudentController.validateStudentDocuments(cleanBody.documents);
       if (docError) {
         return ApiResponse.error(res, docError, null, 400);
       }
 
-      if (branchId) {
-        req.body.branch_id = branchId;
-      }
+      const updatePayload = {
+        ...cleanBody,
+        ...(targetBranchId !== undefined ? { branch_id: targetBranchId } : {}),
+      };
 
-      const updated = await StudentModel.update(studentId, schoolId, req.body, branchId);
+      const updated = await StudentModel.update(studentId, schoolId, updatePayload, filterBranchId, {
+        isSuperAdmin: scope.isSuperAdmin,
+      });
 
       if (!updated) {
-        return ApiResponse.error(res, 'Student record update failed or not found.', null, 400);
+        return ApiResponse.error(res, 'Student record update failed or not found.', null, 404);
       }
 
       return ApiResponse.success(res, 'Student updated successfully.');
@@ -555,9 +572,10 @@ class AdminStudentController {
 
   static async deleteStudent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const studentId = req.params.id;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const branchId = scope.branchId;
 
       const deleted = await StudentModel.delete(studentId, schoolId, branchId);
 
@@ -571,7 +589,7 @@ class AdminStudentController {
     }
   }
 
-  static async _notifyParentsOnActivityAdded(schoolId, branchId, entries = []) {
+  static async _notifyParentsOnActivityAdded(schoolId, branchId = null, entries = []) {
     try {
       if (!Array.isArray(entries) || entries.length === 0) {
         return { pushSent: false, notifiedParentsCount: 0 };
@@ -586,9 +604,10 @@ class AdminStudentController {
         return { pushSent: false, notifiedParentsCount: 0 };
       }
 
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+
       // Resolve active students and their active linked parents
-      const [rows] = await pool.query(
-        `
+      let notifySql = `
         SELECT 
           s.id AS student_id,
           s.first_name,
@@ -600,9 +619,14 @@ class AdminStudentController {
         FROM student_master s
         LEFT JOIN student_to_parent sp ON sp.student_id = s.id AND sp.school_id = s.school_id AND sp.status = 1
         WHERE s.school_id = ? AND s.status = 1 AND s.id IN (${studentIds.map(() => '?').join(',')})
-        `,
-        [schoolId, ...studentIds]
-      );
+      `;
+      const notifyParams = [schoolId, ...studentIds];
+      if (cleanBranchId) {
+        notifySql += ` AND s.branch_id = ?`;
+        notifyParams.push(cleanBranchId);
+      }
+
+      const [rows] = await pool.query(notifySql, notifyParams);
 
       if (!rows || rows.length === 0) {
         return { pushSent: false, notifiedParentsCount: 0 };
@@ -764,10 +788,11 @@ class AdminStudentController {
 
   static async addActivity(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const studentId = req.params.id;
       const { activities, notify_parents = true } = req.body;
-      const branchId = req.branchId || req.body?.branch_id || req.body?.branchId || null;
+      const branchId = scope.branchId;
 
       if (!activities || !Array.isArray(activities) || activities.length === 0) {
         return ApiResponse.error(res, 'At least one activity with date and description is required.', null, 400);
@@ -794,8 +819,9 @@ class AdminStudentController {
 
   static async getActivitiesList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const {
         classId = '',
         class_id = '',
@@ -839,8 +865,9 @@ class AdminStudentController {
 
   static async bulkAddActivities(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.body?.branch_id || req.body?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { entries, studentIds, date, activity_description, notify_parents = true } = req.body;
 
       let normalizedEntries = [];
@@ -890,9 +917,10 @@ class AdminStudentController {
 
   static async updateActivity(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const activityId = req.params.activityId;
-      const branchId = req.branchId || req.body?.branch_id || req.query?.branch_id || null;
+      const branchId = scope.branchId;
       const { date, activity_description } = req.body;
 
       if (!date || !activity_description || !String(activity_description).trim()) {
@@ -917,9 +945,10 @@ class AdminStudentController {
 
   static async deleteActivity(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const activityId = req.params.activityId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const branchId = scope.branchId;
 
       const deleted = await StudentModel.deleteActivity(activityId, schoolId, branchId);
       if (!deleted) {
@@ -934,9 +963,10 @@ class AdminStudentController {
 
   static async promoteStudents(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const promotedBy = req.user?.userId || req.user?.id || null;
-      const branchId = req.branchId || req.body?.branch_id || req.body?.branchId || null;
+      const branchId = scope.branchId;
       const {
         from_academic_year,
         to_academic_year,
@@ -1001,8 +1031,9 @@ class AdminStudentController {
 
   static async getPromotionTargetStatus(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query?.branch_id || req.query?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const toAcademicYear =
         req.query?.toAcademicYear || req.query?.to_academic_year || req.query?.academicYear || '';
       const toClassId = req.query?.toClassId || req.query?.to_class_id || req.query?.classId || '';
@@ -1031,8 +1062,9 @@ class AdminStudentController {
 
   static async getPromotionHistory(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query?.branch_id || req.query?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const branchId = scope.branchId;
       const { fromAcademicYear = '', toAcademicYear = '', classId = '' } = req.query;
 
       const history = await StudentModel.getPromotionHistory(schoolId, {

@@ -1,16 +1,23 @@
 const PermissionModel = require('../models/permission.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminPermissionController {
+  static isSchoolSuperAdmin(req) {
+    const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
+    return req.isSuperAdmin === true || adminType === 1;
+  }
+
   // ==========================================
   // 1. ROLES
   // ==========================================
 
   static async getAllRoles(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const roles = await PermissionModel.getAllRoles(schoolId, branchId);
+      const scope = DataScope.getDataScope(req);
+      // Roles & Permissions are school-wide; keep user_count school-wide for Super Admin regardless of active navbar branch
+      const roleBranchScope = scope.isSuperAdmin ? null : scope.branchId;
+      const roles = await PermissionModel.getAllRoles(scope.schoolId, roleBranchScope);
       return ApiResponse.success(res, 'Roles fetched successfully.', { roles });
     } catch (error) {
       next(error);
@@ -19,10 +26,9 @@ class AdminPermissionController {
 
   static async getRolePermissions(req, res, next) {
     try {
+      const scope = DataScope.getDataScope(req);
       const { roleId } = req.params;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const isSuperAdmin = Boolean(req.user?.isSuperAdmin) || adminType === 1 || req.user?.roleName === 'Super Admin';
-      const schoolId = isSuperAdmin ? null : req.user?.schoolId;
+      const schoolId = scope.schoolId;
 
       const role = await PermissionModel.getRoleById(roleId, schoolId);
       if (!role) {
@@ -141,21 +147,25 @@ class AdminPermissionController {
 
   static async saveRoleAndPermissions(req, res, next) {
     try {
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const isSuperAdmin = Boolean(req.user?.isSuperAdmin) || adminType === 1 || req.user?.roleName === 'Super Admin';
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
 
-      if (!isSuperAdmin && !schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      if (!AdminPermissionController.isSchoolSuperAdmin(req)) {
+        return ApiResponse.error(
+          res,
+          'Access denied. Only School Super Admin can create or modify roles and permissions.',
+          null,
+          403
+        );
       }
 
-      const { roleId, role_name, permissions } = req.body;
+      const { roleId, role_name, permissions } = req.body || {};
 
-      if (!role_name || !role_name.trim()) {
+      if (!role_name || !String(role_name).trim()) {
         return ApiResponse.error(res, 'Role name is required.', null, 400);
       }
 
-      const trimmedName = role_name.trim();
+      const trimmedName = String(role_name).trim();
 
       // Guard 1: Prevent creating or renaming a role to 'Super Admin'
       if (trimmedName.toLowerCase() === 'super admin') {
@@ -170,9 +180,12 @@ class AdminPermissionController {
       let activeRoleId = roleId;
 
       if (activeRoleId) {
-        // Guard 2: Prevent modifying existing Super Admin role
-        const targetRole = await PermissionModel.getRoleById(activeRoleId);
-        if (targetRole && targetRole.is_system_role) {
+        // Guard 2: Verify role belongs to this school and is not a system role
+        const targetRole = await PermissionModel.getRoleById(activeRoleId, schoolId);
+        if (!targetRole) {
+          return ApiResponse.error(res, 'Role not found.', null, 404);
+        }
+        if (targetRole.is_system_role) {
           return ApiResponse.error(
             res,
             'The Super Admin role is protected and its permissions cannot be modified.',
@@ -180,20 +193,26 @@ class AdminPermissionController {
             403
           );
         }
+        if (Number(targetRole.school_id) !== Number(schoolId)) {
+          return ApiResponse.error(res, 'Role not found.', null, 404);
+        }
 
-        // Update existing role
-        await PermissionModel.updateRole(activeRoleId, { roleName: trimmedName }, isSuperAdmin ? null : schoolId);
+        // Update existing role strictly scoped to schoolId
+        const updated = await PermissionModel.updateRole(activeRoleId, { roleName: trimmedName }, schoolId);
+        if (!updated) {
+          return ApiResponse.error(res, 'Role not found or could not be updated.', null, 404);
+        }
       } else {
-        // Create new role
+        // Create new role strictly scoped to schoolId
         activeRoleId = await PermissionModel.insertRole({
-          schoolId: schoolId || null,
+          schoolId,
           roleName: trimmedName,
         });
       }
 
-      // Save permissions list
+      // Save permissions list strictly scoped to schoolId
       if (Array.isArray(permissions)) {
-        await PermissionModel.saveRolePermissions(activeRoleId, permissions);
+        await PermissionModel.saveRolePermissions(activeRoleId, permissions, schoolId);
       }
 
       return ApiResponse.success(res, 'Role and permissions saved successfully.', {
@@ -210,13 +229,20 @@ class AdminPermissionController {
 
   static async deleteRole(req, res, next) {
     try {
-      const { roleId } = req.params;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const isSuperAdmin = Boolean(req.user?.isSuperAdmin) || adminType === 1 || req.user?.roleName === 'Super Admin';
-      const schoolId = req.user?.schoolId || req.user?.school_id || null;
-      const lookupSchoolId = isSuperAdmin ? null : schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
 
-      const role = await PermissionModel.getRoleById(roleId, lookupSchoolId);
+      if (!AdminPermissionController.isSchoolSuperAdmin(req)) {
+        return ApiResponse.error(
+          res,
+          'Access denied. Only School Super Admin can delete roles.',
+          null,
+          403
+        );
+      }
+
+      const { roleId } = req.params;
+      const role = await PermissionModel.getRoleById(roleId, schoolId);
 
       if (!role) {
         return ApiResponse.error(res, 'Role not found.', null, 404);
@@ -232,8 +258,15 @@ class AdminPermissionController {
         );
       }
 
-      const targetSchoolId = schoolId || role.school_id;
-      await PermissionModel.deleteRole(roleId, targetSchoolId);
+      if (Number(role.school_id) !== Number(schoolId)) {
+        return ApiResponse.error(res, 'Role not found.', null, 404);
+      }
+
+      const deleted = await PermissionModel.deleteRole(roleId, schoolId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Role not found or already deleted.', null, 404);
+      }
+
       return ApiResponse.success(res, 'Role soft-deleted successfully.');
     } catch (error) {
       next(error);
@@ -248,12 +281,7 @@ class AdminPermissionController {
     try {
       const roleId = req.user.roleId;
       const roleName = req.user.roleName || req.user.userType || '';
-      const adminType = Number(req.user.adminType ?? req.user.admin_type);
-
-      const isSuperAdmin =
-        Boolean(req.user.isSuperAdmin) ||
-        adminType === 1 ||
-        roleName === 'Super Admin';
+      const isSuperAdmin = AdminPermissionController.isSchoolSuperAdmin(req);
 
       if (isSuperAdmin) {
         return ApiResponse.success(res, 'Super Admin permissions.', {

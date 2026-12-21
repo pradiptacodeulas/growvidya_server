@@ -487,11 +487,12 @@ class InventoryStockModel {
   /**
    * Post Opening Stock (supports standard items, batch-tracked items, and serialized fixed assets)
    */
-  static async postOpeningStock(schoolId, actorUserId, payload) {
+  static async postOpeningStock(schoolId, actorUserId, payload, scopedBranchId = null) {
     const storeId = Number(payload.store_id);
     const itemId = Number(payload.item_id);
     const qty = parseFloat(payload.quantity) || 0;
     const unitCost = Math.max(0, parseFloat(payload.unit_cost) || 0);
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
 
     if (!storeId || !itemId || qty <= 0) {
       const err = new Error('Store, item, and a positive quantity are required to post opening stock.');
@@ -503,23 +504,28 @@ class InventoryStockModel {
     try {
       await conn.beginTransaction();
 
-      const [storeRows] = await conn.query(
-        `SELECT id, branch_id, store_code FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-        [storeId, schoolId]
-      );
+      let storeSql = `SELECT id, branch_id, store_code FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1`;
+      const storeParams = [storeId, schoolId];
+      if (parsedScopedBranchId) {
+        storeSql += ` AND branch_id = ?`;
+        storeParams.push(parsedScopedBranchId);
+      }
+      storeSql += ` LIMIT 1`;
+
+      const [storeRows] = await conn.query(storeSql, storeParams);
       if (storeRows.length === 0) {
-        const err = new Error('Selected store is invalid or inactive.');
-        err.statusCode = 400;
+        const err = new Error('Selected store is invalid, inactive, or does not belong to your campus branch.');
+        err.statusCode = parsedScopedBranchId ? 403 : 400;
         throw err;
       }
       const store = storeRows[0];
 
       const [itemRows] = await conn.query(
-        `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-        [itemId, schoolId]
+        `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status = 1 AND branch_id = ? LIMIT 1`,
+        [itemId, schoolId, store.branch_id]
       );
       if (itemRows.length === 0) {
-        const err = new Error('Selected catalog item is invalid or inactive.');
+        const err = new Error('Selected catalog item is invalid, inactive, or not accessible for this campus branch.');
         err.statusCode = 400;
         throw err;
       }

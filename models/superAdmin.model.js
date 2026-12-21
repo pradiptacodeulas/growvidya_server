@@ -3,6 +3,7 @@ const SubscriptionModel = require('./subscription.model');
 const FileStorageLedgerModel = require('./fileStorageLedger.model');
 const InventoryAuditReportModel = require('./inventoryAuditReport.model');
 const LibraryFineAuditReportModel = require('./libraryFineAuditReport.model');
+const DataScope = require('../utils/dataScope.util');
 
 class SuperAdminModel {
   /**
@@ -32,7 +33,7 @@ class SuperAdminModel {
    */
   static async getOrganizationStats(schoolId, branchId = null) {
     const parsedSchoolId = Number(schoolId);
-    const parsedBranchId = branchId ? Number(branchId) : null;
+    const parsedBranchId = DataScope.parseBranchId(branchId);
 
     if (!parsedSchoolId) {
       throw new Error('Valid schoolId is required.');
@@ -63,7 +64,7 @@ class SuperAdminModel {
     let selectedBranchInfo = null;
     if (parsedBranchId) {
       const [selBranchRows] = await pool.query(
-        `SELECT id, branch_name, branch_code, is_main_branch FROM branch_master WHERE id = ? AND school_id = ? LIMIT 1`,
+        `SELECT id, branch_name, branch_code, is_main_branch FROM branch_master WHERE id = ? AND school_id = ? AND status IN (1, 2) LIMIT 1`,
         [parsedBranchId, parsedSchoolId]
       );
       selectedBranchInfo = selBranchRows[0] || null;
@@ -410,7 +411,7 @@ class SuperAdminModel {
         isTrial: Boolean(subscription?.isTrial),
         isExpired: Boolean(subscription?.isExpired),
         allowedStudents,
-        usedStudents: totalStudents,
+        usedStudents: schoolWideStudents,
         allowedBranches,
         usedBranches: activeBranches,
       },
@@ -453,7 +454,7 @@ class SuperAdminModel {
         u.picture AS head_picture,
         r.role_name AS head_role
       FROM branch_master b
-      LEFT JOIN user_master u ON b.head_user_id = u.id
+      LEFT JOIN user_master u ON b.head_user_id = u.id AND u.school_id = b.school_id AND u.status != 4
       LEFT JOIN role_master r ON u.role = r.id
       WHERE b.school_id = ? AND b.status IN (1, 2)
       ORDER BY b.is_main_branch DESC, b.branch_name ASC`,
@@ -685,7 +686,7 @@ class SuperAdminModel {
       LEFT JOIN countries co ON b.country_id = co.id
       LEFT JOIN states s ON b.state_id = s.id_state
       LEFT JOIN cities ct ON b.city_id = ct.id
-      LEFT JOIN user_master u ON b.head_user_id = u.id
+      LEFT JOIN user_master u ON b.head_user_id = u.id AND u.school_id = b.school_id AND u.status != 4
       LEFT JOIN role_master r ON u.role = r.id
       WHERE b.id = ? AND b.school_id = ? AND b.status IN (1, 2)
       LIMIT 1`,
@@ -772,11 +773,11 @@ class SuperAdminModel {
       `SELECT fp.id, fp.txn_no, fp.receipt_no, fp.amount_paid, fp.payment_date, fp.payment_method,
               sm.first_name, sm.last_name, cm.class_name
        FROM fee_payments fp
-       JOIN student_master sm ON fp.student_id = sm.id
+       JOIN student_master sm ON fp.student_id = sm.id AND sm.school_id = fp.school_id
        LEFT JOIN class_master cm ON sm.class = cm.id
-       WHERE fp.school_id = ? AND (fp.branch_id = ? OR sm.branch_id = ?)
+       WHERE fp.school_id = ? AND COALESCE(fp.branch_id, sm.branch_id) = ?
        ORDER BY fp.id DESC LIMIT 5`,
-      [parsedSchoolId, parsedBranchId, parsedBranchId]
+      [parsedSchoolId, parsedBranchId]
     );
 
     // 4. Storage for this branch

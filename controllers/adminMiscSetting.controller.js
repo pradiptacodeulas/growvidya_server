@@ -1,12 +1,13 @@
 const MiscSettingModel = require('../models/miscSetting.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminMiscSettingController {
   // ==================== RELIGION ====================
 
   static async getReligions(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search = '', page = 1, limit = 10 } = req.query;
       const offset = (Number(page) - 1) * Number(limit);
 
@@ -14,6 +15,7 @@ class AdminMiscSettingController {
         search,
         limit: Number(limit),
         offset,
+        branchId,
       });
 
       return ApiResponse.success(res, 'Religions fetched successfully.', {
@@ -32,8 +34,12 @@ class AdminMiscSettingController {
 
   static async createReligion(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
       const { religion, sort_order = 1, status = 1 } = req.body;
 
       if (!religion || !String(religion).trim()) {
@@ -55,20 +61,23 @@ class AdminMiscSettingController {
 
   static async updateReligion(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { religion, sort_order, status } = req.body;
 
-      const existing = await MiscSettingModel.getReligionById(id, schoolId);
+      const existing = await MiscSettingModel.getReligionById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Religion not found.', 404);
       }
 
-      await MiscSettingModel.updateReligion(id, schoolId, {
+      const updated = await MiscSettingModel.updateReligion(id, schoolId, {
         religion: religion !== undefined ? String(religion).trim() : undefined,
         sort_order,
         status,
-      });
+      }, branchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Religion not found.', 404);
+      }
 
       return ApiResponse.success(res, 'Religion updated successfully.');
     } catch (error) {
@@ -78,15 +87,18 @@ class AdminMiscSettingController {
 
   static async deleteReligion(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      const existing = await MiscSettingModel.getReligionById(id, schoolId);
+      const existing = await MiscSettingModel.getReligionById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Religion not found.', 404);
       }
 
-      await MiscSettingModel.deleteReligion(id, schoolId);
+      const deleted = await MiscSettingModel.deleteReligion(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Religion not found.', 404);
+      }
       return ApiResponse.success(res, 'Religion deleted successfully.');
     } catch (error) {
       next(error);
@@ -97,7 +109,7 @@ class AdminMiscSettingController {
 
   static async getMotherTongues(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search = '', page = 1, limit = 10 } = req.query;
       const offset = (Number(page) - 1) * Number(limit);
 
@@ -105,6 +117,7 @@ class AdminMiscSettingController {
         search,
         limit: Number(limit),
         offset,
+        branchId,
       });
 
       return ApiResponse.success(res, 'Mother tongues fetched successfully.', {
@@ -123,8 +136,12 @@ class AdminMiscSettingController {
 
   static async createMotherTongue(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
       const { mother_tongue, sort_order = 1, status = 1 } = req.body;
 
       if (!mother_tongue || !String(mother_tongue).trim()) {
@@ -146,20 +163,23 @@ class AdminMiscSettingController {
 
   static async updateMotherTongue(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { mother_tongue, sort_order, status } = req.body;
 
-      const existing = await MiscSettingModel.getMotherTongueById(id, schoolId);
+      const existing = await MiscSettingModel.getMotherTongueById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Mother tongue not found.', 404);
       }
 
-      await MiscSettingModel.updateMotherTongue(id, schoolId, {
+      const updated = await MiscSettingModel.updateMotherTongue(id, schoolId, {
         mother_tongue: mother_tongue !== undefined ? String(mother_tongue).trim() : undefined,
         sort_order,
         status,
-      });
+      }, branchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Mother tongue not found.', 404);
+      }
 
       return ApiResponse.success(res, 'Mother tongue updated successfully.');
     } catch (error) {
@@ -169,22 +189,25 @@ class AdminMiscSettingController {
 
   static async deleteMotherTongue(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      const existing = await MiscSettingModel.getMotherTongueById(id, schoolId);
+      const existing = await MiscSettingModel.getMotherTongueById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Mother tongue not found.', 404);
       }
 
-      await MiscSettingModel.deleteMotherTongue(id, schoolId);
+      const deleted = await MiscSettingModel.deleteMotherTongue(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Mother tongue not found.', 404);
+      }
       return ApiResponse.success(res, 'Mother tongue deleted successfully.');
     } catch (error) {
       next(error);
     }
   }
 
-  // ==================== GENDER ====================
+  // ==================== GENDER (Global Read-Only) ====================
 
   static async getGenders(req, res, next) {
     try {
@@ -215,7 +238,7 @@ class AdminMiscSettingController {
 
   static async getCategories(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search = '', page = 1, limit = 10 } = req.query;
       const offset = (Number(page) - 1) * Number(limit);
 
@@ -223,6 +246,7 @@ class AdminMiscSettingController {
         search,
         limit: Number(limit),
         offset,
+        branchId,
       });
 
       return ApiResponse.success(res, 'Categories fetched successfully.', {
@@ -241,8 +265,12 @@ class AdminMiscSettingController {
 
   static async createCategory(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
       const { category, sort_order = 1, status = 1 } = req.body;
 
       if (!category || !String(category).trim()) {
@@ -264,20 +292,23 @@ class AdminMiscSettingController {
 
   static async updateCategory(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const { category, sort_order, status } = req.body;
 
-      const existing = await MiscSettingModel.getCategoryById(id, schoolId);
+      const existing = await MiscSettingModel.getCategoryById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Category not found.', 404);
       }
 
-      await MiscSettingModel.updateCategory(id, schoolId, {
+      const updated = await MiscSettingModel.updateCategory(id, schoolId, {
         category: category !== undefined ? String(category).trim() : undefined,
         sort_order,
         status,
-      });
+      }, branchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Category not found.', 404);
+      }
 
       return ApiResponse.success(res, 'Category updated successfully.');
     } catch (error) {
@@ -287,15 +318,18 @@ class AdminMiscSettingController {
 
   static async deleteCategory(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      const existing = await MiscSettingModel.getCategoryById(id, schoolId);
+      const existing = await MiscSettingModel.getCategoryById(id, schoolId, branchId);
       if (!existing) {
         return ApiResponse.error(res, 'Category not found.', 404);
       }
 
-      await MiscSettingModel.deleteCategory(id, schoolId);
+      const deleted = await MiscSettingModel.deleteCategory(id, schoolId, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Category not found.', 404);
+      }
       return ApiResponse.success(res, 'Category deleted successfully.');
     } catch (error) {
       next(error);

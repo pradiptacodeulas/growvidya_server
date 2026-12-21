@@ -1,20 +1,10 @@
 const HostelModel = require('../models/hostel.model');
-
-const getHostelSchoolId = (req) => {
-  const schoolId = req.user?.schoolId || req.user?.school_id;
-  if (!schoolId) {
-    const err = new Error('School context required. Please log in again.');
-    err.statusCode = 401;
-    throw err;
-  }
-  return Number(schoolId);
-};
+const DataScope = require('../utils/dataScope.util');
 
 // --- Hostel Master Controller ---
 exports.getAllHostels = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const hostels = await HostelModel.getAllHostels(schoolId, branchId);
     return res.status(200).json({
       success: true,
@@ -28,8 +18,7 @@ exports.getAllHostels = async (req, res) => {
 
 exports.getHostelById = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const hostel = await HostelModel.getHostelById(id, schoolId, branchId);
     if (!hostel) {
@@ -44,8 +33,10 @@ exports.getHostelById = async (req, res) => {
 
 exports.createHostel = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.body?.branch_id || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+    const branchId = await scope.resolveBranchForCreate(scope.isSuperAdmin ? rawBodyBranch : null);
     const { hostel_name, hostel_fee, sort_order, status } = req.body;
 
     if (!hostel_name || !hostel_name.trim()) {
@@ -74,8 +65,9 @@ exports.createHostel = async (req, res) => {
 
 exports.updateHostel = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.body?.branch_id || req.query?.branch_id || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
     const { hostel_name, hostel_fee, sort_order, status } = req.body;
 
@@ -83,13 +75,26 @@ exports.updateHostel = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Hostel name is required' });
     }
 
-    await HostelModel.updateHostel(id, schoolId, {
+    let targetBranchId = undefined;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      const parsed = DataScope.parseBranchId(rawBodyBranch);
+      if (parsed) {
+        targetBranchId = await scope.resolveBranchForCreate(parsed);
+      }
+    }
+
+    const updated = await HostelModel.updateHostel(id, schoolId, {
       hostel_name: hostel_name.trim(),
       hostel_fee: hostel_fee || 0,
       sort_order: sort_order || 0,
       status: status !== undefined ? status : 1,
-      branch_id: branchId,
-    }, branchId);
+      branch_id: targetBranchId,
+    }, callerBranchId);
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Hostel not found' });
+    }
 
     return res.status(200).json({
       success: true,
@@ -103,10 +108,12 @@ exports.updateHostel = async (req, res) => {
 
 exports.deleteHostel = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
-    await HostelModel.deleteHostel(id, schoolId, branchId);
+    const deleted = await HostelModel.deleteHostel(id, schoolId, branchId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'Hostel not found' });
+    }
     return res.status(200).json({
       success: true,
       message: 'Hostel deleted successfully',
@@ -120,8 +127,7 @@ exports.deleteHostel = async (req, res) => {
 // --- Hostel Rooms Controller ---
 exports.getAllHostelRooms = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const rooms = await HostelModel.getAllHostelRooms(schoolId, branchId);
     return res.status(200).json({
       success: true,
@@ -135,8 +141,7 @@ exports.getAllHostelRooms = async (req, res) => {
 
 exports.getHostelRoomById = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
     const room = await HostelModel.getHostelRoomById(id, schoolId, branchId);
     if (!room) {
@@ -151,8 +156,16 @@ exports.getHostelRoomById = async (req, res) => {
 
 exports.createHostelRoom = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.body?.branch_id || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    let branchId;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      const parsed = DataScope.parseBranchId(rawBodyBranch);
+      branchId = parsed ? await scope.resolveBranchForCreate(parsed) : scope.branchId;
+    } else {
+      branchId = await scope.resolveBranchForCreate();
+    }
     const { hostel_id, room_number, sort_order, status } = req.body;
 
     if (!hostel_id) {
@@ -184,8 +197,9 @@ exports.createHostelRoom = async (req, res) => {
 
 exports.updateHostelRoom = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.body?.branch_id || req.query?.branch_id || null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
     const { id } = req.params;
     const { hostel_id, room_number, sort_order, status } = req.body;
 
@@ -196,13 +210,26 @@ exports.updateHostelRoom = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Room number is required' });
     }
 
-    await HostelModel.updateHostelRoom(id, schoolId, {
+    let targetBranchId = undefined;
+    if (scope.isSuperAdmin) {
+      const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+      const parsed = DataScope.parseBranchId(rawBodyBranch);
+      if (parsed) {
+        targetBranchId = await scope.resolveBranchForCreate(parsed);
+      }
+    }
+
+    const updated = await HostelModel.updateHostelRoom(id, schoolId, {
       hostel_id,
       room_number: room_number.trim(),
       sort_order: sort_order || 0,
       status: status !== undefined ? status : 1,
-      branch_id: branchId,
-    }, branchId);
+      branch_id: targetBranchId,
+    }, callerBranchId);
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Hostel room not found' });
+    }
 
     return res.status(200).json({
       success: true,
@@ -216,10 +243,12 @@ exports.updateHostelRoom = async (req, res) => {
 
 exports.deleteHostelRoom = async (req, res) => {
   try {
-    const schoolId = getHostelSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const { schoolId, branchId } = DataScope.getDataScope(req);
     const { id } = req.params;
-    await HostelModel.deleteHostelRoom(id, schoolId, branchId);
+    const deleted = await HostelModel.deleteHostelRoom(id, schoolId, branchId);
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'Hostel room not found' });
+    }
     return res.status(200).json({
       success: true,
       message: 'Hostel room deleted successfully',

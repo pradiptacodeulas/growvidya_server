@@ -23,14 +23,17 @@ class NoticeSchedulerJob {
     try {
       const nowStr = nowInTz(DEFAULT_TZ).dateTimeStr;
 
-      // Find all scheduled notices whose publish_on has arrived
+      // Find all scheduled notices for active schools & active (or All-Campuses NULL) branches whose publish_on has arrived
       const [dueRows] = await pool.query(
-        `SELECT id, school_id
-         FROM notice
-         WHERE status = 3
-           AND publish_on IS NOT NULL
-           AND publish_on <= ?
-         ORDER BY publish_on ASC, id ASC
+        `SELECT n.id, n.school_id
+         FROM notice n
+         INNER JOIN school_master sm ON sm.id = n.school_id AND sm.status = 1
+         LEFT JOIN branch_master bm ON bm.id = n.branch_id AND bm.school_id = n.school_id
+         WHERE n.status = 3
+           AND n.publish_on IS NOT NULL
+           AND n.publish_on <= ?
+           AND (n.branch_id IS NULL OR bm.status = 1)
+         ORDER BY n.publish_on ASC, n.id ASC
          LIMIT 50`,
         [nowStr]
       );
@@ -43,10 +46,10 @@ class NoticeSchedulerJob {
       const { dispatchNoticeNotifications } = require('../controllers/adminAnnouncement.controller');
 
       for (const row of dueRows) {
-        // Atomic claim: only ONE worker / tick can transition status 3 -> 1
+        // Atomic claim: only ONE worker / tick can transition status 3 -> 1 (tenant-scoped)
         const [claimResult] = await pool.query(
-          `UPDATE notice SET status = 1 WHERE id = ? AND status = 3`,
-          [row.id]
+          `UPDATE notice SET status = 1 WHERE id = ? AND school_id = ? AND status = 3`,
+          [row.id, row.school_id]
         );
         if (!claimResult || claimResult.affectedRows !== 1) {
           continue;

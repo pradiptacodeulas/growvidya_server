@@ -2,6 +2,7 @@ const SupportTicketModel = require('../models/supportTicket.model');
 const PushNotificationService = require('../services/pushNotification.service');
 const { pool } = require('../config/db.config');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class SupportTicketController {
   // =========================================================================
@@ -56,14 +57,11 @@ class SupportTicketController {
    */
   static async getSchoolTickets(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context is required.', null, 400);
-      }
-
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const { search = '', status = '', priority = '', category = '', page, limit } = req.query;
-      // Use server-verified req.branchId from authMiddleware so non-SuperAdmins cannot spoof branches
-      const branchId = req.branchId ?? req.user?.branchId ?? null;
+      // Super Admin sees institutional support tickets across all branches regardless of active navbar branch
+      const branchId = scope.isSuperAdmin ? null : scope.branchId;
 
       const { tickets, pagination, counts } = await SupportTicketModel.getSchoolTickets({
         school_id: schoolId,
@@ -100,7 +98,8 @@ class SupportTicketController {
    */
   static async createSchoolTicket(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const adminId = req.user?.id || req.user?.userId;
       if (!schoolId || !adminId) {
         return ApiResponse.error(res, 'School admin authentication required.', null, 401);
@@ -117,11 +116,10 @@ class SupportTicketController {
       }
 
       const senderName = await SupportTicketController.resolveSchoolAdminName(req.user);
-      const branchId =
-        req.body?.branch_id ||
-        (req.headers['x-branch-id'] && req.headers['x-branch-id'] !== 'all' ? req.headers['x-branch-id'] : null) ||
-        req.user?.branchId ||
-        null;
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : undefined;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
 
       let attachmentUrl = null;
       let attachmentName = null;
@@ -132,7 +130,7 @@ class SupportTicketController {
 
       const ticket = await SupportTicketModel.createTicket({
         school_id: schoolId,
-        branch_id: branchId && branchId !== 'all' ? Number(branchId) : null,
+        branch_id: branchId,
         created_by_admin_id: adminId,
         sender_name: senderName,
         subject: String(subject).trim(),
@@ -175,13 +173,15 @@ class SupportTicketController {
    */
   static async getSchoolTicketById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const ticketId = parseInt(req.params.id, 10);
       if (!schoolId || !ticketId) {
         return ApiResponse.error(res, 'Valid ticket ID is required.', null, 400);
       }
 
-      const ticket = await SupportTicketModel.getTicketByIdForSchool(ticketId, schoolId);
+      const ticketBranchScope = scope.isSuperAdmin ? null : scope.branchId;
+      const ticket = await SupportTicketModel.getTicketByIdForSchool(ticketId, schoolId, ticketBranchScope);
       if (!ticket) {
         return ApiResponse.error(res, 'Support ticket not found.', null, 404);
       }
@@ -197,7 +197,8 @@ class SupportTicketController {
    */
   static async addSchoolReply(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const adminId = req.user?.id || req.user?.userId;
       const ticketId = parseInt(req.params.id, 10);
 
@@ -210,7 +211,8 @@ class SupportTicketController {
         return ApiResponse.error(res, 'Please enter a reply message or attach a file.', null, 400);
       }
 
-      const existing = await SupportTicketModel.getTicketByIdForSchool(ticketId, schoolId);
+      const ticketBranchScope = scope.isSuperAdmin ? null : scope.branchId;
+      const existing = await SupportTicketModel.getTicketByIdForSchool(ticketId, schoolId, ticketBranchScope);
       if (!existing) {
         return ApiResponse.error(res, 'Support ticket not found.', null, 404);
       }
@@ -232,6 +234,7 @@ class SupportTicketController {
       const updatedTicket = await SupportTicketModel.addSchoolReply({
         ticket_id: ticketId,
         school_id: schoolId,
+        branch_id: ticketBranchScope,
         sender_id: adminId,
         sender_name: senderName,
         message: cleanMsg,
@@ -275,14 +278,15 @@ class SupportTicketController {
    */
   static async updateSchoolTicketStatus(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const ticketId = parseInt(req.params.id, 10);
       if (!schoolId || !ticketId) {
         return ApiResponse.error(res, 'Valid ticket ID is required.', null, 400);
       }
 
       const status = req.body?.status === 'open' ? 'open' : 'closed';
-      const updatedTicket = await SupportTicketModel.updateStatusBySchool(ticketId, schoolId, status);
+      const updatedTicket = await SupportTicketModel.updateStatusBySchool(ticketId, schoolId, status, scope.branchId);
       if (!updatedTicket) {
         return ApiResponse.error(res, 'Support ticket not found.', null, 404);
       }

@@ -420,7 +420,7 @@ const validateLibrarianIdsForSchool = async (conn, schoolId, branchId, roleType,
   const params = [Number(schoolId)];
   let branchSql = '';
   if (branchId) {
-    branchSql = ' AND (branch_id = ? OR branch_id IS NULL)';
+    branchSql = ' AND branch_id = ?';
     params.push(Number(branchId));
   }
   params.push(ids);
@@ -452,7 +452,7 @@ class LibraryCatalogModel {
     const params = [Number(schoolId)];
     let branchSql = '';
     if (branchId) {
-      branchSql = ' AND (t.branch_id = ? OR t.branch_id IS NULL)';
+      branchSql = ' AND t.branch_id = ?';
       params.push(Number(branchId));
     }
 
@@ -2296,10 +2296,16 @@ class LibraryCatalogModel {
     }
   }
 
-  static async getTags(schoolId) {
+  static async getTags(schoolId, branchId = null) {
+    const params = [Number(schoolId)];
+    let branchSql = '';
+    if (branchId) {
+      branchSql = ' AND t.branch_id = ?';
+      params.push(Number(branchId));
+    }
     const [rows] = await pool.query(
-      `SELECT t.* FROM lib_tags t WHERE t.school_id = ? AND t.status != 4 ORDER BY t.tag_name ASC`,
-      [Number(schoolId)]
+      `SELECT t.* FROM lib_tags t WHERE t.school_id = ? AND t.status != 4${branchSql} ORDER BY t.tag_name ASC`,
+      params
     );
     return rows;
   }
@@ -2312,16 +2318,17 @@ class LibraryCatalogModel {
     if (tagName.length > 100) {
       throw createBadRequestError('Tag name must be 100 characters or fewer.');
     }
+    const branchId = await requireValidBranchForSchool(pool, schoolId, data.branch_id);
     const [[existing]] = await pool.query(
-      `SELECT id FROM lib_tags WHERE school_id = ? AND LOWER(TRIM(tag_name)) = LOWER(TRIM(?)) AND status != 4 LIMIT 1`,
-      [Number(schoolId), tagName]
+      `SELECT id FROM lib_tags WHERE school_id = ? AND branch_id = ? AND LOWER(TRIM(tag_name)) = LOWER(TRIM(?)) AND status != 4 LIMIT 1`,
+      [Number(schoolId), branchId, tagName]
     );
     if (existing) {
       return Number(existing.id);
     }
     const [result] = await pool.query(
-      `INSERT INTO lib_tags (school_id, tag_name, status) VALUES (?, ?, 1)`,
-      [Number(schoolId), tagName]
+      `INSERT INTO lib_tags (school_id, branch_id, tag_name, status) VALUES (?, ?, ?, 1)`,
+      [Number(schoolId), branchId, tagName]
     );
     return result.insertId;
   }
@@ -2626,6 +2633,14 @@ class LibraryCatalogModel {
       [Number(schoolId), Number(r.id)]
     );
 
+    const effectiveCopyBranchId = branchId ? Number(branchId) : r.branch_id ? Number(r.branch_id) : null;
+    const copyStatsParams = [Number(schoolId), Number(r.id)];
+    let copyStatsBranchSql = '';
+    if (effectiveCopyBranchId) {
+      copyStatsBranchSql = ' AND branch_id = ?';
+      copyStatsParams.push(effectiveCopyBranchId);
+    }
+
     const [[st]] = await pool.query(
       `SELECT COUNT(*) AS total_copies,
               SUM(CASE WHEN status = 1 AND availability_status = 'AVAILABLE' AND is_reference_only = 0 THEN 1 ELSE 0 END) AS available_copies,
@@ -2633,8 +2648,8 @@ class LibraryCatalogModel {
               SUM(CASE WHEN availability_status = 'RESERVED_HOLD' THEN 1 ELSE 0 END) AS reserved_copies,
               SUM(CASE WHEN is_reference_only = 1 THEN 1 ELSE 0 END) AS reference_copies
        FROM lib_book_copies
-       WHERE school_id = ? AND status != 4 AND book_id = ?`,
-      [Number(schoolId), Number(r.id)]
+       WHERE school_id = ? AND status != 4 AND book_id = ?${copyStatsBranchSql}`,
+      copyStatsParams
     );
 
     const bookAuthors = authorRows.map((a) => ({
@@ -2727,7 +2742,7 @@ class LibraryCatalogModel {
           throw createBadRequestError('Selected Class is invalid.');
         }
         const [[validCls]] = await conn.query(
-          `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1 LIMIT 1`,
+          `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1 LIMIT 1`,
           [parsedClassId, Number(schoolId), branchId]
         );
         if (!validCls) {
@@ -2746,7 +2761,7 @@ class LibraryCatalogModel {
           `SELECT sm.id, sm.class_id
            FROM subject_master sm
            LEFT JOIN class_master cm ON sm.class_id = cm.id
-           WHERE sm.id = ? AND sm.school_id = ? AND (COALESCE(sm.branch_id, cm.branch_id) = ? OR COALESCE(sm.branch_id, cm.branch_id) IS NULL) AND sm.status = 1
+           WHERE sm.id = ? AND sm.school_id = ? AND COALESCE(sm.branch_id, cm.branch_id) = ? AND sm.status = 1
            LIMIT 1`,
           [parsedSubId, Number(schoolId), branchId]
         );
@@ -2780,11 +2795,11 @@ class LibraryCatalogModel {
         cleanTagIds = [...new Set(data.tag_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
         if (cleanTagIds.length > 0) {
           const [validTags] = await conn.query(
-            `SELECT id FROM lib_tags WHERE school_id = ? AND status != 4 AND id IN (?)`,
-            [Number(schoolId), cleanTagIds]
+            `SELECT id FROM lib_tags WHERE school_id = ? AND branch_id = ? AND status != 4 AND id IN (?)`,
+            [Number(schoolId), branchId, cleanTagIds]
           );
           if (validTags.length !== cleanTagIds.length) {
-            throw createBadRequestError('One or more selected Tags do not belong to this school.');
+            throw createBadRequestError('One or more selected Tags do not belong to the active branch.');
           }
         }
       }
@@ -2982,7 +2997,7 @@ class LibraryCatalogModel {
             throw createBadRequestError('Selected Class is invalid.');
           }
           const [[validCls]] = await conn.query(
-            `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1 LIMIT 1`,
+            `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1 LIMIT 1`,
             [parsedClassId, Number(schoolId), targetBranchId]
           );
           if (!validCls) {
@@ -2992,7 +3007,7 @@ class LibraryCatalogModel {
         }
       } else if (isBranchChanged && classId) {
         const [[validCls]] = await conn.query(
-          `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND (branch_id = ? OR branch_id IS NULL) AND status = 1 LIMIT 1`,
+          `SELECT id FROM class_master WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1 LIMIT 1`,
           [Number(classId), Number(schoolId), targetBranchId]
         );
         if (!validCls) {
@@ -3013,7 +3028,7 @@ class LibraryCatalogModel {
             `SELECT sm.id, sm.class_id
              FROM subject_master sm
              LEFT JOIN class_master cm ON sm.class_id = cm.id
-             WHERE sm.id = ? AND sm.school_id = ? AND (COALESCE(sm.branch_id, cm.branch_id) = ? OR COALESCE(sm.branch_id, cm.branch_id) IS NULL) AND sm.status = 1
+             WHERE sm.id = ? AND sm.school_id = ? AND COALESCE(sm.branch_id, cm.branch_id) = ? AND sm.status = 1
              LIMIT 1`,
             [parsedSubId, Number(schoolId), targetBranchId]
           );
@@ -3030,7 +3045,7 @@ class LibraryCatalogModel {
           `SELECT sm.id, sm.class_id
            FROM subject_master sm
            LEFT JOIN class_master cm ON sm.class_id = cm.id
-           WHERE sm.id = ? AND sm.school_id = ? AND (COALESCE(sm.branch_id, cm.branch_id) = ? OR COALESCE(sm.branch_id, cm.branch_id) IS NULL) AND sm.status = 1
+           WHERE sm.id = ? AND sm.school_id = ? AND COALESCE(sm.branch_id, cm.branch_id) = ? AND sm.status = 1
            LIMIT 1`,
           [Number(subjectId), Number(schoolId), targetBranchId]
         );
@@ -3085,6 +3100,20 @@ class LibraryCatalogModel {
             throw createBadRequestError('One or more selected Authors do not belong to the active branch.');
           }
         }
+      } else if (isBranchChanged) {
+        const [mismatchedAuthors] = await conn.query(
+          `SELECT ba.author_id
+           FROM lib_book_authors ba
+           INNER JOIN lib_authors a ON ba.author_id = a.id AND a.school_id = ba.school_id
+           WHERE ba.school_id = ? AND ba.book_id = ? AND (a.branch_id IS NULL OR a.branch_id != ?)
+           LIMIT 1`,
+          [Number(schoolId), Number(id), targetBranchId]
+        );
+        if (mismatchedAuthors.length > 0) {
+          throw createBadRequestError(
+            'Existing linked Author(s) do not belong to the target branch. Please update or clear Authors.'
+          );
+        }
       }
 
       let cleanTagIds = null;
@@ -3092,12 +3121,26 @@ class LibraryCatalogModel {
         cleanTagIds = [...new Set(data.tag_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
         if (cleanTagIds.length > 0) {
           const [validTags] = await conn.query(
-            `SELECT id FROM lib_tags WHERE school_id = ? AND status != 4 AND id IN (?)`,
-            [Number(schoolId), cleanTagIds]
+            `SELECT id FROM lib_tags WHERE school_id = ? AND branch_id = ? AND status != 4 AND id IN (?)`,
+            [Number(schoolId), targetBranchId, cleanTagIds]
           );
           if (validTags.length !== cleanTagIds.length) {
-            throw createBadRequestError('One or more selected Tags do not belong to this school.');
+            throw createBadRequestError('One or more selected Tags do not belong to the active branch.');
           }
+        }
+      } else if (isBranchChanged) {
+        const [mismatchedTags] = await conn.query(
+          `SELECT bt.tag_id
+           FROM lib_book_tags bt
+           INNER JOIN lib_tags t ON bt.tag_id = t.id AND t.school_id = bt.school_id
+           WHERE bt.school_id = ? AND bt.book_id = ? AND (t.branch_id IS NULL OR t.branch_id != ?)
+           LIMIT 1`,
+          [Number(schoolId), Number(id), targetBranchId]
+        );
+        if (mismatchedTags.length > 0) {
+          throw createBadRequestError(
+            'Existing linked Tag(s) do not belong to the target branch. Please update or clear Tags.'
+          );
         }
       }
 

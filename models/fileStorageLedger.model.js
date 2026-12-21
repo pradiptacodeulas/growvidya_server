@@ -146,17 +146,27 @@ class FileStorageLedgerModel {
   }
 
   /**
-   * Mark a file record as deleted (status = 4) and return its row so B2 can delete the object
+   * Mark a file record as deleted (status = 4) and return its row so B2 can delete the object.
+   * Supports optional schoolId / branchId tenant constraints for defense-in-depth.
    */
-  static async markDeletedByPath(rawPath) {
+  static async markDeletedByPath(rawPath, options = {}) {
     await FileStorageLedgerModel.initTable();
     const normalizedPath = FileStorageLedgerModel.normalizeFilePath(rawPath);
     if (!normalizedPath) return null;
 
-    const [rows] = await pool.query(
-      `SELECT * FROM file_storage_ledger WHERE file_path = ? AND status = 1 LIMIT 1`,
-      [normalizedPath]
-    );
+    let sql = `SELECT * FROM file_storage_ledger WHERE file_path = ? AND status = 1`;
+    const params = [normalizedPath];
+    if (options?.schoolId && Number(options.schoolId) > 0) {
+      sql += ` AND school_id = ?`;
+      params.push(Number(options.schoolId));
+    }
+    if (options?.branchId && Number(options.branchId) > 0) {
+      sql += ` AND branch_id = ?`;
+      params.push(Number(options.branchId));
+    }
+    sql += ` LIMIT 1`;
+
+    const [rows] = await pool.query(sql, params);
     const existing = rows[0] || null;
 
     if (existing) {
@@ -284,23 +294,34 @@ class FileStorageLedgerModel {
         branch_code: b.branch_code,
         is_main_branch: b.is_main_branch,
         bytes: 0,
+        files_count: 0,
         materials_count: 0,
         documents_count: 0,
       };
     });
 
-    const mainBranchId = (branches.find((b) => Number(b.is_main_branch) === 1) || branches[0])?.id || null;
+    const parsedBranchId = branchId && Number(branchId) > 0 ? Number(branchId) : null;
 
-    const [ledgerRows] = await pool.query(
-      `SELECT fsl.branch_id, fsl.category, COUNT(*) AS file_count, COALESCE(SUM(fsl.size_bytes), 0) AS total_bytes
+    let ledgerSql = `
+       SELECT fsl.branch_id, fsl.category, COUNT(*) AS file_count, COALESCE(SUM(fsl.size_bytes), 0) AS total_bytes
        FROM file_storage_ledger fsl
        LEFT JOIN branch_master bm ON bm.id = fsl.branch_id AND bm.school_id = fsl.school_id
        WHERE fsl.school_id = ?
          AND fsl.status = 1
-         AND (fsl.branch_id IS NULL OR fsl.branch_id = 0 OR bm.status IS NULL OR bm.status != 4)
-       GROUP BY fsl.branch_id, fsl.category`,
-      [parsedSchoolId]
-    );
+         AND (
+           fsl.branch_id IS NULL
+           OR fsl.branch_id = 0
+           OR (bm.id IS NOT NULL AND bm.status != 4)
+         )`;
+    const ledgerParams = [parsedSchoolId];
+
+    if (parsedBranchId) {
+      ledgerSql += ` AND fsl.branch_id = ?`;
+      ledgerParams.push(parsedBranchId);
+    }
+    ledgerSql += ` GROUP BY fsl.branch_id, fsl.category`;
+
+    const [ledgerRows] = await pool.query(ledgerSql, ledgerParams);
 
     const documentCategories = new Set([
       'student_doc',
@@ -312,6 +333,13 @@ class FileStorageLedgerModel {
     ]);
 
     let totalBytes = 0;
+    let totalFilesCount = 0;
+    const schoolWideUsage = {
+      bytes: 0,
+      files_count: 0,
+      materials_count: 0,
+      documents_count: 0,
+    };
     const categoryTotalsMap = {};
 
     ledgerRows.forEach((row) => {
@@ -319,18 +347,28 @@ class FileStorageLedgerModel {
       const count = Number(row.file_count || 0);
       const cat = String(row.category || 'general');
       totalBytes += bytes;
+      totalFilesCount += count;
 
-      const targetBranchId = row.branch_id && branchBytesMap[row.branch_id] ? row.branch_id : mainBranchId;
-      if (targetBranchId && branchBytesMap[targetBranchId]) {
-        branchBytesMap[targetBranchId].bytes += bytes;
+      const rowBranchId = row.branch_id && Number(row.branch_id) > 0 ? Number(row.branch_id) : null;
+      if (rowBranchId && branchBytesMap[rowBranchId]) {
+        branchBytesMap[rowBranchId].bytes += bytes;
+        branchBytesMap[rowBranchId].files_count += count;
         if (cat === 'study_material') {
-          branchBytesMap[targetBranchId].materials_count += count;
+          branchBytesMap[rowBranchId].materials_count += count;
         } else if (documentCategories.has(cat)) {
-          branchBytesMap[targetBranchId].documents_count += count;
+          branchBytesMap[rowBranchId].documents_count += count;
+        }
+      } else if (!rowBranchId) {
+        schoolWideUsage.bytes += bytes;
+        schoolWideUsage.files_count += count;
+        if (cat === 'study_material') {
+          schoolWideUsage.materials_count += count;
+        } else if (documentCategories.has(cat)) {
+          schoolWideUsage.documents_count += count;
         }
       }
 
-      if (!branchId || Number(targetBranchId) === Number(branchId)) {
+      if (!parsedBranchId || rowBranchId === parsedBranchId) {
         if (!categoryTotalsMap[cat]) {
           categoryTotalsMap[cat] = {
             category: cat,
@@ -353,8 +391,8 @@ class FileStorageLedgerModel {
         formatted: FileStorageLedgerModel.formatBytes(item.bytes),
       }));
 
-    if (branchId) {
-      const bInfo = branchBytesMap[Number(branchId)] || {
+    if (parsedBranchId) {
+      const bInfo = branchBytesMap[parsedBranchId] || {
         bytes: 0,
         materials_count: 0,
         documents_count: 0,
@@ -371,9 +409,16 @@ class FileStorageLedgerModel {
 
     return {
       totalBytes,
+      totalFilesCount,
       totalFormatted: FileStorageLedgerModel.formatBytes(totalBytes),
       totalMBFormatted: FileStorageLedgerModel.formatMB(totalBytes),
       categoriesBreakdown,
+      schoolWideUsage: {
+        ...schoolWideUsage,
+        mb: Number((schoolWideUsage.bytes / (1024 * 1024)).toFixed(4)),
+        mbFormatted: FileStorageLedgerModel.formatMB(schoolWideUsage.bytes),
+        formatted: FileStorageLedgerModel.formatBytes(schoolWideUsage.bytes),
+      },
       branchesUsage: Object.values(branchBytesMap).map((b) => ({
         ...b,
         mb: Number((b.bytes / (1024 * 1024)).toFixed(4)),

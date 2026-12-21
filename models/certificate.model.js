@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class CertificateModel {
   // ================= CATEGORIES =================
@@ -11,9 +12,10 @@ class CertificateModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (search && search.trim()) {
@@ -38,9 +40,10 @@ class CertificateModel {
        LEFT JOIN branch_master bm ON c.branch_id = bm.id
        WHERE c.id = ? AND c.school_id = ? AND c.status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
@@ -53,16 +56,17 @@ class CertificateModel {
       sql += ` AND id != ?`;
       params.push(excludeId);
     }
-    if (branchId !== null && branchId !== undefined && branchId !== '') {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
   }
 
   static async createCategory({ school_id, branch_id = null, category_name, sort_order = 0, status = 1, created_by = null }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const [result] = await pool.query(
       `INSERT INTO certificate_category (school_id, branch_id, category_name, sort_order, status, created_by, created_at, modify_at)
        VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())`,
@@ -72,6 +76,7 @@ class CertificateModel {
   }
 
   static async updateCategory(id, school_id, { branch_id, category_name, sort_order, status, modify_by = null }, branchId = null) {
+    const callerBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE certificate_category 
        SET category_name = COALESCE(?, category_name),
            sort_order = COALESCE(?, sort_order),
@@ -79,17 +84,16 @@ class CertificateModel {
            modify_by = ?,
            modify_at = NOW()`;
     const params = [category_name, sort_order, status, modify_by];
-    if (branch_id !== undefined) {
+    if (!callerBranchId && branch_id !== undefined) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
-    sql += ` WHERE id = ? AND school_id = ?`;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, school_id);
 
-    const effectiveBranchId = branchId || branch_id;
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
     }
 
     const [result] = await pool.query(sql, params);
@@ -97,11 +101,12 @@ class CertificateModel {
   }
 
   static async deleteCategory(id, school_id, branchId = null) {
-    let sql = `UPDATE certificate_category SET status = 4, modify_at = NOW() WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE certificate_category SET status = 4, modify_at = NOW() WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, school_id];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
@@ -118,9 +123,10 @@ class CertificateModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (categoryId) {
@@ -151,9 +157,10 @@ class CertificateModel {
        LEFT JOIN branch_master bm ON t.branch_id = bm.id
        WHERE t.id = ? AND t.school_id = ? AND t.status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
@@ -172,7 +179,7 @@ class CertificateModel {
     status = 1,
     created_by = null,
   }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const [result] = await pool.query(
       `INSERT INTO certificate_template 
        (school_id, branch_id, certificate_category, template_name, certificate_heading, short_description, description, border, certified_by, status, created_by, created_at, modify_at)
@@ -211,6 +218,7 @@ class CertificateModel {
     },
     branchId = null
   ) {
+    const callerBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE certificate_template 
        SET certificate_category = COALESCE(?, certificate_category),
            template_name = COALESCE(?, template_name),
@@ -234,18 +242,17 @@ class CertificateModel {
       modify_by,
     ];
 
-    if (branch_id !== undefined) {
+    if (!callerBranchId && branch_id !== undefined) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
 
-    sql += ` WHERE id = ? AND school_id = ?`;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, school_id);
 
-    const effectiveBranchId = branchId || branch_id;
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
     }
 
     const [result] = await pool.query(sql, params);
@@ -253,20 +260,27 @@ class CertificateModel {
   }
 
   static async deleteTemplate(id, school_id, branchId = null) {
-    let sql = `UPDATE certificate_template SET status = 4, modify_at = NOW() WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE certificate_template SET status = 4, modify_at = NOW() WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, school_id];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
   }
 
   // ================= BORDERS =================
-  static async getAllBorders(schoolId, { search = '', status = null, page = null, limit = null } = {}) {
+  static async getAllBorders(schoolId, { search = '', status = null, page = null, limit = null, branchId = null } = {}) {
     let whereSql = ` WHERE school_id = ? AND status != 4`;
     const whereParams = [schoolId];
+
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      whereSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      whereParams.push(cleanBranchId);
+    }
 
     if (search && String(search).trim()) {
       const term = `%${String(search).trim()}%`;
@@ -312,19 +326,24 @@ class CertificateModel {
     return rows;
   }
 
-  static async getBorderById(id, schoolId, isPlatformAdmin = false) {
+  static async getBorderById(id, schoolId, isPlatformAdmin = false, branchId = null) {
     let sql = `SELECT * FROM certificate_border_master WHERE id = ? AND status != 4`;
     const params = [id];
     if (!isPlatformAdmin && schoolId && Number(schoolId) !== 0) {
       sql += ` AND (school_id = ? OR school_id IS NULL)`;
       params.push(schoolId);
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      if (cleanBranchId) {
+        sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        params.push(cleanBranchId);
+      }
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
   }
 
   static async createBorder({ school_id, branch_id = null, branchId = null, image, status = 1 }) {
-    const finalBranchId = branch_id !== undefined && branch_id !== null ? Number(branch_id) : (branchId ? Number(branchId) : null);
+    const finalBranchId = DataScope.parseBranchId(branch_id !== undefined ? branch_id : branchId);
     const [result] = await pool.query(
       `INSERT INTO certificate_border_master (school_id, branch_id, image, status, created_on)
        VALUES (?, ?, ?, ?, NOW())`,
@@ -333,22 +352,30 @@ class CertificateModel {
     return result.insertId;
   }
 
-  static async updateBorder(id, schoolId, { image, status }) {
-    const [result] = await pool.query(
-      `UPDATE certificate_border_master 
+  static async updateBorder(id, schoolId, { image, status }, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let sql = `UPDATE certificate_border_master 
        SET image = COALESCE(?, image),
            status = COALESCE(?, status)
-       WHERE id = ? AND school_id = ?`,
-      [image, status, id, schoolId]
-    );
+       WHERE id = ? AND school_id = ? AND status != 4`;
+    const params = [image, status, id, schoolId];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
   }
 
-  static async deleteBorder(id, schoolId) {
-    const [result] = await pool.query(
-      `DELETE FROM certificate_border_master WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
-    );
+  static async deleteBorder(id, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let sql = `DELETE FROM certificate_border_master WHERE id = ? AND school_id = ?`;
+    const params = [id, schoolId];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
+    const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
   }
 
@@ -360,9 +387,10 @@ class CertificateModel {
     let baseWhere = ` WHERE sc.school_id = ? AND sc.status != 4`;
     const params = [schoolId];
 
-    if (branchId) {
-      baseWhere += ` AND (sc.branch_id = ? OR s.branch_id = ? OR sc.branch_id IS NULL)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      baseWhere += ` AND COALESCE(sc.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
 
     if (classId) {
@@ -535,9 +563,10 @@ class CertificateModel {
       LEFT JOIN cities sch_city ON sch.city = sch_city.id
       WHERE sc.id = ? AND sc.school_id = ? AND sc.status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (sc.branch_id = ? OR s.branch_id = ? OR sc.branch_id IS NULL)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(sc.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
@@ -554,19 +583,19 @@ class CertificateModel {
     status = 1,
     created_by = null,
   }) {
-    let resolvedBranchId = branch_id;
+    let resolvedBranchId = DataScope.parseBranchId(branch_id);
     if (!resolvedBranchId && student_id) {
       const [stu] = await pool.query(
-        'SELECT branch_id FROM student_master WHERE id = ? AND school_id = ?',
+        'SELECT branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4',
         [student_id, school_id]
       );
       if (stu.length && stu[0].branch_id) {
-        resolvedBranchId = stu[0].branch_id;
+        resolvedBranchId = DataScope.parseBranchId(stu[0].branch_id);
       }
     }
     if (!resolvedBranchId) {
       const [mainBranch] = await pool.query(
-        'SELECT id FROM branch_master WHERE school_id = ? AND is_main = 1 LIMIT 1',
+        'SELECT id FROM branch_master WHERE school_id = ? AND status IN (1, 2) ORDER BY is_main_branch DESC, id ASC LIMIT 1',
         [school_id]
       );
       if (mainBranch.length) resolvedBranchId = mainBranch[0].id;
@@ -592,11 +621,17 @@ class CertificateModel {
   }
 
   static async deleteIssuedCertificate(id, school_id, branchId = null) {
-    let sql = `UPDATE student_certificate SET status = 4, modify_at = NOW() WHERE id = ? AND school_id = ?`;
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let sql = `
+      UPDATE student_certificate sc
+      LEFT JOIN student_master s ON sc.student_id = s.id
+      SET sc.status = 4, sc.modify_at = NOW()
+      WHERE sc.id = ? AND sc.school_id = ? AND sc.status != 4
+    `;
     const params = [id, school_id];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(sc.branch_id, s.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;

@@ -1,14 +1,34 @@
 const GeneralSettingModel = require('../models/generalSetting.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
+
+const SCHOOL_MASTER_FIELDS = [
+  'school_title',
+  'school_name',
+  'school_logo',
+  'phone',
+  'address',
+  'country',
+  'state',
+  'city',
+  'postal_code',
+  'established_year',
+  'website',
+  'affiliation_board',
+  'qr_code',
+  'bank_name',
+  'account_holder_name',
+  'account_number',
+  'ifsc_code',
+  'branch_name',
+  'upi_id',
+];
 
 class AdminGeneralSettingController {
   static async getGeneralSettings(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
-      const settings = await GeneralSettingModel.getSchoolSettings(schoolId);
+      const { schoolId, branchId } = DataScope.getDataScope(req);
+      const settings = await GeneralSettingModel.getSchoolSettings(schoolId, branchId);
       return ApiResponse.success(res, 'General settings fetched successfully.', settings);
     } catch (error) {
       next(error);
@@ -37,13 +57,40 @@ class AdminGeneralSettingController {
 
   static async updateGeneralSettings(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const data = { ...(req.body || {}) };
+
+      // Option A: Only Super Admin (admin_type === 1) can modify school_master fields.
+      // Branch Admins may ONLY update branch-specific weekends if the payload contains no school_master fields.
+      if (!scope.isSuperAdmin) {
+        const attemptsSchoolWideEdit = SCHOOL_MASTER_FIELDS.some((field) => data[field] !== undefined);
+        if (attemptsSchoolWideEdit || !Array.isArray(data.weekends)) {
+          return ApiResponse.error(
+            res,
+            'Only the Super Admin can modify school-wide branding, address, bank, or payment settings.',
+            null,
+            403
+          );
+        }
+
+        const targetBranchId = await scope.resolveBranchForCreate();
+        const updated = await GeneralSettingModel.updateBranchWeekends(schoolId, targetBranchId, data.weekends);
+        return ApiResponse.success(res, 'Branch weekend settings updated successfully.', {
+          weekends: updated.weekends,
+          branchId: targetBranchId,
+        });
       }
-      const data = req.body;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
-      if (branchId) data.branch_id = branchId;
+
+      // Super Admin: resolve optional target branch for weekends
+      let targetBranchId = scope.branchId;
+      const rawBodyBranch = data.branch_id !== undefined ? data.branch_id : data.branchId;
+      if (rawBodyBranch !== undefined) {
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        targetBranchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+      }
+      data.branch_id = targetBranchId;
+      delete data.branchId;
 
       const updatedSchool = await GeneralSettingModel.updateSchoolSettings(schoolId, data);
       return ApiResponse.success(res, 'General settings updated successfully.', {

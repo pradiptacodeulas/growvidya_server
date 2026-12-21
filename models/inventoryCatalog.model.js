@@ -27,9 +27,10 @@ class InventoryCatalogModel {
     }
     const params = [parsedId, Number(schoolId)];
     let branchSql = '';
-    if (resolvedBranchId) {
-      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
-      params.push(Number(resolvedBranchId));
+    const parsedBranchId = DataScope.parseBranchId(resolvedBranchId);
+    if (parsedBranchId) {
+      branchSql = ' AND branch_id = ?';
+      params.push(parsedBranchId);
     }
     const statusClause = allowInactive ? 'status != 4' : 'status = 1';
     const [rows] = await pool.query(
@@ -53,9 +54,10 @@ class InventoryCatalogModel {
     }
     const params = [parsedId, Number(schoolId)];
     let branchSql = '';
-    if (resolvedBranchId) {
-      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
-      params.push(Number(resolvedBranchId));
+    const parsedBranchId = DataScope.parseBranchId(resolvedBranchId);
+    if (parsedBranchId) {
+      branchSql = ' AND branch_id = ?';
+      params.push(parsedBranchId);
     }
     const statusClause = allowInactive ? 'status != 4' : 'status = 1';
     const [rows] = await pool.query(
@@ -70,38 +72,74 @@ class InventoryCatalogModel {
     return parsedId;
   }
 
-  static async validateActiveItemIds(conn, schoolId, itemIds, { allowInactive = false } = {}) {
-    const uniqueIds = [...new Set((itemIds || []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))];
-    if (uniqueIds.length === 0) return;
-    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
-    const [rows] = await conn.query(
-      `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND ${statusClause}`,
-      [uniqueIds, Number(schoolId)]
-    );
-    if (rows.length !== uniqueIds.length) {
-      const err = new Error('One or more selected catalog items are invalid or inactive.');
+  static buildMutationBranchClause(columnName, scopedBranchId = null) {
+    const parsedBranchId = DataScope.parseBranchId(scopedBranchId);
+    if (!parsedBranchId) {
+      return { sql: '', params: [] };
+    }
+    return {
+      sql: ` AND ${columnName} = ?`,
+      params: [parsedBranchId],
+    };
+  }
+
+  static requireConcreteBranchId(rawBranchId) {
+    const parsed = DataScope.parseBranchId(rawBranchId);
+    if (!parsed) {
+      const err = new Error('Please select a campus branch before creating inventory records.');
       err.statusCode = 400;
       throw err;
     }
+    return parsed;
   }
 
-  static async validateActiveSupplier(conn, schoolId, supplierId) {
+  static async validateActiveItemIds(conn, schoolId, itemIds, { allowInactive = false, branchId = null } = {}) {
+    const uniqueIds = [...new Set((itemIds || []).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))];
+    if (uniqueIds.length === 0) return [];
+    const statusClause = allowInactive ? 'status != 4' : 'status = 1';
+    const params = [uniqueIds, Number(schoolId)];
+    let branchSql = '';
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      branchSql = ' AND branch_id = ?';
+      params.push(parsedBranchId);
+    }
+    const [rows] = await conn.query(
+      `SELECT id, branch_id FROM inv_items WHERE id IN (?) AND school_id = ? AND ${statusClause}${branchSql}`,
+      params
+    );
+    if (rows.length !== uniqueIds.length) {
+      const err = new Error('One or more selected catalog items are invalid, inactive, or do not belong to this campus.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return rows;
+  }
+
+  static async validateActiveSupplier(conn, schoolId, supplierId, { branchId = null } = {}) {
     const parsedId = Number(supplierId);
     if (!Number.isInteger(parsedId) || parsedId <= 0) {
       const err = new Error('A valid supplier is required.');
       err.statusCode = 400;
       throw err;
     }
+    const params = [parsedId, Number(schoolId)];
+    let branchSql = '';
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      branchSql = ' AND branch_id = ?';
+      params.push(parsedBranchId);
+    }
     const [rows] = await conn.query(
-      `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-      [parsedId, Number(schoolId)]
+      `SELECT id, branch_id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1${branchSql} LIMIT 1`,
+      params
     );
     if (rows.length === 0) {
-      const err = new Error('Selected supplier is invalid or inactive.');
+      const err = new Error('Selected supplier is invalid, inactive, or does not belong to this campus.');
       err.statusCode = 400;
       throw err;
     }
-    return parsedId;
+    return rows[0];
   }
 
   // =========================================================
@@ -110,13 +148,20 @@ class InventoryCatalogModel {
   static async getCategories(schoolId, branchId = null, query = {}) {
     const { search = '', status = '' } = query || {};
     const pg = parseOptInPagination(query);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+
+    const selectParams = [];
+    const itemCountBranchSql = parsedBranchId ? ' AND i.branch_id = ?' : '';
+    if (parsedBranchId) {
+      selectParams.push(parsedBranchId);
+    }
 
     const selectSql = `
       SELECT c.*,
              dit.type_name AS default_item_type_name,
              dit.type_code AS default_item_type_code,
              bm.branch_name,
-             (SELECT COUNT(*) FROM inv_items i WHERE i.category_id = c.id AND i.school_id = c.school_id AND i.status != 4) AS item_count
+             (SELECT COUNT(*) FROM inv_items i WHERE i.category_id = c.id AND i.school_id = c.school_id AND i.status != 4${itemCountBranchSql}) AS item_count
       FROM inv_categories c
       LEFT JOIN inv_item_types dit ON c.default_item_type_id = dit.id
       LEFT JOIN branch_master bm ON c.branch_id = bm.id
@@ -124,9 +169,9 @@ class InventoryCatalogModel {
     let whereSql = ` WHERE c.school_id = ?`;
     const params = [schoolId];
 
-    if (branchId) {
-      whereSql += ` AND (c.branch_id = ? OR c.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (parsedBranchId) {
+      whereSql += ` AND c.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     if (status !== undefined && status !== '') {
@@ -149,12 +194,12 @@ class InventoryCatalogModel {
       );
       const [rows] = await pool.query(
         `${selectSql} ${whereSql} ORDER BY c.id DESC LIMIT ? OFFSET ?`,
-        [...params, pg.limit, pg.offset]
+        [...selectParams, ...params, pg.limit, pg.offset]
       );
       return formatPaginatedResult(rows, countRow?.total || 0, pg);
     }
 
-    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY c.id DESC`, params);
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY c.id DESC`, [...selectParams, ...params]);
     return rows;
   }
 
@@ -167,20 +212,23 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_categories',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'category_code',
       value: categoryCode,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Category code "${categoryCode}" already exists.`);
+      const err = new Error(`Category code "${categoryCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
-    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
     let defaultItemTypeId = null;
     let defaultItemTypeCode = payload.default_item_type ? String(payload.default_item_type).trim().toUpperCase() : null;
     if (payload.default_item_type_id !== undefined && payload.default_item_type_id !== null && payload.default_item_type_id !== '') {
@@ -211,7 +259,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateCategory(id, schoolId, payload) {
+  static async updateCategory(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const categoryName = String(payload.category_name || '').trim();
     const categoryCode = String(payload.category_code || '').trim().toUpperCase();
     if (!categoryName || !categoryCode) {
@@ -221,32 +269,35 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
 
     const [existingRows] = await pool.query(
-      `SELECT id, default_item_type_id FROM inv_categories WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-      [id, schoolId]
+      `SELECT id, branch_id, default_item_type_id FROM inv_categories WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
     );
     if (existingRows.length === 0) {
-      const err = new Error('Category not found.');
+      const err = new Error('Category not found or you do not have permission to modify it.');
       err.statusCode = 404;
       throw err;
     }
     const existing = existingRows[0];
+    const resolvedBranchId = DataScope.parseBranchId(existing.branch_id) || DataScope.parseBranchId(scopedBranchId);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_categories',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'category_code',
       value: categoryCode,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Category code "${categoryCode}" already exists.`);
+      const err = new Error(`Category code "${categoryCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
 
-    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
     let defaultItemTypeId = null;
     let defaultItemTypeCode = payload.default_item_type ? String(payload.default_item_type).trim().toUpperCase() : null;
     if (payload.default_item_type_id !== undefined && payload.default_item_type_id !== null && payload.default_item_type_id !== '') {
@@ -264,11 +315,10 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `UPDATE inv_categories
-       SET branch_id = ?, category_name = ?, category_code = ?,
+       SET category_name = ?, category_code = ?,
            default_item_type_id = ?, default_item_type = ?, description = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
-        resolvedBranchId,
         categoryName,
         categoryCode,
         defaultItemTypeId,
@@ -277,12 +327,24 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     return res.affectedRows > 0;
   }
 
-  static async deleteCategory(id, schoolId) {
+  static async deleteCategory(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_categories WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Category not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [items] = await pool.query(
       `SELECT COUNT(*) AS cnt FROM inv_items WHERE category_id = ? AND school_id = ? AND status != 4`,
       [id, schoolId]
@@ -293,8 +355,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_categories SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_categories SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
@@ -306,11 +368,12 @@ class InventoryCatalogModel {
     const { search = '', status = '' } = query || {};
     const pg = parseOptInPagination(query);
 
+    const parsedBranchId = DataScope.parseBranchId(branchId);
     let whereSql = ` WHERE school_id = ?`;
     const params = [schoolId];
-    if (branchId) {
-      whereSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (parsedBranchId) {
+      whereSql += ` AND branch_id = ?`;
+      params.push(parsedBranchId);
     }
     if (status !== undefined && status !== '') {
       whereSql += ` AND status = ?`;
@@ -352,14 +415,18 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_units',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'unit_symbol',
       value: unitSymbol,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Unit symbol "${unitSymbol}" already exists.`);
+      const err = new Error(`Unit symbol "${unitSymbol}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -370,7 +437,7 @@ class InventoryCatalogModel {
        VALUES (?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         unitName,
         unitSymbol,
         Number(payload.allow_decimal) ? 1 : 0,
@@ -380,7 +447,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateUnit(id, schoolId, payload) {
+  static async updateUnit(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const unitName = String(payload.unit_name || '').trim();
     const unitSymbol = String(payload.unit_symbol || '').trim().toUpperCase();
     if (!unitName || !unitSymbol) {
@@ -390,16 +457,30 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, branch_id FROM inv_units WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Unit of measure not found or you do not have permission to modify it.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existingBranchId = DataScope.parseBranchId(existingRows[0].branch_id) || DataScope.parseBranchId(scopedBranchId);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_units',
       schoolId,
+      branchId: existingBranchId,
       field: 'unit_symbol',
       value: unitSymbol,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Unit symbol "${unitSymbol}" already exists.`);
+      const err = new Error(`Unit symbol "${unitSymbol}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -407,7 +488,7 @@ class InventoryCatalogModel {
     const [res] = await pool.query(
       `UPDATE inv_units
        SET unit_name = ?, unit_symbol = ?, allow_decimal = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
         unitName,
         unitSymbol,
@@ -415,12 +496,24 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     return res.affectedRows > 0;
   }
 
-  static async deleteUnit(id, schoolId) {
+  static async deleteUnit(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_units WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Unit of measure not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [items] = await pool.query(
       `SELECT COUNT(*) AS cnt FROM inv_items WHERE (base_unit_id = ? OR purchase_unit_id = ?) AND school_id = ? AND status != 4`,
       [id, id, schoolId]
@@ -431,8 +524,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_units SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_units SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
@@ -443,20 +536,27 @@ class InventoryCatalogModel {
   static async getStoreTypes(schoolId, branchId = null, query = {}) {
     const { search = '', status = '' } = query || {};
     const pg = parseOptInPagination(query);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+
+    const selectParams = [];
+    const storeCountBranchSql = parsedBranchId ? ' AND s.branch_id = ?' : '';
+    if (parsedBranchId) {
+      selectParams.push(parsedBranchId);
+    }
 
     const selectSql = `
       SELECT st.*,
              bm.branch_name,
-             (SELECT COUNT(*) FROM inv_stores s WHERE s.store_type_id = st.id AND s.school_id = st.school_id AND s.status != 4) AS store_count
+             (SELECT COUNT(*) FROM inv_stores s WHERE s.store_type_id = st.id AND s.school_id = st.school_id AND s.status != 4${storeCountBranchSql}) AS store_count
       FROM inv_store_types st
       LEFT JOIN branch_master bm ON st.branch_id = bm.id
     `;
     let whereSql = ` WHERE st.school_id = ?`;
     const params = [schoolId];
 
-    if (branchId) {
-      whereSql += ` AND (st.branch_id = ? OR st.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (parsedBranchId) {
+      whereSql += ` AND st.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     if (status !== undefined && status !== '') {
@@ -479,12 +579,12 @@ class InventoryCatalogModel {
       );
       const [rows] = await pool.query(
         `${selectSql} ${whereSql} ORDER BY st.id DESC LIMIT ? OFFSET ?`,
-        [...params, pg.limit, pg.offset]
+        [...selectParams, ...params, pg.limit, pg.offset]
       );
       return formatPaginatedResult(rows, countRow?.total || 0, pg);
     }
 
-    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY st.id DESC`, params);
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY st.id DESC`, [...selectParams, ...params]);
     return rows;
   }
 
@@ -497,14 +597,18 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_store_types',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'type_code',
       value: typeCode,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Store type code "${typeCode}" already exists.`);
+      const err = new Error(`Store type code "${typeCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -515,7 +619,7 @@ class InventoryCatalogModel {
        VALUES (?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         typeName,
         typeCode,
         payload.description ? String(payload.description).trim() : null,
@@ -525,7 +629,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateStoreType(id, schoolId, payload) {
+  static async updateStoreType(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const typeName = String(payload.type_name || '').trim();
     const typeCode = String(payload.type_code || '').trim().toUpperCase();
     if (!typeName || !typeCode) {
@@ -535,43 +639,68 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, branch_id FROM inv_store_types WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Store type not found or you do not have permission to modify it.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existingBranchId = DataScope.parseBranchId(existingRows[0].branch_id) || DataScope.parseBranchId(scopedBranchId);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_store_types',
       schoolId,
+      branchId: existingBranchId,
       field: 'type_code',
       value: typeCode,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Store type code "${typeCode}" already exists.`);
+      const err = new Error(`Store type code "${typeCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
 
     const [res] = await pool.query(
       `UPDATE inv_store_types
-       SET branch_id = ?, type_name = ?, type_code = ?, description = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       SET type_name = ?, type_code = ?, description = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
-        payload.branch_id ? Number(payload.branch_id) : null,
         typeName,
         typeCode,
         payload.description ? String(payload.description).trim() : null,
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     if (res.affectedRows === 0) {
-      const err = new Error('Store type not found.');
+      const err = new Error('Store type not found or you do not have permission to modify it.');
       err.statusCode = 404;
       throw err;
     }
     return true;
   }
 
-  static async deleteStoreType(id, schoolId) {
+  static async deleteStoreType(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_store_types WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Store type not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [stores] = await pool.query(
       `SELECT COUNT(*) AS cnt FROM inv_stores WHERE store_type_id = ? AND school_id = ? AND status != 4`,
       [id, schoolId]
@@ -582,8 +711,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_store_types SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_store_types SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
@@ -594,20 +723,27 @@ class InventoryCatalogModel {
   static async getItemTypes(schoolId, branchId = null, query = {}) {
     const { search = '', status = '' } = query || {};
     const pg = parseOptInPagination(query);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+
+    const selectParams = [];
+    const itemCountBranchSql = parsedBranchId ? ' AND i.branch_id = ?' : '';
+    if (parsedBranchId) {
+      selectParams.push(parsedBranchId);
+    }
 
     const selectSql = `
       SELECT it.*,
              bm.branch_name,
-             (SELECT COUNT(*) FROM inv_items i WHERE i.item_type_id = it.id AND i.school_id = it.school_id AND i.status != 4) AS item_count
+             (SELECT COUNT(*) FROM inv_items i WHERE i.item_type_id = it.id AND i.school_id = it.school_id AND i.status != 4${itemCountBranchSql}) AS item_count
       FROM inv_item_types it
       LEFT JOIN branch_master bm ON it.branch_id = bm.id
     `;
     let whereSql = ` WHERE it.school_id = ?`;
     const params = [schoolId];
 
-    if (branchId) {
-      whereSql += ` AND (it.branch_id = ? OR it.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (parsedBranchId) {
+      whereSql += ` AND it.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     if (status !== undefined && status !== '') {
@@ -630,12 +766,12 @@ class InventoryCatalogModel {
       );
       const [rows] = await pool.query(
         `${selectSql} ${whereSql} ORDER BY it.id DESC LIMIT ? OFFSET ?`,
-        [...params, pg.limit, pg.offset]
+        [...selectParams, ...params, pg.limit, pg.offset]
       );
       return formatPaginatedResult(rows, countRow?.total || 0, pg);
     }
 
-    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY it.id DESC`, params);
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY it.id DESC`, [...selectParams, ...params]);
     return rows;
   }
 
@@ -649,9 +785,10 @@ class InventoryCatalogModel {
 
     const params = [parsedId, Number(schoolId)];
     let branchSql = '';
-    if (resolvedBranchId) {
-      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
-      params.push(Number(resolvedBranchId));
+    const parsedBranchId = DataScope.parseBranchId(resolvedBranchId);
+    if (parsedBranchId) {
+      branchSql = ' AND branch_id = ?';
+      params.push(parsedBranchId);
     }
 
     const statusClause = allowInactive ? 'status != 4' : 'status = 1';
@@ -679,14 +816,18 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_item_types',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'type_code',
       value: typeCode,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Item type code "${typeCode}" already exists.`);
+      const err = new Error(`Item type code "${typeCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -698,7 +839,7 @@ class InventoryCatalogModel {
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         typeName,
         typeCode,
         Number(payload.is_returnable_default) ? 1 : 0,
@@ -709,7 +850,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateItemType(id, schoolId, payload) {
+  static async updateItemType(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const typeName = String(payload.type_name || '').trim();
     const typeCode = String(payload.type_code || '').trim().toUpperCase();
     if (!typeName || !typeCode) {
@@ -718,15 +859,29 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
+    const [existingRows] = await pool.query(
+      `SELECT id, branch_id FROM inv_item_types WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Item type not found or you do not have permission to modify it.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existingBranchId = DataScope.parseBranchId(existingRows[0].branch_id) || DataScope.parseBranchId(scopedBranchId);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_item_types',
       schoolId,
+      branchId: existingBranchId,
       field: 'type_code',
       value: typeCode,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Item type code "${typeCode}" already exists.`);
+      const err = new Error(`Item type code "${typeCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -735,10 +890,9 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `UPDATE inv_item_types
-       SET branch_id = ?, type_name = ?, type_code = ?, is_returnable_default = ?, description = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       SET type_name = ?, type_code = ?, is_returnable_default = ?, description = ?, status = ?
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
-        payload.branch_id ? Number(payload.branch_id) : null,
         typeName,
         typeCode,
         Number(payload.is_returnable_default) ? 1 : 0,
@@ -746,17 +900,29 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     if (res.affectedRows === 0) {
-      const err = new Error('Item type not found.');
+      const err = new Error('Item type not found or you do not have permission to modify it.');
       err.statusCode = 404;
       throw err;
     }
     return true;
   }
 
-  static async deleteItemType(id, schoolId) {
+  static async deleteItemType(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_item_types WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Item type not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [items] = await pool.query(
       `SELECT COUNT(*) AS cnt FROM inv_items WHERE item_type_id = ? AND school_id = ? AND status != 4`,
       [id, schoolId]
@@ -767,8 +933,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_item_types SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_item_types SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
@@ -780,7 +946,7 @@ class InventoryCatalogModel {
     const params = [Number(schoolId)];
     let branchSql = '';
     if (branchId) {
-      branchSql = ' AND (u.branch_id = ? OR u.branch_id IS NULL)';
+      branchSql = ' AND u.branch_id = ?';
       params.push(Number(branchId));
     }
     const [rows] = await pool.query(
@@ -888,9 +1054,10 @@ class InventoryCatalogModel {
 
     const typeParams = [parsedStoreTypeId, Number(schoolId)];
     let typeBranchSql = '';
-    if (resolvedBranchId) {
-      typeBranchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
-      typeParams.push(Number(resolvedBranchId));
+    const parsedStoreBranchId = DataScope.parseBranchId(resolvedBranchId);
+    if (parsedStoreBranchId) {
+      typeBranchSql = ' AND branch_id = ?';
+      typeParams.push(parsedStoreBranchId);
     }
     const typeStatusClause = allowInactiveStoreType ? 'status != 4' : 'status = 1';
     const [typeRows] = await pool.query(
@@ -914,7 +1081,7 @@ class InventoryCatalogModel {
       const keeperParams = [parsedKeeperId, Number(schoolId)];
       let keeperBranchSql = '';
       if (resolvedBranchId) {
-        keeperBranchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+        keeperBranchSql = ' AND branch_id = ?';
         keeperParams.push(Number(resolvedBranchId));
       }
       const keeperStatusClause = allowInactiveKeeper ? 'status != 4' : 'status = 1';
@@ -991,7 +1158,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateStore(id, schoolId, resolvedBranchId, payload) {
+  static async updateStore(id, schoolId, resolvedBranchId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const storeName = String(payload.store_name || '').trim();
     const storeCode = String(payload.store_code || '').trim().toUpperCase();
     if (!storeName || !storeCode) {
@@ -1001,21 +1168,25 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const parsedScopedBranchId = DataScope.parseBranchId(scopedBranchId);
+    const storeBranchSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const storeBranchParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
 
     const [existingRows] = await pool.query(
-      `SELECT id, store_type_id, keeper_user_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-      [id, schoolId]
+      `SELECT id, branch_id, store_type_id, keeper_user_id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4${storeBranchSql} LIMIT 1`,
+      [id, schoolId, ...storeBranchParams]
     );
     if (existingRows.length === 0) {
-      const err = new Error('Store not found.');
+      const err = new Error('Store not found or you do not have permission to modify it.');
       err.statusCode = 404;
       throw err;
     }
     const existing = existingRows[0];
+    const effectiveBranchId = existing.branch_id || resolvedBranchId;
 
     const { parsedStoreTypeId, parsedKeeperId } = await InventoryCatalogModel.validateStoreReferences(
       schoolId,
-      resolvedBranchId,
+      effectiveBranchId,
       {
         storeTypeId: payload.store_type_id,
         keeperUserId: payload.keeper_user_id,
@@ -1030,7 +1201,7 @@ class InventoryCatalogModel {
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_stores',
       schoolId,
-      branchId: resolvedBranchId,
+      branchId: effectiveBranchId,
       field: 'store_code',
       value: storeCode,
       excludeId: id,
@@ -1042,17 +1213,17 @@ class InventoryCatalogModel {
       throw err;
     }
 
-    if (Number(payload.is_default_store) === 1 && resolvedBranchId) {
+    if (Number(payload.is_default_store) === 1 && effectiveBranchId) {
       await pool.query(
         `UPDATE inv_stores SET is_default_store = 0 WHERE school_id = ? AND branch_id = ? AND id != ?`,
-        [schoolId, resolvedBranchId, id]
+        [schoolId, effectiveBranchId, id]
       );
     }
 
     const [res] = await pool.query(
       `UPDATE inv_stores
        SET store_name = ?, store_code = ?, store_type_id = ?, keeper_user_id = ?, location_details = ?, is_default_store = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       WHERE id = ? AND school_id = ? AND status != 4${storeBranchSql}`,
       [
         storeName,
         storeCode,
@@ -1063,12 +1234,27 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...storeBranchParams,
       ]
     );
     return res.affectedRows > 0;
   }
 
-  static async deleteStore(id, schoolId) {
+  static async deleteStore(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const parsedScopedBranchId = DataScope.parseBranchId(scopedBranchId);
+    const storeBranchSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const storeBranchParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
+
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_stores WHERE id = ? AND school_id = ? AND status != 4${storeBranchSql} LIMIT 1`,
+      [id, schoolId, ...storeBranchParams]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Store not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [stock] = await pool.query(
       `SELECT COALESCE(SUM(on_hand_qty), 0) AS total_qty FROM inv_stock_balances WHERE store_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -1079,8 +1265,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_stores SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_stores SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${storeBranchSql}`,
+      [id, schoolId, ...storeBranchParams]
     );
     return res.affectedRows > 0;
   }
@@ -1128,9 +1314,10 @@ class InventoryCatalogModel {
     let whereSql = ` WHERE i.school_id = ?`;
     const params = [schoolId];
 
-    if (branchId) {
-      whereSql += ` AND (i.branch_id = ? OR i.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      whereSql += ` AND i.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     if (categoryId) {
@@ -1221,9 +1408,10 @@ class InventoryCatalogModel {
     `;
     const params = [itemId, schoolId];
 
-    if (branchId) {
-      sql += ` AND (i.branch_id = ? OR i.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      sql += ` AND i.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     sql += ` LIMIT 1`;
@@ -1251,20 +1439,23 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_items',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'sku_code',
       value: skuCode,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`SKU code "${skuCode}" already exists.`);
+      const err = new Error(`SKU code "${skuCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
-    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
     await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId);
     await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, baseUnitId, 'Base UOM');
     const purchaseUnitId = payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId;
@@ -1312,7 +1503,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateItem(id, schoolId, payload) {
+  static async updateItem(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const itemName = String(payload.item_name || '').trim();
     const skuCode = String(payload.sku_code || '').trim().toUpperCase();
     const categoryId = Number(payload.category_id);
@@ -1325,18 +1516,20 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
 
     const [existingRows] = await pool.query(
-      `SELECT id, category_id, base_unit_id, purchase_unit_id, item_type_id
-       FROM inv_items WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-      [id, schoolId]
+      `SELECT id, branch_id, category_id, base_unit_id, purchase_unit_id, item_type_id
+       FROM inv_items WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
     );
     if (existingRows.length === 0) {
-      const err = new Error('Catalog item not found.');
+      const err = new Error('Catalog item not found or you do not have permission to modify it.');
       err.statusCode = 404;
       throw err;
     }
     const existing = existingRows[0];
+    const resolvedBranchId = DataScope.parseBranchId(existing.branch_id) || DataScope.parseBranchId(scopedBranchId);
 
     const isSerialized = Number(payload.is_serialized) ? 1 : 0;
     const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
@@ -1349,17 +1542,18 @@ class InventoryCatalogModel {
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_items',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'sku_code',
       value: skuCode,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`SKU code "${skuCode}" already exists.`);
+      const err = new Error(`SKU code "${skuCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
 
-    const resolvedBranchId = payload.branch_id ? Number(payload.branch_id) : null;
     await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId, {
       allowInactive: safeStatus === 2 && Number(existing.category_id) === categoryId,
     });
@@ -1390,13 +1584,12 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `UPDATE inv_items
-       SET branch_id = ?, category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
+       SET category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
            sku_code = ?, item_name = ?, description = ?, item_type_id = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
            standard_purchase_price = ?, student_selling_price = ?, tax_rate_pct = ?, fee_component_id = ?,
            min_reorder_level = ?, ${imageUpdateSql}, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
-        resolvedBranchId,
         categoryId,
         baseUnitId,
         purchaseUnitId,
@@ -1417,12 +1610,24 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     return res.affectedRows > 0;
   }
 
-  static async deleteItem(id, schoolId) {
+  static async deleteItem(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_items WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Catalog item not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [stock] = await pool.query(
       `SELECT COALESCE(SUM(on_hand_qty), 0) AS total_qty FROM inv_stock_balances WHERE item_id = ? AND school_id = ?`,
       [id, schoolId]
@@ -1433,8 +1638,8 @@ class InventoryCatalogModel {
       throw err;
     }
     const [res] = await pool.query(
-      `UPDATE inv_items SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_items SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
@@ -1445,21 +1650,29 @@ class InventoryCatalogModel {
   static async getSuppliers(schoolId, branchId = null, query = {}) {
     const { search = '', status = '' } = query || {};
     const pg = parseOptInPagination(query);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+
+    const selectParams = [];
+    const contractedItemBranchSql = parsedBranchId ? ' AND i.branch_id = ?' : '';
+    const poBranchSql = parsedBranchId ? ' AND po.branch_id = ?' : '';
+    if (parsedBranchId) {
+      selectParams.push(parsedBranchId, parsedBranchId);
+    }
 
     const selectSql = `
       SELECT s.*,
              bm.branch_name,
-             (SELECT COUNT(*) FROM inv_item_suppliers isup WHERE isup.supplier_id = s.id AND isup.school_id = s.school_id AND isup.status != 4) AS contracted_items_count,
-             (SELECT COUNT(*) FROM inv_purchase_orders po WHERE po.supplier_id = s.id AND po.school_id = s.school_id AND po.status != 4) AS po_count
+             (SELECT COUNT(*) FROM inv_item_suppliers isup INNER JOIN inv_items i ON isup.item_id = i.id AND i.status != 4 WHERE isup.supplier_id = s.id AND isup.school_id = s.school_id AND isup.status != 4${contractedItemBranchSql}) AS contracted_items_count,
+             (SELECT COUNT(*) FROM inv_purchase_orders po WHERE po.supplier_id = s.id AND po.school_id = s.school_id AND po.status != 4${poBranchSql}) AS po_count
       FROM inv_suppliers s
       LEFT JOIN branch_master bm ON s.branch_id = bm.id
     `;
     let whereSql = ` WHERE s.school_id = ?`;
     const params = [schoolId];
 
-    if (branchId) {
-      whereSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (parsedBranchId) {
+      whereSql += ` AND s.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     if (status !== undefined && status !== '') {
@@ -1482,12 +1695,12 @@ class InventoryCatalogModel {
       );
       const [rows] = await pool.query(
         `${selectSql} ${whereSql} ORDER BY s.id DESC LIMIT ? OFFSET ?`,
-        [...params, pg.limit, pg.offset]
+        [...selectParams, ...params, pg.limit, pg.offset]
       );
       return formatPaginatedResult(rows, countRow?.total || 0, pg);
     }
 
-    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY s.id DESC`, params);
+    const [rows] = await pool.query(`${selectSql} ${whereSql} ORDER BY s.id DESC`, [...selectParams, ...params]);
     return rows;
   }
 
@@ -1500,14 +1713,18 @@ class InventoryCatalogModel {
       throw err;
     }
 
+    const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
+
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_suppliers',
       schoolId,
+      branchId: resolvedBranchId,
       field: 'supplier_code',
       value: supplierCode,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Supplier code "${supplierCode}" already exists.`);
+      const err = new Error(`Supplier code "${supplierCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -1530,7 +1747,7 @@ class InventoryCatalogModel {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
-        payload.branch_id ? Number(payload.branch_id) : null,
+        resolvedBranchId,
         supplierCode,
         companyName,
         payload.contact_person ? String(payload.contact_person).trim() : null,
@@ -1548,7 +1765,7 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async updateSupplier(id, schoolId, payload) {
+  static async updateSupplier(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
     const companyName = String(payload.company_name || '').trim();
     const supplierCode = String(payload.supplier_code || '').trim().toUpperCase();
     if (!companyName || !supplierCode) {
@@ -1558,16 +1775,30 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
+
+    const [existingRows] = await pool.query(
+      `SELECT id, branch_id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Supplier not found or you do not have permission to modify it.');
+      err.statusCode = 404;
+      throw err;
+    }
+    const existingBranchId = DataScope.parseBranchId(existingRows[0].branch_id) || DataScope.parseBranchId(scopedBranchId);
 
     const isDup = await DataScope.checkDuplicate({
       table: 'inv_suppliers',
       schoolId,
+      branchId: existingBranchId,
       field: 'supplier_code',
       value: supplierCode,
       excludeId: id,
+      allowLegacyNull: false,
     });
     if (isDup) {
-      const err = new Error(`Supplier code "${supplierCode}" already exists.`);
+      const err = new Error(`Supplier code "${supplierCode}" already exists in this campus.`);
       err.statusCode = 409;
       throw err;
     }
@@ -1584,12 +1815,11 @@ class InventoryCatalogModel {
 
     const [res] = await pool.query(
       `UPDATE inv_suppliers
-       SET branch_id = ?, supplier_code = ?, company_name = ?, contact_person = ?, phone = ?, email = ?,
+       SET supplier_code = ?, company_name = ?, contact_person = ?, phone = ?, email = ?,
            tax_reg_no = ?, pan_no = ?, billing_address = ?, payment_terms_days = ?, bank_account_no = ?,
            bank_ifsc_code = ?, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4`,
+       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
-        payload.branch_id ? Number(payload.branch_id) : null,
         supplierCode,
         companyName,
         payload.contact_person ? String(payload.contact_person).trim() : null,
@@ -1604,20 +1834,32 @@ class InventoryCatalogModel {
         safeStatus,
         id,
         schoolId,
+        ...branchGuard.params,
       ]
     );
     return res.affectedRows > 0;
   }
 
-  static async deleteSupplier(id, schoolId) {
+  static async deleteSupplier(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Supplier not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [res] = await pool.query(
-      `UPDATE inv_suppliers SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_suppliers SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }
 
-  static async getItemSuppliers(schoolId, { supplierId = '', itemId = '' } = {}) {
+  static async getItemSuppliers(schoolId, { supplierId = '', itemId = '' } = {}, branchId = null) {
     let sql = `
       SELECT isup.*,
              i.item_name,
@@ -1630,6 +1872,11 @@ class InventoryCatalogModel {
       WHERE isup.school_id = ? AND isup.status != 4 AND i.status != 4 AND s.status != 4
     `;
     const params = [schoolId];
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      sql += ` AND i.branch_id = ? AND s.branch_id = ?`;
+      params.push(parsedBranchId, parsedBranchId);
+    }
     if (supplierId) {
       sql += ` AND isup.supplier_id = ?`;
       params.push(Number(supplierId));
@@ -1643,7 +1890,7 @@ class InventoryCatalogModel {
     return rows;
   }
 
-  static async upsertItemSupplier(schoolId, payload) {
+  static async upsertItemSupplier(schoolId, payload, branchId = null, isSuperAdmin = false) {
     const itemId = Number(payload.item_id);
     const supplierId = Number(payload.supplier_id);
     if (!itemId || !supplierId) {
@@ -1652,13 +1899,26 @@ class InventoryCatalogModel {
       throw err;
     }
 
-    await InventoryCatalogModel.validateActiveItemIds(pool, schoolId, [itemId]);
-    await InventoryCatalogModel.validateActiveSupplier(pool, schoolId, supplierId);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    const validItems = await InventoryCatalogModel.validateActiveItemIds(pool, schoolId, [itemId], {
+      branchId: parsedBranchId,
+    });
+    const validSupplier = await InventoryCatalogModel.validateActiveSupplier(pool, schoolId, supplierId, {
+      branchId: parsedBranchId,
+    });
+    if (Number(validItems[0].branch_id) !== Number(validSupplier.branch_id)) {
+      const err = new Error('Item and supplier must belong to the same campus branch.');
+      err.statusCode = 400;
+      throw err;
+    }
 
     if (Number(payload.is_preferred_vendor) === 1) {
       await pool.query(
-        `UPDATE inv_item_suppliers SET is_preferred_vendor = 0 WHERE school_id = ? AND item_id = ?`,
-        [schoolId, itemId]
+        `UPDATE inv_item_suppliers isup
+         INNER JOIN inv_suppliers s ON isup.supplier_id = s.id
+         SET isup.is_preferred_vendor = 0
+         WHERE isup.school_id = ? AND isup.item_id = ? AND s.branch_id = ?`,
+        [schoolId, itemId, Number(validSupplier.branch_id)]
       );
     }
 
@@ -1688,9 +1948,31 @@ class InventoryCatalogModel {
     return res.insertId;
   }
 
-  static async deleteItemSupplier(id, schoolId) {
+  static async deleteItemSupplier(id, schoolId, branchId = null, isSuperAdmin = false) {
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    let checkSql = `
+      SELECT isup.id
+      FROM inv_item_suppliers isup
+      INNER JOIN inv_items i ON isup.item_id = i.id
+      INNER JOIN inv_suppliers s ON isup.supplier_id = s.id
+      WHERE isup.id = ? AND isup.school_id = ? AND isup.status != 4
+    `;
+    const checkParams = [id, schoolId];
+    if (parsedBranchId) {
+      checkSql += ` AND i.branch_id = ? AND s.branch_id = ?`;
+      checkParams.push(parsedBranchId, parsedBranchId);
+    }
+    checkSql += ` LIMIT 1`;
+
+    const [existingRows] = await pool.query(checkSql, checkParams);
+    if (existingRows.length === 0) {
+      const err = new Error('Vendor rate card not found or you do not have permission to remove it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [res] = await pool.query(
-      `UPDATE inv_item_suppliers SET status = 4 WHERE id = ? AND school_id = ?`,
+      `UPDATE inv_item_suppliers SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`,
       [id, schoolId]
     );
     return res.affectedRows > 0;
@@ -1729,9 +2011,10 @@ class InventoryCatalogModel {
       whereSql += ` AND kb.status != 4`;
     }
 
-    if (branchId) {
-      whereSql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      whereSql += ` AND kb.branch_id = ?`;
+      params.push(parsedBranchId);
     }
     if (classId) {
       whereSql += ` AND (kb.class_id = ? OR kb.class_id IS NULL)`;
@@ -1813,9 +2096,10 @@ class InventoryCatalogModel {
     `;
     const params = [bundleId, schoolId];
 
-    if (branchId) {
-      sql += ` AND (kb.branch_id = ? OR kb.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      sql += ` AND kb.branch_id = ?`;
+      params.push(parsedBranchId);
     }
 
     sql += ` LIMIT 1`;
@@ -1837,7 +2121,7 @@ class InventoryCatalogModel {
     return bundle;
   }
 
-  static async saveKitBundle(schoolId, payload, id = null) {
+  static async saveKitBundle(schoolId, payload, id = null, scopedBranchId = null, isSuperAdmin = false) {
     const bundleName = String(payload.bundle_name || '').trim();
     const bundleCode = String(payload.bundle_code || '').trim().toUpperCase();
     const items = Array.isArray(payload.items) ? payload.items : [];
@@ -1849,29 +2133,51 @@ class InventoryCatalogModel {
     }
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
-
-    const isDup = await DataScope.checkDuplicate({
-      table: 'inv_kit_bundles',
-      schoolId,
-      field: 'bundle_code',
-      value: bundleCode,
-      excludeId: id,
-    });
-    if (isDup) {
-      const err = new Error(`Kit bundle code "${bundleCode}" already exists.`);
-      err.statusCode = 409;
-      throw err;
-    }
+    const parsedScopedBranchId = DataScope.parseBranchId(scopedBranchId);
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', parsedScopedBranchId);
 
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       let bundleId = id ? Number(id) : null;
+      let targetBranchId = null;
+
+      if (bundleId) {
+        const [existingBundleRows] = await conn.query(
+          `SELECT id, branch_id FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+          [bundleId, schoolId, ...branchGuard.params]
+        );
+        if (existingBundleRows.length === 0) {
+          const err = new Error('Academic kit bundle not found or you do not have permission to modify it.');
+          err.statusCode = 404;
+          throw err;
+        }
+        targetBranchId = DataScope.parseBranchId(existingBundleRows[0].branch_id) || parsedScopedBranchId;
+      } else {
+        targetBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id || parsedScopedBranchId);
+      }
+
+      const isDup = await DataScope.checkDuplicate({
+        table: 'inv_kit_bundles',
+        schoolId,
+        branchId: targetBranchId,
+        field: 'bundle_code',
+        value: bundleCode,
+        excludeId: bundleId,
+        allowLegacyNull: false,
+      });
+      if (isDup) {
+        const err = new Error(`Kit bundle code "${bundleCode}" already exists in this campus.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
       const sellingPrice = Math.max(0, parseFloat(payload.bundle_selling_price) || 0);
       const itemIds = items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0);
       await InventoryCatalogModel.validateActiveItemIds(conn, schoolId, itemIds, {
         allowInactive: Boolean(bundleId) && safeStatus === 2,
+        branchId: targetBranchId,
       });
 
       let applicableGenderId = null;
@@ -1901,12 +2207,11 @@ class InventoryCatalogModel {
       if (bundleId) {
         const [upd] = await conn.query(
           `UPDATE inv_kit_bundles
-           SET branch_id = ?, bundle_code = ?, bundle_name = ?, academic_year_id = ?, class_id = ?,
+           SET bundle_code = ?, bundle_name = ?, academic_year_id = ?, class_id = ?,
                section_id = ?, applicable_gender_id = ?, bundle_selling_price = ?, fee_component_id = ?,
                description = ?, status = ?
-           WHERE id = ? AND school_id = ? AND status != 4`,
+           WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
           [
-            payload.branch_id ? Number(payload.branch_id) : null,
             bundleCode,
             bundleName,
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
@@ -1919,10 +2224,11 @@ class InventoryCatalogModel {
             safeStatus,
             bundleId,
             schoolId,
+            ...branchGuard.params,
           ]
         );
         if (upd.affectedRows === 0) {
-          const err = new Error('Academic kit bundle not found.');
+          const err = new Error('Academic kit bundle not found or you do not have permission to modify it.');
           err.statusCode = 404;
           throw err;
         }
@@ -1938,7 +2244,7 @@ class InventoryCatalogModel {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             schoolId,
-            payload.branch_id ? Number(payload.branch_id) : null,
+            targetBranchId,
             bundleCode,
             bundleName,
             payload.academic_year_id ? Number(payload.academic_year_id) : null,
@@ -1977,10 +2283,21 @@ class InventoryCatalogModel {
     }
   }
 
-  static async deleteKitBundle(id, schoolId) {
+  static async deleteKitBundle(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const [existingRows] = await pool.query(
+      `SELECT id FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
+      [id, schoolId, ...branchGuard.params]
+    );
+    if (existingRows.length === 0) {
+      const err = new Error('Academic kit bundle not found or you do not have permission to delete it.');
+      err.statusCode = 404;
+      throw err;
+    }
+
     const [res] = await pool.query(
-      `UPDATE inv_kit_bundles SET status = 4 WHERE id = ? AND school_id = ?`,
-      [id, schoolId]
+      `UPDATE inv_kit_bundles SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+      [id, schoolId, ...branchGuard.params]
     );
     return res.affectedRows > 0;
   }

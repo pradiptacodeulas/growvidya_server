@@ -19,30 +19,78 @@ class BranchController {
     return schoolId;
   }
 
+  static isSchoolSuperAdmin(req) {
+    return req.isSuperAdmin === true || Number(req.user?.adminType ?? req.user?.admin_type) === 1;
+  }
+
+  static requireSchoolSuperAdmin(req, res, actionLabel = 'manage school branches') {
+    if (!BranchController.isSchoolSuperAdmin(req)) {
+      ApiResponse.error(
+        res,
+        `Access denied: Only the School Super Admin is authorized to ${actionLabel}.`,
+        null,
+        403
+      );
+      return false;
+    }
+    return true;
+  }
+
+  static sanitizeBranchForNonAdmin(branch) {
+    if (!branch) return branch;
+    const clone = { ...branch };
+    delete clone.head_email;
+    delete clone.head_phone;
+    delete clone.head_picture;
+    delete clone.head_gender;
+    delete clone.head_user_id;
+    return clone;
+  }
+
   /**
-   * Get all branches for current user's school
+   * Get all branches for current user's school (non-SuperAdmin users only see their own assigned branch)
    */
   static async getBranches(req, res, next) {
     try {
       const schoolId = BranchController.getSchoolId(req);
       const { status } = req.query;
+      const isSuperAdmin = BranchController.isSchoolSuperAdmin(req);
+      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
+      const isNonAdminPortal =
+        req.user?.portalType === 'TeacherPortal' ||
+        req.user?.portalType === 'ParentPortal' ||
+        req.user?.portalType === 'StudentPortal' ||
+        roleStr === 'teacher' ||
+        roleStr === 'parent' ||
+        roleStr === 'student';
+
+      const scopedBranchId = isSuperAdmin ? null : (Number(req.branchId || req.user?.branch_id) || null);
+      if (!isSuperAdmin && !scopedBranchId) {
+        return ApiResponse.success(res, 'Branches retrieved successfully.', []);
+      }
 
       const branches = await BranchModel.getAllBranches({
         school_id: schoolId,
+        branch_id: scopedBranchId,
         status: status !== undefined ? status : null,
       });
 
-      return ApiResponse.success(res, 'Branches retrieved successfully.', branches);
+      const payload = isNonAdminPortal
+        ? branches.map((b) => BranchController.sanitizeBranchForNonAdmin(b))
+        : branches;
+
+      return ApiResponse.success(res, 'Branches retrieved successfully.', payload);
     } catch (error) {
       next(error);
     }
   }
 
   /**
-   * Get branch summary with statistics
+   * Get branch summary with statistics (Super Admin only)
    */
   static async getBranchesSummary(req, res, next) {
     try {
+      if (!BranchController.requireSchoolSuperAdmin(req, res, 'view organization-wide branch summaries')) return;
       const schoolId = BranchController.getSchoolId(req);
       const summary = await BranchModel.getBranchesSummary(schoolId);
       return ApiResponse.success(res, 'Branches summary retrieved successfully.', summary);
@@ -52,10 +100,11 @@ class BranchController {
   }
 
   /**
-   * Get list of staff candidates for branch head
+   * Get list of staff candidates for branch head (Super Admin only)
    */
   static async getBranchHeadCandidates(req, res, next) {
     try {
+      if (!BranchController.requireSchoolSuperAdmin(req, res, 'view branch head candidates')) return;
       const schoolId = BranchController.getSchoolId(req);
       const candidates = await BranchModel.getBranchHeadCandidates(schoolId);
       return ApiResponse.success(res, 'Branch head candidates retrieved.', candidates);
@@ -65,29 +114,47 @@ class BranchController {
   }
 
   /**
-   * Get single branch details by ID
+   * Get single branch details by ID (non-SuperAdmin users restricted to their own branch)
    */
   static async getBranchById(req, res, next) {
     try {
       const schoolId = BranchController.getSchoolId(req);
       const { id } = req.params;
+      const isSuperAdmin = BranchController.isSchoolSuperAdmin(req);
+      if (!isSuperAdmin && Number(id) !== Number(req.branchId || req.user?.branch_id)) {
+        return ApiResponse.error(res, 'Access denied: You can only view details of your assigned branch.', null, 403);
+      }
 
       const branch = await BranchModel.getBranchById(Number(id), schoolId);
       if (!branch) {
         return ApiResponse.error(res, 'Branch not found.', null, 404);
       }
 
-      return ApiResponse.success(res, 'Branch details retrieved.', branch);
+      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
+      const isNonAdminPortal =
+        req.user?.portalType === 'TeacherPortal' ||
+        req.user?.portalType === 'ParentPortal' ||
+        req.user?.portalType === 'StudentPortal' ||
+        roleStr === 'teacher' ||
+        roleStr === 'parent' ||
+        roleStr === 'student';
+
+      return ApiResponse.success(
+        res,
+        'Branch details retrieved.',
+        isNonAdminPortal ? BranchController.sanitizeBranchForNonAdmin(branch) : branch
+      );
     } catch (error) {
       next(error);
     }
   }
 
   /**
-   * Create a new branch
+   * Create a new branch (Super Admin only)
    */
   static async createBranch(req, res, next) {
     try {
+      if (!BranchController.requireSchoolSuperAdmin(req, res, 'create a new branch')) return;
       const schoolId = BranchController.getSchoolId(req);
       const {
         branch_name,
@@ -157,10 +224,11 @@ class BranchController {
   }
 
   /**
-   * Update an existing branch
+   * Update an existing branch (Super Admin only)
    */
   static async updateBranch(req, res, next) {
     try {
+      if (!BranchController.requireSchoolSuperAdmin(req, res, 'update branch details')) return;
       const schoolId = BranchController.getSchoolId(req);
       const { id } = req.params;
 
@@ -217,6 +285,14 @@ class BranchController {
     try {
       const schoolId = BranchController.getSchoolId(req);
       const { id } = req.params;
+      if (!BranchController.isSchoolSuperAdmin(req) && Number(id) !== Number(req.branchId || req.user?.branch_id)) {
+        return ApiResponse.error(
+          res,
+          'Access denied: You can only update attendance geofence settings for your own branch.',
+          null,
+          403
+        );
+      }
 
       const existing = await BranchModel.getBranchById(Number(id), schoolId);
       if (!existing) {
@@ -238,10 +314,11 @@ class BranchController {
   }
 
   /**
-   * Set a branch as the main campus
+   * Set a branch as the main campus (Super Admin only)
    */
   static async setMainBranch(req, res, next) {
     try {
+      if (!BranchController.requireSchoolSuperAdmin(req, res, 'change the primary main branch')) return;
       const schoolId = BranchController.getSchoolId(req);
       const { id } = req.params;
 
@@ -301,7 +378,7 @@ class BranchController {
 
       const isPasswordValid = await bcrypt.compare(String(password), String(superAdmin.password || ''));
       if (!isPasswordValid) {
-        return ApiResponse.error(res, 'Incorrect password. Please enter your valid Super Admin password.', null, 401);
+        return ApiResponse.error(res, 'Incorrect password. Please enter your valid Super Admin password.', null, 400);
       }
 
       if (!superAdmin.email || !String(superAdmin.email).trim()) {

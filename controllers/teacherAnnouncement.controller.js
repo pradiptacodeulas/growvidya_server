@@ -1,3 +1,5 @@
+const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 const AnnouncementModel = require('../models/announcement.model');
 const {
   getTeacherClassSectionScope,
@@ -14,11 +16,30 @@ const getTeacherSchoolId = (req) => {
   return Number(schoolId);
 };
 
+const resolveTeacherBranchId = async (req, schoolId) => {
+  let branchId = DataScope.parseBranchId(req.branchId || req.user?.branch_id || req.user?.branchId);
+  if (!branchId) {
+    const teacherId = Number(req.user?.teacherId || req.user?.userId || req.user?.id);
+    if (teacherId && schoolId) {
+      try {
+        const [rows] = await pool.query(
+          'SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+          [teacherId, schoolId]
+        );
+        if (rows && rows[0]?.branch_id) {
+          branchId = DataScope.parseBranchId(rows[0].branch_id);
+        }
+      } catch (_) {}
+    }
+  }
+  return branchId;
+};
+
 // ================= TEACHER NOTICE CONTROLLERS =================
 exports.getTeacherNotices = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const teacherId = Number(req.user?.teacherId || req.user?.userId || req.user?.id);
 
     // 1. Fetch teacher's assigned classes & sections from BOTH teacher_class_assign and teacher_master
@@ -98,7 +119,7 @@ exports.getTeacherNotices = async (req, res) => {
 exports.getTeacherNoticeById = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const teacherId = Number(req.user?.teacherId || req.user?.userId || req.user?.id);
     const { id } = req.params;
     const notice = await AnnouncementModel.getNoticeById(id, schoolId, branchId);
@@ -128,7 +149,7 @@ exports.getTeacherNoticeById = async (req, res) => {
 exports.getTeacherEvents = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const {
       page,
       limit,
@@ -188,7 +209,7 @@ exports.getTeacherEvents = async (req, res) => {
 exports.getTeacherEventById = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const { id } = req.params;
     const event = await AnnouncementModel.getEventById(id, schoolId, branchId);
     if (!event) {
@@ -205,7 +226,7 @@ exports.getTeacherEventById = async (req, res) => {
 exports.getTeacherHolidays = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const holidays = await AnnouncementModel.getAllHolidays(schoolId, branchId);
     const activeHolidays = (holidays || []).filter((h) => Number(h.status ?? 1) === 1);
     return res.status(200).json({ success: true, data: activeHolidays, holidays: activeHolidays });
@@ -218,7 +239,7 @@ exports.getTeacherHolidays = async (req, res) => {
 exports.getTeacherHolidayById = async (req, res) => {
   try {
     const schoolId = getTeacherSchoolId(req);
-    const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+    const branchId = await resolveTeacherBranchId(req, schoolId);
     const { id } = req.params;
     const holiday = await AnnouncementModel.getHolidayById(id, schoolId, branchId);
     if (!holiday) {

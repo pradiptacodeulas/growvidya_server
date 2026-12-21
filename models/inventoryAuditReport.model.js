@@ -113,7 +113,13 @@ class InventoryAuditReportModel {
         err.statusCode = 400;
         throw err;
       }
-      const branchId = storeRows[0].branch_id || resolvedBranchId;
+      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
+      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
+        const err = new Error('Selected store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
 
       const customCounts = Array.isArray(payload.items) ? payload.items : [];
       if (customCounts.length > 0) {
@@ -122,11 +128,11 @@ class InventoryAuditReportModel {
         ];
         if (auditItemIds.length > 0) {
           const [activeAuditItems] = await conn.query(
-            `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
-            [auditItemIds, schoolId]
+            `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
+            [auditItemIds, schoolId, branchId]
           );
           if (activeAuditItems.length !== auditItemIds.length) {
-            const err = new Error('One or more audited catalog items are invalid or inactive.');
+            const err = new Error('One or more audited catalog items are invalid, inactive, or do not belong to this campus.');
             err.statusCode = 400;
             throw err;
           }
@@ -135,6 +141,7 @@ class InventoryAuditReportModel {
 
       const auditNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_stock_audits',
         'audit_number',
         'audit_prefix',
@@ -220,21 +227,29 @@ class InventoryAuditReportModel {
   /**
    * Approve & Post Physical Stock Audit: Reconciles variances into inv_stock_balances and inv_stock_ledger
    */
-  static async approveAndPostAudit(id, schoolId, approverUserId, isSuperAdmin) {
+  static async approveAndPostAudit(id, schoolId, approverUserId, isSuperAdmin, scopedBranchId = null) {
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+    const branchClauseSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const branchClauseParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [aRows] = await conn.query(
-        `SELECT * FROM inv_stock_audits WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
-        [id, schoolId]
+        `SELECT * FROM inv_stock_audits WHERE id = ? AND school_id = ? AND status != 4${branchClauseSql} LIMIT 1 FOR UPDATE`,
+        [id, schoolId, ...branchClauseParams]
       );
       if (aRows.length === 0) {
-        throw new Error('Stock audit not found.');
+        const err = new Error('Stock audit not found or does not belong to your campus branch.');
+        err.statusCode = 404;
+        throw err;
       }
       const audit = aRows[0];
       if (audit.audit_status === 'POSTED') {
-        throw new Error('This stock audit has already been posted.');
+        const err = new Error('This stock audit has already been posted.');
+        err.statusCode = 400;
+        throw err;
       }
 
       if (!isSuperAdmin && audit.conducted_by && Number(audit.conducted_by) === Number(approverUserId)) {
@@ -282,8 +297,8 @@ class InventoryAuditReportModel {
       await conn.query(
         `UPDATE inv_stock_audits
          SET audit_status = 'POSTED', approved_by = ?, posted_at = NOW()
-         WHERE id = ? AND school_id = ?`,
-        [approverUserId || null, id, schoolId]
+         WHERE id = ? AND school_id = ?${branchClauseSql}`,
+        [approverUserId || null, id, schoolId, ...branchClauseParams]
       );
 
       await conn.commit();
@@ -390,7 +405,7 @@ class InventoryAuditReportModel {
     let itemSql = `SELECT COUNT(*) AS total_items FROM inv_items WHERE school_id = ? AND status = 1`;
     const itemParams = [parsedSchoolId];
     if (parsedBranchId) {
-      itemSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      itemSql += ` AND branch_id = ?`;
       itemParams.push(parsedBranchId);
     }
 
@@ -453,6 +468,18 @@ class InventoryAuditReportModel {
     }
 
     // 5. Category-wise Stock Valuation Breakdown
+    const catValParams = [];
+    const itemBranchJoinSql = parsedBranchId ? ` AND i.branch_id = ?` : '';
+    const sbBranchJoinSql = parsedBranchId ? ` AND sb.branch_id = ?` : '';
+    const catBranchWhereSql = parsedBranchId ? ` AND c.branch_id = ?` : '';
+    if (parsedBranchId) {
+      catValParams.push(parsedBranchId, parsedBranchId);
+    }
+    catValParams.push(parsedSchoolId);
+    if (parsedBranchId) {
+      catValParams.push(parsedBranchId);
+    }
+
     let catValSql = `
       SELECT c.category_name,
              c.default_item_type_id,
@@ -463,14 +490,20 @@ class InventoryAuditReportModel {
              ROUND(COALESCE(SUM(sb.on_hand_qty * sb.avg_unit_cost), 0), 2) AS valuation
       FROM inv_categories c
       LEFT JOIN inv_item_types dit ON c.default_item_type_id = dit.id
-      LEFT JOIN inv_items i ON i.category_id = c.id AND i.status = 1
-      LEFT JOIN inv_stock_balances sb ON sb.item_id = i.id AND sb.school_id = c.school_id ${parsedBranchId ? 'AND sb.branch_id = ' + parsedBranchId : ''}
-      WHERE c.school_id = ? AND c.status = 1
+      LEFT JOIN inv_items i ON i.category_id = c.id AND i.school_id = c.school_id AND i.status = 1${itemBranchJoinSql}
+      LEFT JOIN inv_stock_balances sb ON sb.item_id = i.id AND sb.school_id = c.school_id${sbBranchJoinSql}
+      WHERE c.school_id = ? AND c.status = 1${catBranchWhereSql}
       GROUP BY c.id, c.category_name, c.default_item_type_id, dit.type_name, c.default_item_type
       ORDER BY valuation DESC, c.category_name ASC
     `;
 
     // 6. Low Stock Alert Items (Top 8)
+    const lowStockParams = [parsedSchoolId];
+    let lowStockBranchSql = '';
+    if (parsedBranchId) {
+      lowStockBranchSql = ` AND sb.branch_id = ?`;
+      lowStockParams.push(parsedBranchId);
+    }
     let lowStockItemsSql = `
       SELECT sb.id,
              i.item_name,
@@ -486,7 +519,7 @@ class InventoryAuditReportModel {
       WHERE sb.school_id = ?
         AND COALESCE(sb.reorder_level_override, i.min_reorder_level, 0) > 0
         AND sb.available_qty <= COALESCE(sb.reorder_level_override, i.min_reorder_level, 0)
-        ${parsedBranchId ? 'AND sb.branch_id = ' + parsedBranchId : ''}
+        ${lowStockBranchSql}
       ORDER BY sb.available_qty ASC
       LIMIT 8
     `;
@@ -507,8 +540,8 @@ class InventoryAuditReportModel {
       pool.query(reqSql, reqParams),
       pool.query(poSql, poParams),
       pool.query(assetSql, assetParams),
-      pool.query(catValSql, [parsedSchoolId]),
-      pool.query(lowStockItemsSql, [parsedSchoolId]),
+      pool.query(catValSql, catValParams),
+      pool.query(lowStockItemsSql, lowStockParams),
     ]);
 
     return {

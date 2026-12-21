@@ -173,7 +173,8 @@ class PayrollModel {
       params.push(Number(user_type));
     }
 
-    if (branchId) {
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND COALESCE(
         CASE
           WHEN bm.user_type = 2 THEN t.branch_id
@@ -182,7 +183,7 @@ class PayrollModel {
         END,
         bm.branch_id
       ) = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (search && search.trim() !== '') {
@@ -299,7 +300,8 @@ class PayrollModel {
       WHERE bm.id = ? AND bm.status != 0 AND bm.status != 4 AND bm.school_id = ?
     `;
     const params = [schoolId, schoolId, schoolId, schoolId, id, schoolId];
-    if (branchId) {
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND COALESCE(
         CASE
           WHEN bm.user_type = 2 THEN t.branch_id
@@ -308,15 +310,20 @@ class PayrollModel {
         END,
         bm.branch_id
       ) = ?`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows && rows.length > 0 ? rows[0] : null;
   }
 
-  static async getBeneficiaryByUserAndEmployee(schoolId, userType, employeeId, excludeId = null) {
+  static async getBeneficiaryByUserAndEmployee(schoolId, userType, employeeId, excludeId = null, branchId = null) {
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
     let sql = `SELECT id FROM beneficiary_master WHERE school_id = ? AND user_type = ? AND employee_id = ? AND status != 0 AND status != 4`;
     const params = [schoolId, Number(userType), Number(employeeId)];
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
+    }
     if (excludeId) {
       sql += ` AND id != ?`;
       params.push(excludeId);
@@ -330,30 +337,49 @@ class PayrollModel {
     const sId = Number(schoolId);
     const uType = [1, 2, 3].includes(Number(user_type)) ? Number(user_type) : 1;
     const empId = Number(employee_id);
+    const callerBranchId = PayrollModel.normalizeBranchId(branch_id);
 
-    let resolvedBranchId = branch_id ? Number(branch_id) : null;
+    let resolvedBranchId = callerBranchId;
     if (empId) {
       if (uType === 2) {
-        const [tm] = await pool.query('SELECT id, branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4', [empId, sId]);
+        let q = 'SELECT id, branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [tm] = await pool.query(q, qParams);
         if (!tm.length) {
-          const err = new Error('Selected teacher was not found in teacher_master.');
-          err.statusCode = 404;
+          const err = new Error('Selected teacher was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
           throw err;
         }
         if (tm[0].branch_id) resolvedBranchId = Number(tm[0].branch_id);
       } else if (uType === 3) {
-        const [opm] = await pool.query('SELECT id, branch_id FROM operator_master WHERE id = ? AND school_id = ? AND status != 4', [empId, sId]);
+        let q = 'SELECT id, branch_id FROM operator_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [opm] = await pool.query(q, qParams);
         if (!opm.length) {
-          const err = new Error('Selected driver was not found in operator_master.');
-          err.statusCode = 404;
+          const err = new Error('Selected driver was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
           throw err;
         }
         if (opm[0].branch_id) resolvedBranchId = Number(opm[0].branch_id);
       } else {
-        const [um] = await pool.query('SELECT id, branch_id FROM user_master WHERE id = ? AND school_id = ? AND status != 4', [empId, sId]);
+        let q = 'SELECT id, branch_id FROM user_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [um] = await pool.query(q, qParams);
         if (!um.length) {
-          const err = new Error('Selected staff member was not found in user_master.');
-          err.statusCode = 404;
+          const err = new Error('Selected staff member was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
           throw err;
         }
         if (um[0].branch_id) resolvedBranchId = Number(um[0].branch_id);
@@ -390,8 +416,8 @@ class PayrollModel {
       );
       if (existingPayroll && existingPayroll.length > 0) {
         await pool.query(
-          `UPDATE teacher_payroll SET branch_id = COALESCE(?, branch_id), basic_salary = ?, status = 1 WHERE id = ?`,
-          [resolvedBranchId, Number(basic_salary), existingPayroll[0].id]
+          `UPDATE teacher_payroll SET branch_id = COALESCE(?, branch_id), basic_salary = ?, status = 1 WHERE id = ? AND school_id = ?`,
+          [resolvedBranchId, Number(basic_salary), existingPayroll[0].id, sId]
         );
       } else {
         await pool.query(
@@ -413,8 +439,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE teacher_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -432,8 +458,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE operator_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -451,8 +477,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE user_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -470,18 +496,59 @@ class PayrollModel {
     const sId = Number(schoolId);
     const uType = [1, 2, 3].includes(Number(user_type)) ? Number(user_type) : 1;
     const empId = Number(employee_id);
+    const callerBranchId = PayrollModel.normalizeBranchId(branchId);
 
-    let resolvedBranchId = branch_id ? Number(branch_id) : (branchId ? Number(branchId) : null);
+    // 1. Verify existing beneficiary row belongs to caller's school & branch
+    const existingRow = await PayrollModel.getBeneficiaryById(sId, id, callerBranchId);
+    if (!existingRow) {
+      return false;
+    }
+
+    // 2. Verify target employee belongs to caller's school & branch
+    let resolvedBranchId = callerBranchId || PayrollModel.normalizeBranchId(branch_id) || PayrollModel.normalizeBranchId(existingRow.branch_id);
     if (empId) {
       if (uType === 2) {
-        const [tm] = await pool.query('SELECT branch_id FROM teacher_master WHERE id = ? AND school_id = ?', [empId, sId]);
-        if (tm.length && tm[0].branch_id) resolvedBranchId = Number(tm[0].branch_id);
+        let q = 'SELECT id, branch_id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [tm] = await pool.query(q, qParams);
+        if (!tm.length) {
+          const err = new Error('Selected teacher was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
+          throw err;
+        }
+        if (tm[0].branch_id) resolvedBranchId = Number(tm[0].branch_id);
       } else if (uType === 3) {
-        const [opm] = await pool.query('SELECT branch_id FROM operator_master WHERE id = ? AND school_id = ?', [empId, sId]);
-        if (opm.length && opm[0].branch_id) resolvedBranchId = Number(opm[0].branch_id);
+        let q = 'SELECT id, branch_id FROM operator_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [opm] = await pool.query(q, qParams);
+        if (!opm.length) {
+          const err = new Error('Selected driver was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
+          throw err;
+        }
+        if (opm[0].branch_id) resolvedBranchId = Number(opm[0].branch_id);
       } else {
-        const [um] = await pool.query('SELECT branch_id FROM user_master WHERE id = ? AND school_id = ?', [empId, sId]);
-        if (um.length && um[0].branch_id) resolvedBranchId = Number(um[0].branch_id);
+        let q = 'SELECT id, branch_id FROM user_master WHERE id = ? AND school_id = ? AND status != 4';
+        const qParams = [empId, sId];
+        if (callerBranchId) {
+          q += ' AND branch_id = ?';
+          qParams.push(callerBranchId);
+        }
+        const [um] = await pool.query(q, qParams);
+        if (!um.length) {
+          const err = new Error('Selected staff member was not found in your branch.');
+          err.statusCode = callerBranchId ? 403 : 404;
+          throw err;
+        }
+        if (um[0].branch_id) resolvedBranchId = Number(um[0].branch_id);
       }
     }
 
@@ -492,10 +559,17 @@ class PayrollModel {
       sql += `, branch_id = ?`;
       params.push(Number(resolvedBranchId));
     }
-    sql += ` WHERE id = ? AND school_id = ?`;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, sId);
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
+    }
 
-    await pool.query(sql, params);
+    const [updateRes] = await pool.query(sql, params);
+    if (!updateRes || Number(updateRes.affectedRows || 0) === 0) {
+      return false;
+    }
 
     if (uType === 2 && Number(basic_salary) > 0) {
       const [existingPayroll] = await pool.query(
@@ -504,8 +578,8 @@ class PayrollModel {
       );
       if (existingPayroll && existingPayroll.length > 0) {
         await pool.query(
-          `UPDATE teacher_payroll SET branch_id = COALESCE(?, branch_id), basic_salary = ?, status = 1 WHERE id = ?`,
-          [resolvedBranchId, Number(basic_salary), existingPayroll[0].id]
+          `UPDATE teacher_payroll SET branch_id = COALESCE(?, branch_id), basic_salary = ?, status = 1 WHERE id = ? AND school_id = ?`,
+          [resolvedBranchId, Number(basic_salary), existingPayroll[0].id, sId]
         );
       }
     }
@@ -521,8 +595,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE teacher_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -540,8 +614,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE operator_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -559,8 +633,8 @@ class PayrollModel {
           await pool.query(
             `UPDATE user_bank 
              SET branch_id = COALESCE(?, branch_id), bank_name = ?, account_name = ?, account_number = ?, ifsc_code = ?, branch_name = ?, status = 1
-             WHERE id = ?`,
-            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id]
+             WHERE id = ? AND school_id = ?`,
+            [resolvedBranchId, bank_name || '', account_name || '', account_no || '', ifsc_code || '', branch_name || '', existing[0].id, sId]
           );
         } else {
           await pool.query(
@@ -1126,24 +1200,25 @@ class PayrollModel {
 
   static async createSalary(schoolId, { branch_id = null, user_type, employee_id, leave_id, basic_salary, total_deductions, net_salary, payment_date, transaction_id, slip, payment_status = 1, use_configured_salary_date = false }) {
     const sId = Number(schoolId);
+    const cleanBranchId = PayrollModel.normalizeBranchId(branch_id);
     const uType = [1, 2, 3].includes(Number(user_type)) ? Number(user_type) : 1;
     const empId = Number(employee_id);
 
     const requestedMonth = payment_date ? String(payment_date).slice(0, 7) : null;
-    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, branch_id, requestedMonth);
+    const configuredDateSetting = await PayrollModel.getConfiguredSalaryDate(sId, cleanBranchId, requestedMonth);
     const effectivePaymentDate =
       (use_configured_salary_date && configuredDateSetting?.configured_salary_date) ||
       payment_date ||
       configuredDateSetting?.configured_salary_date ||
       new Date().toISOString().split('T')[0];
 
-    // Validate that the employee is a registered beneficiary in beneficiary_master
-    const candidates = await PayrollModel.getEmployeesByType(sId, uType, null, effectivePaymentDate.slice(0, 7), {
+    // Validate that the employee is a registered beneficiary in beneficiary_master (scoped to caller branch)
+    const candidates = await PayrollModel.getEmployeesByType(sId, uType, cleanBranchId, effectivePaymentDate.slice(0, 7), {
       onlyBeneficiaries: true,
     });
     const empRecord = candidates.find((c) => Number(c.id) === empId);
     if (!empRecord) {
-      const err = new Error('Employee is not registered in the beneficiary master table or is inactive.');
+      const err = new Error('Employee is not registered in the beneficiary master table for this branch or is inactive.');
       err.statusCode = 400;
       throw err;
     }
@@ -1158,11 +1233,12 @@ class PayrollModel {
     // Prioritize employee's authoritative branch_id from their master table / beneficiary record
     let resolvedBranchId = empRecord.branch_id
       ? Number(empRecord.branch_id)
-      : branch_id
-      ? Number(branch_id)
-      : null;
+      : cleanBranchId;
     if (!resolvedBranchId) {
-      const [mb] = await pool.query('SELECT id FROM branch_master WHERE school_id = ? ORDER BY id ASC LIMIT 1', [sId]);
+      const [mb] = await pool.query(
+        'SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1',
+        [sId]
+      );
       if (mb.length) resolvedBranchId = Number(mb[0].id);
     }
 
@@ -1292,9 +1368,12 @@ class PayrollModel {
       // Resolve authoritative branch_id from employee's record first
       let resolvedBranchId = candidate.branch_id
         ? Number(candidate.branch_id)
-        : PayrollModel.normalizeBranchId(item.branch_id) || cleanBranchId;
+        : cleanBranchId || PayrollModel.normalizeBranchId(item.branch_id);
       if (!resolvedBranchId) {
-        const [mb] = await pool.query('SELECT id FROM branch_master WHERE school_id = ? ORDER BY id ASC LIMIT 1', [sId]);
+        const [mb] = await pool.query(
+          'SELECT id FROM branch_master WHERE school_id = ? AND status != 4 ORDER BY is_main_branch DESC, id ASC LIMIT 1',
+          [sId]
+        );
         if (mb.length) resolvedBranchId = Number(mb[0].id);
       }
 
@@ -1517,10 +1596,24 @@ class PayrollModel {
     }
 
     const placeholders = ids.map(() => '?').join(',');
-    let sql = `SELECT * FROM employee_salary WHERE school_id = ? AND id IN (${placeholders})`;
+    let sql = `
+      SELECT es.*
+      FROM employee_salary es
+      LEFT JOIN teacher_master t ON es.user_type = 2 AND es.employee_id = t.id
+      LEFT JOIN operator_master op ON es.user_type = 3 AND es.employee_id = op.id
+      LEFT JOIN user_master u ON es.user_type = 1 AND es.employee_id = u.id
+      WHERE es.school_id = ? AND es.id IN (${placeholders})
+    `;
     const params = [sId, ...ids];
     if (cleanBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      sql += ` AND COALESCE(
+        es.branch_id,
+        CASE
+          WHEN es.user_type = 2 THEN t.branch_id
+          WHEN es.user_type = 3 THEN op.branch_id
+          ELSE u.branch_id
+        END
+      ) = ?`;
       params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
@@ -1588,8 +1681,8 @@ class PayrollModel {
         continue;
       }
 
-      // Verify beneficiary & bank eligibility before retrying
-      const candidates = await PayrollModel.getEmployeesByType(sId, sal.user_type, null, salMonth, {
+      // Verify beneficiary & bank eligibility before retrying (strictly scoped to caller branch)
+      const candidates = await PayrollModel.getEmployeesByType(sId, sal.user_type, cleanBranchId, salMonth, {
         onlyBeneficiaries: true,
       });
       const candidate = candidates.find((c) => Number(c.id) === Number(sal.employee_id));
@@ -1671,16 +1764,29 @@ class PayrollModel {
   }
 
   static async deleteBeneficiary(schoolId, id, branchId = null) {
-    let sql = `UPDATE beneficiary_master 
-       SET status = 4
-       WHERE id = ? AND school_id = ?`;
+    const cleanBranchId = PayrollModel.normalizeBranchId(branchId);
+    let sql = `
+      UPDATE beneficiary_master bm
+      LEFT JOIN teacher_master t ON bm.user_type = 2 AND bm.employee_id = t.id
+      LEFT JOIN operator_master op ON bm.user_type = 3 AND bm.employee_id = op.id
+      LEFT JOIN user_master u ON bm.user_type = 1 AND bm.employee_id = u.id
+      SET bm.status = 4
+      WHERE bm.id = ? AND bm.school_id = ? AND bm.status != 4
+    `;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND COALESCE(
+        bm.branch_id,
+        CASE
+          WHEN bm.user_type = 2 THEN t.branch_id
+          WHEN bm.user_type = 3 THEN op.branch_id
+          ELSE u.branch_id
+        END
+      ) = ?`;
+      params.push(cleanBranchId);
     }
-    await pool.query(sql, params);
-    return true;
+    const [result] = await pool.query(sql, params);
+    return Number(result?.affectedRows || 0) > 0;
   }
 
   static async getAllSalaries(schoolId, { search, user_type, employee_id, payment_status, salary_month, branchId = null } = {}) {
@@ -1753,17 +1859,17 @@ class PayrollModel {
       LEFT JOIN (
         SELECT teacher_id, bank_name, account_number, ifsc_code
         FROM teacher_bank
-        WHERE id IN (SELECT MAX(id) FROM teacher_bank WHERE status != 0 AND status != 4 GROUP BY teacher_id)
+        WHERE id IN (SELECT MAX(id) FROM teacher_bank WHERE school_id = ? AND status != 0 AND status != 4 GROUP BY teacher_id)
       ) tb ON es.user_type = 2 AND es.employee_id = tb.teacher_id
       LEFT JOIN (
         SELECT operator_id, bank_name, account_number, ifsc_code
         FROM operator_bank
-        WHERE id IN (SELECT MAX(id) FROM operator_bank WHERE status != 0 AND status != 4 GROUP BY operator_id)
+        WHERE id IN (SELECT MAX(id) FROM operator_bank WHERE school_id = ? AND status != 0 AND status != 4 GROUP BY operator_id)
       ) ob ON es.user_type = 3 AND es.employee_id = ob.operator_id
       LEFT JOIN (
         SELECT user_id, bank_name, account_number, ifsc_code
         FROM user_bank
-        WHERE id IN (SELECT MAX(id) FROM user_bank WHERE status != 0 AND status != 4 GROUP BY user_id)
+        WHERE id IN (SELECT MAX(id) FROM user_bank WHERE school_id = ? AND status != 0 AND status != 4 GROUP BY user_id)
       ) ub ON es.user_type = 1 AND es.employee_id = ub.user_id
       LEFT JOIN branch_master br ON br.id = COALESCE(
         es.branch_id,
@@ -1780,7 +1886,7 @@ class PayrollModel {
           (es.user_type = 1 AND u.id IS NOT NULL AND u.status = 1 AND u.status != 4 AND u.status != 2 AND u.status != 0)
         )
     `;
-    const params = [schoolId];
+    const params = [schoolId, schoolId, schoolId, schoolId];
 
     if (cleanBranchId) {
       sql += ` AND COALESCE(
@@ -1853,12 +1959,24 @@ class PayrollModel {
       throw err;
     }
 
-    let sql = `UPDATE employee_salary 
-       SET payment_status = ? 
-       WHERE id = ? AND school_id = ?`;
+    let sql = `
+      UPDATE employee_salary es
+      LEFT JOIN teacher_master t ON es.user_type = 2 AND es.employee_id = t.id
+      LEFT JOIN operator_master op ON es.user_type = 3 AND es.employee_id = op.id
+      LEFT JOIN user_master u ON es.user_type = 1 AND es.employee_id = u.id
+      SET es.payment_status = ?
+      WHERE es.id = ? AND es.school_id = ?
+    `;
     const params = [parsedStatus, parsedId, Number(schoolId)];
     if (cleanBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      sql += ` AND COALESCE(
+        es.branch_id,
+        CASE
+          WHEN es.user_type = 2 THEN t.branch_id
+          WHEN es.user_type = 3 THEN op.branch_id
+          ELSE u.branch_id
+        END
+      ) = ?`;
       params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);

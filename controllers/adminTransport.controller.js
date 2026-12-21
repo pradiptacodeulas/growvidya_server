@@ -1,15 +1,6 @@
 const TransportModel = require('../models/transport.model');
 const ApiResponse = require('../utils/api.response');
-
-const getSchoolId = (req) => {
-  const schoolId = req.user?.schoolId || req.user?.school_id;
-  if (!schoolId) {
-    const err = new Error('School context required. Please log in again.');
-    err.statusCode = 401;
-    throw err;
-  }
-  return Number(schoolId);
-};
+const DataScope = require('../utils/dataScope.util');
 
 class AdminTransportController {
   // ==========================================
@@ -18,8 +9,7 @@ class AdminTransportController {
 
   static async getAllRoutes(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search, status } = req.query;
 
       const routes = await TransportModel.getAllRoutes(schoolId, { search, status, branchId });
@@ -31,8 +21,7 @@ class AdminTransportController {
 
   static async getRouteById(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
       const route = await TransportModel.getRouteById(schoolId, id, branchId);
@@ -47,8 +36,16 @@ class AdminTransportController {
 
   static async createRoute(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let branchId;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        branchId = parsed ? await scope.resolveBranchForCreate(parsed) : scope.branchId;
+      } else {
+        branchId = await scope.resolveBranchForCreate();
+      }
       const { transport_route, bus_id, bus, driver_id, driver, helpers, helper, fare, sort_order, status } = req.body;
 
       const selectedBusId = bus_id || bus;
@@ -98,10 +95,20 @@ class AdminTransportController {
 
   static async updateRoute(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
-      const { transport_route, bus_id, bus, driver_id, driver, helpers, helper, fare, sort_order, status, branch_id } = req.body;
+      const { transport_route, bus_id, bus, driver_id, driver, helpers, helper, fare, sort_order, status } = req.body;
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        if (parsed) {
+          targetBranchId = await scope.resolveBranchForCreate(parsed);
+        }
+      }
 
       const selectedBusId = bus_id || bus;
       const selectedDriverId = driver_id || driver;
@@ -136,7 +143,7 @@ class AdminTransportController {
         return ApiResponse.error(res, conflict.message, { field: conflict.field }, 400);
       }
 
-      await TransportModel.updateRoute(schoolId, id, {
+      const updated = await TransportModel.updateRoute(schoolId, id, {
         transport_route,
         bus_id: selectedBusId,
         driver_id: selectedDriverId,
@@ -144,8 +151,11 @@ class AdminTransportController {
         fare,
         sort_order,
         status,
-        branch_id: branch_id !== undefined ? branch_id : branchId,
-      }, branchId);
+        branch_id: targetBranchId,
+      }, callerBranchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Route not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Route updated successfully.');
     } catch (error) {
       next(error);
@@ -154,11 +164,13 @@ class AdminTransportController {
 
   static async deleteRoute(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      await TransportModel.deleteRoute(schoolId, id, branchId);
+      const deleted = await TransportModel.deleteRoute(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Route not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Route deleted successfully.');
     } catch (error) {
       next(error);
@@ -171,8 +183,7 @@ class AdminTransportController {
 
   static async getAllVehicles(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search, status } = req.query;
 
       const vehicles = await TransportModel.getAllVehicles(schoolId, { search, status, branchId });
@@ -184,8 +195,7 @@ class AdminTransportController {
 
   static async getVehicleById(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
       const vehicle = await TransportModel.getVehicleById(schoolId, id, branchId);
@@ -200,7 +210,7 @@ class AdminTransportController {
 
   static async checkVehicleDuplicate(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const { schoolId } = DataScope.getDataScope(req);
       const { number_plate, exclude_id } = req.query;
 
       const { isNumberPlateDuplicate } = await TransportModel.checkVehicleDuplicate(
@@ -224,8 +234,13 @@ class AdminTransportController {
 
   static async createVehicle(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      // Multer runs after authMiddleware: ignore req.body.branch_id for non-SuperAdmins
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
       const { name, number_plate, seat, color, driver_id, status } = req.body;
 
       if (!name || !String(name).trim()) {
@@ -239,7 +254,7 @@ class AdminTransportController {
       if (isPlateDup) {
         if (req.file?.filePath) {
           const { hardDeleteFile } = require('../utils/file.util');
-          await hardDeleteFile(req.file.filePath, { schoolId }).catch(() => {});
+          await hardDeleteFile(req.file.filePath, { schoolId, branchId }).catch(() => {});
         }
         return ApiResponse.error(res, 'A bus with this number plate already exists.', null, 400);
       }
@@ -264,10 +279,21 @@ class AdminTransportController {
 
   static async updateVehicle(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      // Multer runs after authMiddleware: lock callerBranchId strictly for non-SuperAdmins
+      const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
-      const { name, number_plate, seat, color, driver_id, status, branch_id, remove_image } = req.body;
+      const { name, number_plate, seat, color, driver_id, status, remove_image } = req.body;
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        if (parsed) {
+          targetBranchId = await scope.resolveBranchForCreate(parsed);
+        }
+      }
 
       if (!name || !String(name).trim()) {
         return ApiResponse.error(res, 'Vehicle name is required.', null, 400);
@@ -280,7 +306,7 @@ class AdminTransportController {
       if (isPlateDup) {
         if (req.file?.filePath) {
           const { hardDeleteFile } = require('../utils/file.util');
-          await hardDeleteFile(req.file.filePath, { schoolId }).catch(() => {});
+          await hardDeleteFile(req.file.filePath, { schoolId, branchId: callerBranchId || targetBranchId }).catch(() => {});
         }
         return ApiResponse.error(res, 'A bus with this number plate already exists.', null, 400);
       }
@@ -295,7 +321,7 @@ class AdminTransportController {
         imagePath = req.body.image;
       }
 
-      await TransportModel.updateVehicle(schoolId, id, {
+      const updated = await TransportModel.updateVehicle(schoolId, id, {
         name,
         number_plate,
         seat,
@@ -303,8 +329,15 @@ class AdminTransportController {
         driver_id,
         status,
         image: imagePath,
-        branch_id: branch_id !== undefined ? branch_id : branchId,
-      }, branchId);
+        branch_id: targetBranchId,
+      }, callerBranchId);
+      if (!updated) {
+        if (req.file?.filePath) {
+          const { hardDeleteFile } = require('../utils/file.util');
+          await hardDeleteFile(req.file.filePath, { schoolId, branchId: callerBranchId }).catch(() => {});
+        }
+        return ApiResponse.error(res, 'Vehicle not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Vehicle updated successfully.');
     } catch (error) {
       next(error);
@@ -313,11 +346,13 @@ class AdminTransportController {
 
   static async deleteVehicle(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      await TransportModel.deleteVehicle(schoolId, id, branchId);
+      const deleted = await TransportModel.deleteVehicle(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Vehicle not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Vehicle deleted successfully.');
     } catch (error) {
       next(error);
@@ -330,9 +365,8 @@ class AdminTransportController {
 
   static async getAllDrivers(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search, status } = req.query;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
 
       const drivers = await TransportModel.getAllDrivers(schoolId, { search, status, branchId });
       return ApiResponse.success(res, 'Drivers fetched successfully.', { drivers });
@@ -343,8 +377,7 @@ class AdminTransportController {
 
   static async getDriverById(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
       const driver = await TransportModel.getDriverById(schoolId, id, branchId);
@@ -359,7 +392,7 @@ class AdminTransportController {
 
   static async checkDriverDuplicate(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const { schoolId } = DataScope.getDataScope(req);
       const { email, phone, license_number, exclude_id } = req.query;
 
       const { isEmailDuplicate, isPhoneDuplicate, isLicenseDuplicate } =
@@ -387,7 +420,8 @@ class AdminTransportController {
 
   static async createDriver(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const {
         first_name,
         last_name,
@@ -398,11 +432,14 @@ class AdminTransportController {
         gender,
         picture,
         status,
-        branch_id,
         id_proof_type,
         id_proof_number,
       } = req.body || {};
-      const branchId = branch_id !== undefined ? branch_id : (req.branchId || null);
+      // Multer runs after authMiddleware: ignore req.body.branch_id for non-SuperAdmins
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
 
       if (!first_name || !first_name.trim()) {
         return ApiResponse.error(res, 'Driver first name is required.', null, 400);
@@ -510,7 +547,10 @@ class AdminTransportController {
 
   static async updateDriver(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      // Multer runs after authMiddleware: lock callerBranchId strictly for non-SuperAdmins
+      const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
       const {
         first_name,
@@ -522,13 +562,20 @@ class AdminTransportController {
         gender,
         picture,
         status,
-        branch_id,
         id_proof_type,
         id_proof_number,
         remove_license_doc,
         remove_id_proof_doc,
       } = req.body || {};
-      const branchId = branch_id !== undefined ? branch_id : undefined;
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        if (parsed) {
+          targetBranchId = await scope.resolveBranchForCreate(parsed);
+        }
+      }
 
       if (!first_name || !first_name.trim()) {
         return ApiResponse.error(res, 'Driver first name is required.', null, 400);
@@ -588,8 +635,8 @@ class AdminTransportController {
         return ApiResponse.error(res, 'Government ID proof number is required.', null, 400);
       }
 
-      // Existing driver documents check (Required)
-      const existingDriver = await TransportModel.getDriverById(schoolId, id);
+      // Existing driver check (strictly scoped to caller branch)
+      const existingDriver = await TransportModel.getDriverById(schoolId, id, callerBranchId);
       if (!existingDriver) {
         return ApiResponse.error(res, 'Driver not found.', null, 404);
       }
@@ -611,10 +658,15 @@ class AdminTransportController {
       const licenseDocPath = licenseFile ? licenseFile.filePath : undefined;
       const idProofDocPath = idProofFile ? idProofFile.filePath : undefined;
       const { saveBase64File } = require('../utils/file.util');
-      const savedPic = picture ? await saveBase64File(picture, 'drivers', 'Driver', { schoolId, branchId: branchId || existingDriver.branch_id }) : picture;
+      const savedPic = picture
+        ? await saveBase64File(picture, 'drivers', 'Driver', {
+            schoolId,
+            branchId: targetBranchId || existingDriver.branch_id || scope.branchId,
+          })
+        : picture;
 
-      await TransportModel.updateDriver(schoolId, id, {
-        branch_id: branchId,
+      const updated = await TransportModel.updateDriver(schoolId, id, {
+        branch_id: targetBranchId,
         first_name,
         last_name,
         email,
@@ -629,7 +681,10 @@ class AdminTransportController {
         gender,
         picture: savedPic,
         status,
-      });
+      }, callerBranchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Driver not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Driver updated successfully.');
     } catch (error) {
       if (error.code === 'ER_DUP_ENTRY') {
@@ -644,11 +699,13 @@ class AdminTransportController {
 
   static async deleteDriver(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      await TransportModel.deleteDriver(schoolId, id, branchId);
+      const deleted = await TransportModel.deleteDriver(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Driver not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Driver deleted successfully.');
     } catch (error) {
       next(error);
@@ -661,9 +718,8 @@ class AdminTransportController {
 
   static async getAllHelpers(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search, status } = req.query;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
 
       const helpers = await TransportModel.getAllHelpers(schoolId, { search, status, branchId });
       return ApiResponse.success(res, 'Helpers fetched successfully.', { helpers });
@@ -674,8 +730,7 @@ class AdminTransportController {
 
   static async getHelperById(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
       const helper = await TransportModel.getHelperById(schoolId, id, branchId);
@@ -690,7 +745,7 @@ class AdminTransportController {
 
   static async checkHelperDuplicate(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const { schoolId } = DataScope.getDataScope(req);
       const { email, phone, exclude_id } = req.query;
 
       const { isEmailDuplicate, isPhoneDuplicate } = await TransportModel.checkHelperDuplicate(
@@ -715,7 +770,8 @@ class AdminTransportController {
 
   static async createHelper(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const {
         first_name,
         last_name,
@@ -724,11 +780,14 @@ class AdminTransportController {
         gender,
         picture,
         status,
-        branch_id,
         id_proof_type,
         id_proof_number,
       } = req.body || {};
-      const branchId = branch_id !== undefined ? branch_id : (req.branchId || req.query.branch_id || null);
+      // Multer runs after authMiddleware: ignore req.body.branch_id for non-SuperAdmins
+      const rawBodyBranch = scope.isSuperAdmin
+        ? (req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId)
+        : null;
+      const branchId = await scope.resolveBranchForCreate(rawBodyBranch);
 
       if (!first_name || !first_name.trim()) {
         return ApiResponse.error(res, 'First name is required.', null, 400);
@@ -767,12 +826,12 @@ class AdminTransportController {
       }
 
       // Government ID Proof validation (Required)
-      const idProofType = (req.body?.id_proof_type || '').trim();
+      const idProofType = (id_proof_type || req.body?.id_proof_type || '').trim();
       if (!idProofType) {
         return ApiResponse.error(res, 'Government ID proof type is required.', null, 400);
       }
 
-      const idProofNumber = (req.body?.id_proof_number || '').trim();
+      const idProofNumber = (id_proof_number || req.body?.id_proof_number || '').trim();
       if (!idProofNumber) {
         return ApiResponse.error(res, 'Government ID proof number is required.', null, 400);
       }
@@ -806,7 +865,10 @@ class AdminTransportController {
 
   static async updateHelper(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      // Multer runs after authMiddleware: lock callerBranchId strictly for non-SuperAdmins
+      const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
       const {
         first_name,
@@ -816,12 +878,19 @@ class AdminTransportController {
         gender,
         picture,
         status,
-        branch_id,
         id_proof_type,
         id_proof_number,
         remove_id_proof_doc,
       } = req.body || {};
-      const branchId = branch_id !== undefined ? branch_id : undefined;
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        if (parsed) {
+          targetBranchId = await scope.resolveBranchForCreate(parsed);
+        }
+      }
 
       if (!first_name || !first_name.trim()) {
         return ApiResponse.error(res, 'First name is required.', null, 400);
@@ -870,7 +939,8 @@ class AdminTransportController {
         return ApiResponse.error(res, 'Government ID proof number is required.', null, 400);
       }
 
-      const existingHelper = await TransportModel.getHelperById(schoolId, id);
+      // Strictly scoped lookup to caller branch
+      const existingHelper = await TransportModel.getHelperById(schoolId, id, callerBranchId);
       if (!existingHelper) {
         return ApiResponse.error(res, 'Helper not found.', null, 404);
       }
@@ -883,10 +953,15 @@ class AdminTransportController {
 
       const idProofDocPath = idProofFile ? idProofFile.filePath : undefined;
       const { saveBase64File } = require('../utils/file.util');
-      const savedPic = picture ? await saveBase64File(picture, 'drivers', 'Helper', { schoolId, branchId: branchId || existingHelper.branch_id }) : picture;
+      const savedPic = picture
+        ? await saveBase64File(picture, 'drivers', 'Helper', {
+            schoolId,
+            branchId: targetBranchId || existingHelper.branch_id || scope.branchId,
+          })
+        : picture;
 
-      await TransportModel.updateHelper(schoolId, id, {
-        branch_id: branchId,
+      const updated = await TransportModel.updateHelper(schoolId, id, {
+        branch_id: targetBranchId,
         first_name,
         last_name,
         email,
@@ -898,7 +973,10 @@ class AdminTransportController {
         gender,
         picture: savedPic,
         status,
-      });
+      }, callerBranchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Helper not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Helper updated successfully.');
     } catch (error) {
       next(error);
@@ -907,11 +985,13 @@ class AdminTransportController {
 
   static async deleteHelper(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      await TransportModel.deleteHelper(schoolId, id, branchId);
+      const deleted = await TransportModel.deleteHelper(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Helper not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Helper deleted successfully.');
     } catch (error) {
       next(error);
@@ -924,8 +1004,7 @@ class AdminTransportController {
 
   static async getAllAllocations(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { search, route_id, class_id, section_id, status } = req.query;
 
       const allocations = await TransportModel.getAllAllocations(schoolId, {
@@ -944,8 +1023,7 @@ class AdminTransportController {
 
   static async getAllocateById(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
       const allocation = await TransportModel.getAllocateById(schoolId, id, branchId);
@@ -960,8 +1038,16 @@ class AdminTransportController {
 
   static async createAllocation(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || req.query.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let branchId;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        branchId = parsed ? await scope.resolveBranchForCreate(parsed) : scope.branchId;
+      } else {
+        branchId = await scope.resolveBranchForCreate();
+      }
       const { student_id, route, vehicle_number, pickup_point, drop_point, status } = req.body;
 
       if (!student_id || !route) {
@@ -985,24 +1071,37 @@ class AdminTransportController {
 
   static async updateAllocation(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.body?.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const callerBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
-      const { student_id, route, vehicle_number, pickup_point, drop_point, status, branch_id } = req.body;
+      const { student_id, route, vehicle_number, pickup_point, drop_point, status } = req.body;
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsed = DataScope.parseBranchId(rawBodyBranch);
+        if (parsed) {
+          targetBranchId = await scope.resolveBranchForCreate(parsed);
+        }
+      }
 
       if (!student_id || !route) {
         return ApiResponse.error(res, 'Student and Route are required.', null, 400);
       }
 
-      await TransportModel.updateAllocation(schoolId, id, {
-        branch_id: branch_id !== undefined ? branch_id : branchId,
+      const updated = await TransportModel.updateAllocation(schoolId, id, {
+        branch_id: targetBranchId,
         student_id,
         route,
         vehicle_number,
         pickup_point,
         drop_point,
         status,
-      }, branchId);
+      }, callerBranchId);
+      if (!updated) {
+        return ApiResponse.error(res, 'Allocation not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Transport allocation updated successfully.');
     } catch (error) {
       next(error);
@@ -1011,11 +1110,13 @@ class AdminTransportController {
 
   static async deleteAllocation(req, res, next) {
     try {
-      const schoolId = getSchoolId(req);
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
 
-      await TransportModel.deleteAllocation(schoolId, id, branchId);
+      const deleted = await TransportModel.deleteAllocation(schoolId, id, branchId);
+      if (!deleted) {
+        return ApiResponse.error(res, 'Allocation not found.', null, 404);
+      }
       return ApiResponse.success(res, 'Transport allocation deleted successfully.');
     } catch (error) {
       next(error);

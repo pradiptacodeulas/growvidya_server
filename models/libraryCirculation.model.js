@@ -534,7 +534,7 @@ class LibraryCirculationModel {
       if (Number(stu.status) !== 1) {
         throw createValidationError('Only active students can be enrolled as library members.');
       }
-      if (stu.branch_id && Number(stu.branch_id) !== branchId) {
+      if (!stu.branch_id || Number(stu.branch_id) !== branchId) {
         throw createValidationError('Selected student belongs to a different branch.');
       }
       const ayFilter = await LibraryLookupModel.resolveCurrentAcademicYearFilter(
@@ -562,7 +562,7 @@ class LibraryCirculationModel {
       if (!tch) {
         throw createValidationError('Selected teacher was not found in this school.');
       }
-      if (tch.branch_id && Number(tch.branch_id) !== branchId) {
+      if (!tch.branch_id || Number(tch.branch_id) !== branchId) {
         throw createValidationError('Selected teacher belongs to a different branch.');
       }
     } else {
@@ -579,7 +579,7 @@ class LibraryCirculationModel {
       if (!usr) {
         throw createValidationError('Selected staff member was not found in this school.');
       }
-      if (usr.branch_id && Number(usr.branch_id) !== branchId) {
+      if (!usr.branch_id || Number(usr.branch_id) !== branchId) {
         throw createValidationError('Selected staff member belongs to a different branch.');
       }
     }
@@ -1228,11 +1228,11 @@ class LibraryCirculationModel {
         throw createValidationError('Selected academic year is invalid.');
       }
       const [[ayRow]] = await conn.query(
-        `SELECT id FROM academic_year_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-        [parsedAyId, parsedSchoolId]
+        `SELECT id FROM academic_year_master WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+        [parsedAyId, parsedSchoolId, targetBranchId]
       );
       if (!ayRow) {
-        throw createValidationError('Selected academic year does not belong to this school.');
+        throw createValidationError('Selected academic year does not belong to this branch.');
       }
       validAcademicYearId = parsedAyId;
     }
@@ -1635,13 +1635,27 @@ class LibraryCirculationModel {
 
     const weekendSet = new Set();
     if (settings?.exclude_weekends_in_fine) {
-      const [wRows] = await conn.query(
-        `SELECT weekends FROM weekends
-         WHERE school_id = ? AND (branch_id = ? OR branch_id IS NULL)
-         ORDER BY (branch_id = ?) DESC, id ASC
-         LIMIT 1`,
-        [Number(schoolId), branchId ? Number(branchId) : null, branchId ? Number(branchId) : 0]
-      );
+      let wRows = [];
+      if (branchId) {
+        const [branchWRows] = await conn.query(
+          `SELECT weekends FROM weekends
+           WHERE school_id = ? AND branch_id = ?
+           ORDER BY id ASC
+           LIMIT 1`,
+          [Number(schoolId), Number(branchId)]
+        );
+        wRows = branchWRows;
+      }
+      if (!wRows || wRows.length === 0) {
+        const [fallbackWRows] = await conn.query(
+          `SELECT weekends FROM weekends
+           WHERE school_id = ? AND branch_id IS NULL
+           ORDER BY id ASC
+           LIMIT 1`,
+          [Number(schoolId)]
+        );
+        wRows = fallbackWRows;
+      }
       const wStr = String(wRows[0]?.weekends || '').toLowerCase();
       const dayMap = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
       for (const [name, idx] of Object.entries(dayMap)) {

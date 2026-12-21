@@ -136,6 +136,7 @@ class BranchModel {
         'certificate_template',
         'certificate_category',
         'settings_salary_date',
+        'inv_tenant_settings',
         'inv_item_types',
         'inv_store_types',
         'inv_categories',
@@ -230,7 +231,7 @@ class BranchModel {
   /**
    * Get all branches for a school
    */
-  static async getAllBranches({ school_id, status = null }) {
+  static async getAllBranches({ school_id, branch_id = null, status = null }) {
     const parsedSchoolId = Number(school_id);
     if (!parsedSchoolId) {
       throw new Error('Valid school_id is required.');
@@ -278,7 +279,7 @@ class BranchModel {
         b.created_at,
         b.updated_at
       FROM branch_master b
-      LEFT JOIN user_master u ON b.head_user_id = u.id
+      LEFT JOIN user_master u ON b.head_user_id = u.id AND u.school_id = b.school_id AND u.status != 4
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN countries co ON b.country_id = co.id
       LEFT JOIN states s ON b.state_id = s.id_state
@@ -287,6 +288,11 @@ class BranchModel {
     `;
 
     const params = [parsedSchoolId];
+
+    if (branch_id !== null && branch_id !== undefined && Number(branch_id) > 0) {
+      sql += ` AND b.id = ?`;
+      params.push(Number(branch_id));
+    }
 
     if (status !== null && status !== undefined && status !== '') {
       sql += ` AND b.status = ?`;
@@ -352,7 +358,7 @@ class BranchModel {
         b.created_at,
         b.updated_at
       FROM branch_master b
-      LEFT JOIN user_master u ON b.head_user_id = u.id
+      LEFT JOIN user_master u ON b.head_user_id = u.id AND u.school_id = b.school_id AND u.status != 4
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN countries co ON b.country_id = co.id
       LEFT JOIN states s ON b.state_id = s.id_state
@@ -392,18 +398,19 @@ class BranchModel {
     let resolvedPrincipalName = principal_name;
     let resolvedPhone = phone;
     let resolvedEmail = email;
-    if (resolvedHeadUserId && (!resolvedPrincipalName || !resolvedPhone || !resolvedEmail)) {
-      try {
-        const [uRows] = await pool.query(
-          'SELECT CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name, phone, email FROM user_master WHERE id = ?',
-          [resolvedHeadUserId]
-        );
-        if (uRows[0]) {
-          if (!resolvedPrincipalName && uRows[0].name?.trim()) resolvedPrincipalName = uRows[0].name.trim();
-          if (!resolvedPhone && uRows[0].phone) resolvedPhone = uRows[0].phone;
-          if (!resolvedEmail && uRows[0].email) resolvedEmail = uRows[0].email;
-        }
-      } catch (_) {}
+    if (resolvedHeadUserId) {
+      const [uRows] = await pool.query(
+        'SELECT id, CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name, phone, email FROM user_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1',
+        [resolvedHeadUserId, parsedSchoolId]
+      );
+      if (!uRows || uRows.length === 0) {
+        const err = new Error('Selected branch head user does not belong to this school or is inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!resolvedPrincipalName && uRows[0].name?.trim()) resolvedPrincipalName = uRows[0].name.trim();
+      if (!resolvedPhone && uRows[0].phone) resolvedPhone = uRows[0].phone;
+      if (!resolvedEmail && uRows[0].email) resolvedEmail = uRows[0].email;
     }
 
     // If setting as main branch, reset other branches
@@ -448,6 +455,14 @@ class BranchModel {
       } catch (headErr) {
         console.error('[BranchModel] Error linking branch head user to branch:', headErr.message);
       }
+    }
+
+    // Seed default per-branch Inventory governance settings for the newly created branch
+    try {
+      const InventorySettingModel = require('./inventorySetting.model');
+      await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, result.insertId);
+    } catch (invSeedErr) {
+      console.error('[BranchModel] Error seeding branch inventory settings:', invSeedErr.message);
     }
 
     DataScope.invalidateMainBranchCache(parsedSchoolId);
@@ -510,8 +525,21 @@ class BranchModel {
       updates.push('branch_code = ?');
       params.push(String(branch_code).trim().toUpperCase());
     }
+    let validatedHeadUser = null;
     if (head_user_id !== undefined) {
       const resolvedHead = head_user_id ? Number(head_user_id) : null;
+      if (resolvedHead) {
+        const [uRows] = await pool.query(
+          'SELECT id, CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name FROM user_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1',
+          [resolvedHead, parsedSchoolId]
+        );
+        if (!uRows || uRows.length === 0) {
+          const err = new Error('Selected branch head user does not belong to this school or is inactive.');
+          err.statusCode = 400;
+          throw err;
+        }
+        validatedHeadUser = uRows[0];
+      }
       updates.push('head_user_id = ?');
       params.push(resolvedHead);
 
@@ -558,17 +586,9 @@ class BranchModel {
     if (principal_name !== undefined) {
       updates.push('principal_name = ?');
       params.push(principal_name || null);
-    } else if (head_user_id) {
-      try {
-        const [uRows] = await pool.query(
-          'SELECT CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name FROM user_master WHERE id = ?',
-          [Number(head_user_id)]
-        );
-        if (uRows[0]?.name?.trim()) {
-          updates.push('principal_name = ?');
-          params.push(uRows[0].name.trim());
-        }
-      } catch (_) {}
+    } else if (validatedHeadUser?.name?.trim()) {
+      updates.push('principal_name = ?');
+      params.push(validatedHeadUser.name.trim());
     }
     if (is_main_branch !== undefined) {
       updates.push('is_main_branch = ?');
@@ -662,19 +682,39 @@ class BranchModel {
    */
   static async setMainBranch(id, school_id) {
     const parsedSchoolId = Number(school_id);
-    if (!parsedSchoolId) {
-      throw new Error('Valid school_id is required.');
+    const parsedId = Number(id);
+    if (!parsedSchoolId || !parsedId) {
+      throw new Error('Valid school_id and branch id are required.');
     }
 
-    await pool.execute(`UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ?`, [
-      parsedSchoolId,
-    ]);
-    const [result] = await pool.execute(
-      `UPDATE branch_master SET is_main_branch = 1 WHERE id = ? AND school_id = ?`,
-      [Number(id), parsedSchoolId]
-    );
-    DataScope.invalidateMainBranchCache(parsedSchoolId);
-    return result.affectedRows > 0;
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [targetRows] = await conn.query(
+        'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status IN (1, 2) LIMIT 1',
+        [parsedId, parsedSchoolId]
+      );
+      if (!targetRows || targetRows.length === 0) {
+        await conn.rollback();
+        return false;
+      }
+
+      await conn.execute(`UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ?`, [
+        parsedSchoolId,
+      ]);
+      const [result] = await conn.execute(
+        `UPDATE branch_master SET is_main_branch = 1 WHERE id = ? AND school_id = ? AND status IN (1, 2)`,
+        [parsedId, parsedSchoolId]
+      );
+      await conn.commit();
+      DataScope.invalidateMainBranchCache(parsedSchoolId);
+      return result.affectedRows > 0;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   /**
@@ -714,6 +754,12 @@ class BranchModel {
         );
       }
 
+      // Capture affected staff IDs before soft-deleting so their sessions can be revoked after commit
+      const [branchStaffRows] = await conn.query(
+        'SELECT id FROM user_master WHERE school_id = ? AND branch_id = ? AND (admin_type IS NULL OR admin_type != 1) AND status != 4',
+        [parsedSchoolId, parsedId]
+      );
+
       // Soft-delete (status = 4) all non-SuperAdmin staff users belonging to this branch
       await conn.query(
         'UPDATE user_master SET status = 4 WHERE school_id = ? AND branch_id = ? AND (admin_type IS NULL OR admin_type != 1) AND status != 4',
@@ -724,10 +770,21 @@ class BranchModel {
       const cascadeTables = [
         'student_master',
         'parent_info',
+        'student_to_parent',
+        'student_address',
+        'student_document',
+        'student_medical_history',
+        'student_hostel',
+        'student_fee_allocations',
         'teacher_master',
+        'teacher_class_assign',
+        'teacher_document',
+        'user_document',
         'staff_master',
+        'academic_year_master',
         'class_master',
         'section_master',
+        'subject_master',
         'fee_invoices',
         'fee_payments',
         'fee_structures',
@@ -744,6 +801,7 @@ class BranchModel {
         'hostel_name_master',
         'hostel_room_master',
         'exam_schedule',
+        'exam_result',
         'beneficiary_master',
         'employee_salary',
         'routine',
@@ -756,11 +814,16 @@ class BranchModel {
         'period_master',
         'house_master',
         'days_master',
+        'religion_master',
+        'mother_tongue_master',
+        'student_category_master',
         'event',
         'holiday',
         'operator_master',
         'certificate_template',
         'certificate_category',
+        'certificate_border_master',
+        'inv_tenant_settings',
         'inv_item_types',
         'inv_store_types',
         'inv_categories',
@@ -815,6 +878,20 @@ class BranchModel {
 
       await conn.commit();
       DataScope.invalidateMainBranchCache(parsedSchoolId);
+
+      // Revoke sessions & refresh tokens for soft-deleted branch staff immediately
+      if (branchStaffRows && branchStaffRows.length > 0) {
+        try {
+          const SessionRevocationService = require('../services/sessionRevocation.service');
+          const RefreshTokenModel = require('./refreshToken.model');
+          for (const staffRow of branchStaffRows) {
+            SessionRevocationService.revokeActor('AdminPortal', staffRow.id);
+            await RefreshTokenModel.revokeAllForActor('AdminPortal', staffRow.id).catch(() => {});
+          }
+        } catch (revErr) {
+          console.error('[BranchModel.deleteBranch] Error revoking branch staff sessions:', revErr.message);
+        }
+      }
 
       // Purge deleted branch files from Backblaze B2 & file_storage_ledger so storage quota is reclaimed immediately
       try {
@@ -885,7 +962,7 @@ class BranchModel {
         COALESCE(t.teacher_count, 0) AS teacher_count,
         COALESCE(c.class_count, 0) AS class_count
       FROM branch_master b
-      LEFT JOIN user_master u ON b.head_user_id = u.id
+      LEFT JOIN user_master u ON b.head_user_id = u.id AND u.school_id = b.school_id AND u.status != 4
       LEFT JOIN role_master r ON u.role = r.id
       LEFT JOIN countries co ON b.country_id = co.id
       LEFT JOIN states s ON b.state_id = s.id_state

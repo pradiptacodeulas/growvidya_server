@@ -698,7 +698,7 @@ class StudentAuthController {
             res,
             'Session was just refreshed in another request.',
             { code: 'REFRESH_CONCURRENT' },
-            401
+            409
           );
         }
         if (rotated.familyId) {

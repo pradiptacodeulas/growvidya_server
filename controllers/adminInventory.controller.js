@@ -10,13 +10,69 @@ const InventoryAuditReportModel = require('../models/inventoryAuditReport.model'
 
 const getActorUserId = (req) => Number(req.user?.id || req.user?.userId || req.user?.staff_id) || null;
 
+const getScopedContext = (req) => {
+  const scope = DataScope.getDataScope(req);
+  if (!scope.isSuperAdmin && scope.registrationType === 'multiple' && !scope.branchId) {
+    const err = new Error('Access denied: Your account is not assigned to an active campus branch.');
+    err.statusCode = 403;
+    throw err;
+  }
+  return scope;
+};
+
+const requireBranchForWrite = async (scope, bodyBranchId = null) => {
+  const parsedExplicit = DataScope.parseBranchId(bodyBranchId);
+  let targetBranchId = null;
+
+  if (!scope.isSuperAdmin) {
+    targetBranchId = DataScope.parseBranchId(scope.userAssignedBranch || scope.branchId);
+    if (!targetBranchId) {
+      const err = new Error('Access denied: Your account is not assigned to an active campus branch.');
+      err.statusCode = 403;
+      throw err;
+    }
+    if (parsedExplicit && parsedExplicit !== targetBranchId) {
+      const err = new Error('You cannot create or modify inventory records for another branch.');
+      err.statusCode = 403;
+      throw err;
+    }
+  } else if (String(scope.registrationType || '').toLowerCase() === 'multiple') {
+    targetBranchId = parsedExplicit || DataScope.parseBranchId(scope.branchId);
+    if (!targetBranchId) {
+      const err = new Error('Please select a campus branch before creating or modifying inventory records.');
+      err.statusCode = 400;
+      throw err;
+    }
+  } else {
+    targetBranchId =
+      parsedExplicit ||
+      DataScope.parseBranchId(scope.branchId) ||
+      DataScope.parseBranchId(await DataScope.getMainBranchId(scope.schoolId));
+    if (!targetBranchId) {
+      const err = new Error('No active campus branch is configured for this school.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  return await InventorySettingModel.requireValidBranch(scope.schoolId, targetBranchId);
+};
+
+const resolveStoreOperationBranch = async (scope, bodyBranchId) => {
+  const explicitBranch = DataScope.parseBranchId(bodyBranchId) || DataScope.parseBranchId(scope.branchId);
+  if (!scope.isSuperAdmin || explicitBranch) {
+    return await requireBranchForWrite(scope, bodyBranchId);
+  }
+  return null;
+};
+
 class AdminInventoryController {
   // =========================================================
   // 1. TENANT SETTINGS & DYNAMIC SCHEMA OPTIONS
   // =========================================================
   static async getOptions(req, res, next) {
     try {
-      DataScope.getDataScope(req);
+      getScopedContext(req);
       const options = await InventorySettingModel.getDynamicDropdownOptions();
       return ApiResponse.success(res, 'Inventory dynamic dropdown options fetched successfully.', options);
     } catch (err) {
@@ -26,8 +82,28 @@ class AdminInventoryController {
 
   static async getSettings(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const settings = await InventorySettingModel.getSettings(scope.schoolId);
+      const scope = getScopedContext(req);
+      const isMultiSuperWithoutBranch =
+        scope.isSuperAdmin &&
+        String(scope.registrationType || '').toLowerCase() === 'multiple' &&
+        !DataScope.parseBranchId(scope.branchId);
+
+      if (isMultiSuperWithoutBranch) {
+        return ApiResponse.success(
+          res,
+          'Please select a campus branch to view or edit branch inventory governance settings.',
+          null
+        );
+      }
+
+      const targetBranchId =
+        DataScope.parseBranchId(scope.branchId) ||
+        DataScope.parseBranchId(scope.userAssignedBranch) ||
+        DataScope.parseBranchId(await DataScope.getMainBranchId(scope.schoolId));
+
+      const settings = targetBranchId
+        ? await InventorySettingModel.getSettings(scope.schoolId, targetBranchId)
+        : null;
       return ApiResponse.success(res, 'Inventory settings fetched successfully.', settings);
     } catch (err) {
       next(err);
@@ -36,9 +112,14 @@ class AdminInventoryController {
 
   static async updateSettings(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const updated = await InventorySettingModel.updateSettings(scope.schoolId, req.body);
-      return ApiResponse.success(res, 'Inventory settings updated successfully.', updated);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await requireBranchForWrite(scope, req.body?.branch_id);
+      const updated = await InventorySettingModel.updateSettings(
+        scope.schoolId,
+        resolvedBranchId,
+        req.body
+      );
+      return ApiResponse.success(res, 'Branch inventory settings updated successfully.', updated);
     } catch (err) {
       next(err);
     }
@@ -49,7 +130,7 @@ class AdminInventoryController {
   // =========================================================
   static async getCategories(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getCategories(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Categories fetched successfully.', list);
     } catch (err) {
@@ -59,11 +140,11 @@ class AdminInventoryController {
 
   static async createCategory(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = req.body.branch_id ? await scope.resolveBranchForCreate(req.body.branch_id) : scope.branchId;
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createCategory(scope.schoolId, {
         ...req.body,
-        branch_id: req.body.is_school_wide ? null : branchId,
+        branch_id: branchId,
       });
       return ApiResponse.success(res, 'Category created successfully.', { id }, 201);
     } catch (err) {
@@ -73,12 +154,14 @@ class AdminInventoryController {
 
   static async updateCategory(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = req.body.branch_id ? await scope.resolveBranchForCreate(req.body.branch_id) : scope.branchId;
-      await InventoryCatalogModel.updateCategory(req.params.id, scope.schoolId, {
-        ...req.body,
-        branch_id: req.body.is_school_wide ? null : branchId,
-      });
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateCategory(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Category updated successfully.');
     } catch (err) {
       next(err);
@@ -87,8 +170,8 @@ class AdminInventoryController {
 
   static async deleteCategory(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteCategory(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteCategory(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Category deleted successfully.');
     } catch (err) {
       next(err);
@@ -97,7 +180,7 @@ class AdminInventoryController {
 
   static async getUnits(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getUnits(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Units of measure fetched successfully.', list);
     } catch (err) {
@@ -107,8 +190,8 @@ class AdminInventoryController {
 
   static async createUnit(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createUnit(scope.schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -121,8 +204,14 @@ class AdminInventoryController {
 
   static async updateUnit(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.updateUnit(req.params.id, scope.schoolId, req.body);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateUnit(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Unit of measure updated successfully.');
     } catch (err) {
       next(err);
@@ -131,8 +220,8 @@ class AdminInventoryController {
 
   static async deleteUnit(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteUnit(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteUnit(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Unit of measure deleted successfully.');
     } catch (err) {
       next(err);
@@ -141,7 +230,7 @@ class AdminInventoryController {
 
   static async getStoreTypes(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getStoreTypes(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Store types fetched successfully.', list);
     } catch (err) {
@@ -151,13 +240,8 @@ class AdminInventoryController {
 
   static async createStoreType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
-      const branchId = isSchoolWide
-        ? null
-        : req.body.branch_id
-        ? await scope.resolveBranchForCreate(req.body.branch_id)
-        : scope.branchId;
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createStoreType(scope.schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -170,17 +254,14 @@ class AdminInventoryController {
 
   static async updateStoreType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
-      const branchId = isSchoolWide
-        ? null
-        : req.body.branch_id
-        ? await scope.resolveBranchForCreate(req.body.branch_id)
-        : scope.branchId;
-      await InventoryCatalogModel.updateStoreType(req.params.id, scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateStoreType(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Store type updated successfully.');
     } catch (err) {
       next(err);
@@ -189,8 +270,8 @@ class AdminInventoryController {
 
   static async deleteStoreType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteStoreType(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteStoreType(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Store type deleted successfully.');
     } catch (err) {
       next(err);
@@ -199,7 +280,7 @@ class AdminInventoryController {
 
   static async getItemTypes(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getItemTypes(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Item types fetched successfully.', list);
     } catch (err) {
@@ -209,13 +290,8 @@ class AdminInventoryController {
 
   static async createItemType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
-      const branchId = isSchoolWide
-        ? null
-        : req.body.branch_id
-        ? await scope.resolveBranchForCreate(req.body.branch_id)
-        : scope.branchId;
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createItemType(scope.schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -228,17 +304,14 @@ class AdminInventoryController {
 
   static async updateItemType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const isSchoolWide = scope.isSuperAdmin && (Boolean(req.body.is_school_wide) || !scope.branchId);
-      const branchId = isSchoolWide
-        ? null
-        : req.body.branch_id
-        ? await scope.resolveBranchForCreate(req.body.branch_id)
-        : scope.branchId;
-      await InventoryCatalogModel.updateItemType(req.params.id, scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateItemType(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Item type updated successfully.');
     } catch (err) {
       next(err);
@@ -247,8 +320,8 @@ class AdminInventoryController {
 
   static async deleteItemType(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteItemType(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteItemType(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Item type deleted successfully.');
     } catch (err) {
       next(err);
@@ -257,7 +330,7 @@ class AdminInventoryController {
 
   static async getStoreKeepers(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getStoreKeepers(scope.schoolId, scope.branchId);
       return ApiResponse.success(res, 'Store keepers fetched successfully.', list);
     } catch (err) {
@@ -267,7 +340,7 @@ class AdminInventoryController {
 
   static async getStores(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getStores(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Stores fetched successfully.', list);
     } catch (err) {
@@ -277,8 +350,8 @@ class AdminInventoryController {
 
   static async createStore(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createStore(scope.schoolId, resolvedBranchId, req.body);
       return ApiResponse.success(res, 'Store created successfully.', { id }, 201);
     } catch (err) {
@@ -288,9 +361,15 @@ class AdminInventoryController {
 
   static async updateStore(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      await InventoryCatalogModel.updateStore(req.params.id, scope.schoolId, resolvedBranchId, req.body);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateStore(
+        req.params.id,
+        scope.schoolId,
+        scope.branchId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Store updated successfully.');
     } catch (err) {
       next(err);
@@ -299,8 +378,8 @@ class AdminInventoryController {
 
   static async deleteStore(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteStore(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteStore(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Store deleted successfully.');
     } catch (err) {
       next(err);
@@ -309,7 +388,7 @@ class AdminInventoryController {
 
   static async getItems(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getItems(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Items catalog fetched successfully.', list);
     } catch (err) {
@@ -319,7 +398,7 @@ class AdminInventoryController {
 
   static async getItemById(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const item = await InventoryCatalogModel.getItemById(req.params.id, scope.schoolId, scope.branchId);
       if (!item) {
         return ApiResponse.notFound(res, 'Catalog item not found.');
@@ -332,8 +411,8 @@ class AdminInventoryController {
 
   static async createItem(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createItem(scope.schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -346,12 +425,14 @@ class AdminInventoryController {
 
   static async updateItem(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      await InventoryCatalogModel.updateItem(req.params.id, scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateItem(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Catalog item updated successfully.');
     } catch (err) {
       next(err);
@@ -360,8 +441,8 @@ class AdminInventoryController {
 
   static async deleteItem(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteItem(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteItem(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Catalog item deleted successfully.');
     } catch (err) {
       next(err);
@@ -373,7 +454,7 @@ class AdminInventoryController {
   // =========================================================
   static async getSuppliers(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getSuppliers(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Suppliers fetched successfully.', list);
     } catch (err) {
@@ -383,8 +464,8 @@ class AdminInventoryController {
 
   static async createSupplier(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
       const id = await InventoryCatalogModel.createSupplier(scope.schoolId, {
         ...req.body,
         branch_id: branchId,
@@ -397,12 +478,14 @@ class AdminInventoryController {
 
   static async updateSupplier(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      await InventoryCatalogModel.updateSupplier(req.params.id, scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.updateSupplier(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Supplier updated successfully.');
     } catch (err) {
       next(err);
@@ -411,8 +494,8 @@ class AdminInventoryController {
 
   static async deleteSupplier(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteSupplier(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteSupplier(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Supplier deleted successfully.');
     } catch (err) {
       next(err);
@@ -421,8 +504,8 @@ class AdminInventoryController {
 
   static async getItemSuppliers(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const list = await InventoryCatalogModel.getItemSuppliers(scope.schoolId, req.query);
+      const scope = getScopedContext(req);
+      const list = await InventoryCatalogModel.getItemSuppliers(scope.schoolId, req.query, scope.branchId);
       return ApiResponse.success(res, 'Vendor rate cards fetched successfully.', list);
     } catch (err) {
       next(err);
@@ -431,8 +514,13 @@ class AdminInventoryController {
 
   static async upsertItemSupplier(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const id = await InventoryCatalogModel.upsertItemSupplier(scope.schoolId, req.body);
+      const scope = getScopedContext(req);
+      const id = await InventoryCatalogModel.upsertItemSupplier(
+        scope.schoolId,
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Vendor rate card saved successfully.', { id });
     } catch (err) {
       next(err);
@@ -441,8 +529,13 @@ class AdminInventoryController {
 
   static async deleteItemSupplier(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteItemSupplier(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteItemSupplier(
+        req.params.id,
+        scope.schoolId,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Vendor rate card removed successfully.');
     } catch (err) {
       next(err);
@@ -454,7 +547,7 @@ class AdminInventoryController {
   // =========================================================
   static async getKitBundles(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryCatalogModel.getKitBundles(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Academic kit bundles fetched successfully.', list);
     } catch (err) {
@@ -464,7 +557,7 @@ class AdminInventoryController {
 
   static async getKitBundleById(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const bundle = await InventoryCatalogModel.getKitBundleById(req.params.id, scope.schoolId, scope.branchId);
       if (!bundle) {
         return ApiResponse.notFound(res, 'Academic kit bundle not found.');
@@ -477,12 +570,18 @@ class AdminInventoryController {
 
   static async createKitBundle(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
-      const id = await InventoryCatalogModel.saveKitBundle(scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
+      const scope = getScopedContext(req);
+      const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
+      const id = await InventoryCatalogModel.saveKitBundle(
+        scope.schoolId,
+        {
+          ...req.body,
+          branch_id: branchId,
+        },
+        null,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
       return ApiResponse.success(res, 'Academic kit bundle created successfully.', { id }, 201);
     } catch (err) {
       next(err);
@@ -491,12 +590,13 @@ class AdminInventoryController {
 
   static async updateKitBundle(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const branchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
       await InventoryCatalogModel.saveKitBundle(
         scope.schoolId,
-        { ...req.body, branch_id: branchId },
-        req.params.id
+        req.body,
+        req.params.id,
+        scope.branchId,
+        scope.isSuperAdmin
       );
       return ApiResponse.success(res, 'Academic kit bundle updated successfully.');
     } catch (err) {
@@ -506,8 +606,8 @@ class AdminInventoryController {
 
   static async deleteKitBundle(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      await InventoryCatalogModel.deleteKitBundle(req.params.id, scope.schoolId);
+      const scope = getScopedContext(req);
+      await InventoryCatalogModel.deleteKitBundle(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
       return ApiResponse.success(res, 'Academic kit bundle deleted successfully.');
     } catch (err) {
       next(err);
@@ -519,7 +619,7 @@ class AdminInventoryController {
   // =========================================================
   static async getStockBalances(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryStockModel.getStockBalances(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Live stock balances fetched successfully.', list);
     } catch (err) {
@@ -529,7 +629,7 @@ class AdminInventoryController {
 
   static async getStockBatches(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryStockModel.getStockBatches(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Stock batches fetched successfully.', list);
     } catch (err) {
@@ -539,7 +639,7 @@ class AdminInventoryController {
 
   static async getAssetSerials(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryStockModel.getAssetSerials(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Serialized assets fetched successfully.', list);
     } catch (err) {
@@ -549,9 +649,14 @@ class AdminInventoryController {
 
   static async postOpeningStock(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const actorUserId = getActorUserId(req);
-      const result = await InventoryStockModel.postOpeningStock(scope.schoolId, actorUserId, req.body);
+      const result = await InventoryStockModel.postOpeningStock(
+        scope.schoolId,
+        actorUserId,
+        req.body,
+        scope.branchId
+      );
       return ApiResponse.success(res, 'Opening stock posted successfully.', result, 201);
     } catch (err) {
       next(err);
@@ -563,7 +668,7 @@ class AdminInventoryController {
   // =========================================================
   static async getRequisitions(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryProcurementModel.getRequisitions(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Requisitions fetched successfully.', list);
     } catch (err) {
@@ -573,8 +678,8 @@ class AdminInventoryController {
 
   static async createRequisition(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const result = await InventoryProcurementModel.createRequisition(
         scope.schoolId,
         resolvedBranchId,
@@ -589,12 +694,13 @@ class AdminInventoryController {
 
   static async reviewRequisition(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       await InventoryProcurementModel.reviewRequisition(
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
-        req.body
+        req.body,
+        scope.branchId
       );
       return ApiResponse.success(res, 'Requisition review updated successfully.');
     } catch (err) {
@@ -604,7 +710,7 @@ class AdminInventoryController {
 
   static async getPurchaseOrders(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryProcurementModel.getPurchaseOrders(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Purchase orders fetched successfully.', list);
     } catch (err) {
@@ -614,8 +720,8 @@ class AdminInventoryController {
 
   static async createPurchaseOrder(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const result = await InventoryProcurementModel.createPurchaseOrder(
         scope.schoolId,
         resolvedBranchId,
@@ -630,13 +736,14 @@ class AdminInventoryController {
 
   static async updatePurchaseOrderStatus(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       await InventoryProcurementModel.updatePurchaseOrderStatus(
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
         scope.isSuperAdmin,
-        req.body
+        req.body,
+        scope.branchId
       );
       return ApiResponse.success(res, 'Purchase order status updated successfully.');
     } catch (err) {
@@ -646,7 +753,7 @@ class AdminInventoryController {
 
   static async getGrns(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryProcurementModel.getGrns(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Goods receipt notes fetched successfully.', list);
     } catch (err) {
@@ -656,8 +763,8 @@ class AdminInventoryController {
 
   static async postGrn(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const idempotencyKey = req.headers['x-idempotency-key'] || req.body.idempotency_key || null;
       const result = await InventoryProcurementModel.postGrn(
         scope.schoolId,
@@ -676,7 +783,7 @@ class AdminInventoryController {
   // =========================================================
   static async getIssues(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryIssueModel.getIssues(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Stock issuances fetched successfully.', list);
     } catch (err) {
@@ -686,8 +793,8 @@ class AdminInventoryController {
 
   static async createIssue(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const idempotencyKey = req.headers['x-idempotency-key'] || req.body.idempotency_key || null;
       const result = await InventoryIssueModel.createIssue(
         scope.schoolId,
@@ -703,7 +810,7 @@ class AdminInventoryController {
 
   static async getReturns(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryIssueModel.getReturns(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Stock returns fetched successfully.', list);
     } catch (err) {
@@ -713,13 +820,14 @@ class AdminInventoryController {
 
   static async processReturn(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const result = await InventoryIssueModel.processReturn(
         scope.schoolId,
         resolvedBranchId,
         getActorUserId(req),
-        req.body
+        req.body,
+        scope.branchId
       );
       return ApiResponse.success(res, 'Return processed successfully.', result, 201);
     } catch (err) {
@@ -729,11 +837,15 @@ class AdminInventoryController {
 
   static async checkNoDues(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const result = await InventoryIssueModel.checkNoDues(scope.schoolId, {
-        recipientType: req.query.recipient_type || 'STUDENT',
-        recipientId: req.query.recipient_id || req.params.recipientId,
-      });
+      const scope = getScopedContext(req);
+      const result = await InventoryIssueModel.checkNoDues(
+        scope.schoolId,
+        {
+          recipientType: req.query.recipient_type || 'STUDENT',
+          recipientId: req.query.recipient_id || req.params.recipientId,
+        },
+        scope.branchId
+      );
       return ApiResponse.success(res, 'No-Dues status checked successfully.', result);
     } catch (err) {
       next(err);
@@ -745,7 +857,7 @@ class AdminInventoryController {
   // =========================================================
   static async getTransfers(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryTransferModel.getTransfers(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Stock transfers fetched successfully.', list);
     } catch (err) {
@@ -755,11 +867,13 @@ class AdminInventoryController {
 
   static async createTransfer(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const result = await InventoryTransferModel.createTransfer(
         scope.schoolId,
         getActorUserId(req),
-        req.body
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
       );
       return ApiResponse.success(res, 'Stock transfer created and reserved.', result, 201);
     } catch (err) {
@@ -769,12 +883,14 @@ class AdminInventoryController {
 
   static async dispatchTransfer(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const result = await InventoryTransferModel.dispatchTransfer(
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
-        req.body
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
       );
       return ApiResponse.success(res, 'Stock transfer dispatched (IN_TRANSIT).', result);
     } catch (err) {
@@ -784,12 +900,14 @@ class AdminInventoryController {
 
   static async receiveTransfer(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const result = await InventoryTransferModel.receiveTransfer(
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
-        req.body
+        req.body,
+        scope.branchId,
+        scope.isSuperAdmin
       );
       return ApiResponse.success(res, 'Stock transfer received at destination store.', result);
     } catch (err) {
@@ -802,7 +920,7 @@ class AdminInventoryController {
   // =========================================================
   static async getAudits(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryAuditReportModel.getAudits(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Physical stock audits fetched successfully.', list);
     } catch (err) {
@@ -812,8 +930,8 @@ class AdminInventoryController {
 
   static async createAudit(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
-      const resolvedBranchId = await scope.resolveBranchForCreate(req.body.branch_id);
+      const scope = getScopedContext(req);
+      const resolvedBranchId = await resolveStoreOperationBranch(scope, req.body.branch_id);
       const result = await InventoryAuditReportModel.createAudit(
         scope.schoolId,
         resolvedBranchId,
@@ -828,12 +946,13 @@ class AdminInventoryController {
 
   static async approveAudit(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const result = await InventoryAuditReportModel.approveAndPostAudit(
         req.params.id,
         scope.schoolId,
         getActorUserId(req),
-        scope.isSuperAdmin
+        scope.isSuperAdmin,
+        scope.branchId
       );
       return ApiResponse.success(res, 'Physical stock audit approved and reconciled to ledger.', result);
     } catch (err) {
@@ -843,7 +962,7 @@ class AdminInventoryController {
 
   static async getStockLedger(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const list = await InventoryAuditReportModel.getStockLedger(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Bin card stock ledger fetched successfully.', list);
     } catch (err) {
@@ -853,7 +972,7 @@ class AdminInventoryController {
 
   static async getOverviewMetrics(req, res, next) {
     try {
-      const scope = DataScope.getDataScope(req);
+      const scope = getScopedContext(req);
       const metrics = await InventoryAuditReportModel.getInventoryOverviewMetrics(
         scope.schoolId,
         scope.branchId

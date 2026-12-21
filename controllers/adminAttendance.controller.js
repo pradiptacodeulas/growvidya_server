@@ -1,18 +1,17 @@
 const AttendanceModel = require('../models/attendance.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminAttendanceController {
   static async getMetaOptions(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const teacherId =
         req.query.teacher_id ||
         req.query.teacherId ||
         (String(req.user?.roleName || '').toLowerCase().includes('teacher')
           ? req.user.teacherId || req.user.userId
           : null);
-      const rawBranch = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
       const options = await AttendanceModel.getMetaOptions(schoolId, teacherId, branchId);
       return ApiResponse.success(res, 'Attendance options fetched successfully.', options);
     } catch (error) {
@@ -26,10 +25,8 @@ class AdminAttendanceController {
 
   static async getStudentAttendanceList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { class_id, section_id, academic_year, date, page = 1, limit = 10, search = '' } = req.query;
-      const rawBranch = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { students, total, page: curPage, limit: curLimit, totalPages } =
@@ -61,10 +58,8 @@ class AdminAttendanceController {
 
   static async getStudentsForAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { class_id, section_id, academic_year, date, page = 1, limit = 10, search = '' } = req.query;
-      const rawBranch = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = (rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch))) ? Number(rawBranch) : null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { students, total, page: curPage, limit: curLimit, totalPages } =
@@ -96,9 +91,8 @@ class AdminAttendanceController {
 
   static async saveStudentAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const { attendanceDate, academic_year, attendanceRecords, branch_id } = req.body;
-      const branchId = branch_id || req.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
+      const { attendanceDate, academic_year, attendanceRecords } = req.body;
 
       if (!attendanceDate) {
         return ApiResponse.error(res, 'Attendance date is required.', null, 400);
@@ -159,9 +153,8 @@ class AdminAttendanceController {
 
   static async scanStudentAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const teacherId = req.user.userId || req.user.id;
-      const branchId = req.branchId || req.body?.branch_id || null;
       const { admission_number, notes, mode } = req.body;
 
       if (!admission_number || !String(admission_number).trim()) {
@@ -208,9 +201,8 @@ class AdminAttendanceController {
 
   static async getTeacherAttendanceList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { date, page = 1, limit = 10, search = '' } = req.query;
-      const branchId = req.branchId || req.query.branch_id || null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { teachers, total, page: curPage, limit: curLimit, totalPages } =
@@ -239,9 +231,8 @@ class AdminAttendanceController {
 
   static async getTeachersForAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { date, page = 1, limit = 10, search = '' } = req.query;
-      const branchId = req.branchId || req.query.branch_id || null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { teachers, total, page: curPage, limit: curLimit, totalPages } =
@@ -270,9 +261,8 @@ class AdminAttendanceController {
 
   static async saveTeacherAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const { attendanceDate, attendanceRecords, branch_id } = req.body;
-      const branchId = branch_id || req.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
+      const { attendanceDate, attendanceRecords } = req.body;
 
       if (!attendanceDate) {
         return ApiResponse.error(res, 'Attendance date is required.', null, 400);
@@ -336,9 +326,8 @@ class AdminAttendanceController {
 
   static async getStaffAttendanceList(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { date, page = 1, limit = 10, search = '' } = req.query;
-      const branchId = req.branchId || req.query.branch_id || null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { staffs, total, page: curPage, limit: curLimit, totalPages } =
@@ -367,9 +356,8 @@ class AdminAttendanceController {
 
   static async getStaffForAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { date, page = 1, limit = 10, search = '' } = req.query;
-      const branchId = req.branchId || req.query.branch_id || null;
 
       const targetDate = date || new Date().toISOString().split('T')[0];
       const { staffs, total, page: curPage, limit: curLimit, totalPages } =
@@ -398,9 +386,8 @@ class AdminAttendanceController {
 
   static async saveStaffAttendance(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const { attendanceDate, attendanceRecords, branch_id } = req.body;
-      const branchId = branch_id || req.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
+      const { attendanceDate, attendanceRecords } = req.body;
 
       if (!attendanceDate) {
         return ApiResponse.error(res, 'Attendance date is required.', null, 400);
@@ -463,10 +450,8 @@ class AdminAttendanceController {
 
   static async recordManualCheckOut(entityType, req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const markedBy = Number(req.user?.userId || req.user?.id) || null;
-      const rawBranch = req.branchId || req.body?.branch_id || null;
-      const branchId = rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch)) ? Number(rawBranch) : null;
 
       const body = req.body || {};
       const entityId =
@@ -523,10 +508,8 @@ class AdminAttendanceController {
 
   static async recordStudentBulkCheckOut(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const markedBy = Number(req.user?.userId || req.user?.id) || null;
-      const rawBranch = req.branchId || req.body?.branch_id || req.body?.branchId || null;
-      const branchId = rawBranch && rawBranch !== 'all' && !isNaN(Number(rawBranch)) ? Number(rawBranch) : null;
 
       const body = req.body || {};
       const studentIds = body.student_ids || body.studentIds || body.entity_ids || body.ids || [];

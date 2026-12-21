@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const crypto = require('crypto');
+const DataScope = require('../utils/dataScope.util');
 
 class DeviceTokenModel {
   /**
@@ -88,7 +89,7 @@ class DeviceTokenModel {
     const endpointHash = this.computeHash(token);
     const normalizedDeviceType = String(device_type).toLowerCase();
 
-    let resolvedBranchId = branch_id ? Number(branch_id) : null;
+    let resolvedBranchId = DataScope.parseBranchId(branch_id);
     if (!resolvedBranchId && user_id && resolvedSchoolId && normalizedRole !== 'saas_admin') {
       if (normalizedRole === 'student') {
         try {
@@ -329,28 +330,33 @@ class DeviceTokenModel {
     const filterByRole = normalizedRoles.length > 0 && !normalizedRoles.includes('all');
 
     let query = `
-      SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
-      FROM user_device_tokens
-      WHERE is_active = 1 AND role != 'saas_admin'
+      SELECT udt.id, udt.school_id, udt.branch_id, udt.user_id, udt.role, udt.device_type, udt.token, udt.endpoint_hash, udt.device_name, udt.last_used_at
+      FROM user_device_tokens udt
+      LEFT JOIN user_master um
+        ON udt.role = 'admin'
+       AND um.id = udt.user_id
+       AND um.school_id = udt.school_id
+       AND um.status = 1
+      WHERE udt.is_active = 1 AND udt.role != 'saas_admin'
     `;
     const params = [];
 
     if (filterByRole) {
       const placeholders = normalizedRoles.map(() => '?').join(',');
-      query += ` AND role IN (${placeholders})`;
+      query += ` AND udt.role IN (${placeholders})`;
       params.push(...normalizedRoles);
     }
 
     if (schoolId) {
-      query += ` AND school_id = ?`;
+      query += ` AND udt.school_id = ?`;
       params.push(schoolId);
     }
 
-    const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
-    if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-      // Super Admins have branch_id IS NULL so they receive all branch notifications,
-      // while branch-restricted admins only receive notifications for their own branch.
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (parsedBranchId) {
+      // Only verified Super Admins (role = 'admin' AND user_master.admin_type = 1) with NULL branch_id
+      // receive cross-branch broadcasts; all non-SuperAdmin devices are strictly isolated by branch_id.
+      query += ` AND (udt.branch_id = ? OR (udt.branch_id IS NULL AND udt.role = 'admin' AND um.admin_type = 1))`;
       params.push(parsedBranchId);
     }
 
@@ -361,11 +367,21 @@ class DeviceTokenModel {
     const includesParents = !filterByRole || normalizedRoles.includes('parent');
     if (includesParents && schoolId) {
       try {
-        let pSql = `SELECT id FROM parent_info WHERE school_id = ? AND status = 1`;
+        let pSql = `SELECT p.id FROM parent_info p WHERE p.school_id = ? AND p.status = 1`;
         const pParams = [schoolId];
-        if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-          pSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-          pParams.push(parsedBranchId);
+        if (parsedBranchId) {
+          pSql += ` AND (
+            p.branch_id = ?
+            OR EXISTS (
+              SELECT 1 FROM student_to_parent stp
+              JOIN student_master s ON stp.student_id = s.id
+              WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
+                AND s.school_id = p.school_id
+                AND (s.status = 1 OR s.status = '1')
+                AND s.branch_id = ?
+            )
+          )`;
+          pParams.push(parsedBranchId, parsedBranchId);
         }
         const [schoolParentRows] = await pool.query(pSql, pParams);
         const schoolParentIds = (schoolParentRows || []).map((r) => Number(r.id)).filter((x) => x > 0);
@@ -416,23 +432,28 @@ class DeviceTokenModel {
       const params = [];
       for (const role of nonParentRoles) {
         const ids = Array.from(roleMap[role]);
-        clauses.push(`(role = ? AND user_id IN (${ids.map(() => '?').join(',')}))`);
+        clauses.push(`(udt.role = ? AND udt.user_id IN (${ids.map(() => '?').join(',')}))`);
         params.push(role, ...ids);
       }
 
       let query = `
-        SELECT id, school_id, branch_id, user_id, role, device_type, token, endpoint_hash, device_name, last_used_at
-        FROM user_device_tokens
-        WHERE is_active = 1 AND (${clauses.join(' OR ')})
+        SELECT udt.id, udt.school_id, udt.branch_id, udt.user_id, udt.role, udt.device_type, udt.token, udt.endpoint_hash, udt.device_name, udt.last_used_at
+        FROM user_device_tokens udt
+        LEFT JOIN user_master um
+          ON udt.role = 'admin'
+         AND um.id = udt.user_id
+         AND um.school_id = udt.school_id
+         AND um.status = 1
+        WHERE udt.is_active = 1 AND (${clauses.join(' OR ')})
       `;
       if (schoolId) {
-        query += ` AND school_id = ?`;
+        query += ` AND udt.school_id = ?`;
         params.push(schoolId);
       }
 
-      const parsedBranchId = branchId && branchId !== 'all' ? parseInt(branchId, 10) : null;
-      if (parsedBranchId && !isNaN(parsedBranchId) && parsedBranchId > 0) {
-        query += ` AND (branch_id = ? OR branch_id IS NULL)`;
+      const parsedBranchId = DataScope.parseBranchId(branchId);
+      if (parsedBranchId) {
+        query += ` AND (udt.branch_id = ? OR (udt.branch_id IS NULL AND udt.role = 'admin' AND um.admin_type = 1))`;
         params.push(parsedBranchId);
       }
 

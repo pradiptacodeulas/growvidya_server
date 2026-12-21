@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
+const DataScope = require('../utils/dataScope.util');
 
 class ParentModel {
   static _linksRepaired = false;
@@ -177,10 +178,11 @@ class ParentModel {
        FROM parent_info p
        LEFT JOIN parent_master pm ON p.parent_id = pm.id
        JOIN school_master sch ON p.school_id = sch.id
-       LEFT JOIN branch_master brm ON p.branch_id = brm.id
+       LEFT JOIN branch_master brm ON p.branch_id = brm.id AND brm.school_id = p.school_id
        WHERE p.parent_id = ?
          AND p.status = 1
          AND sch.status != 4
+         AND (p.branch_id IS NULL OR (brm.id IS NOT NULL AND brm.status != 4))
        ORDER BY p.id ASC`,
       [id]
     );
@@ -225,6 +227,7 @@ class ParentModel {
 
   static async getAll(schoolId, { search = '', name = '', email = '', classId = '', sectionId = '', status = '', branchId = null, limit = 12, offset = 0 } = {}) {
     await ParentModel.repairCorruptedStudentParentLinks();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `
       SELECT 
         p.id,
@@ -253,13 +256,15 @@ class ParentModel {
       FROM parent_info p
       LEFT JOIN parent_master pm ON p.parent_id = pm.id
       LEFT JOIN branch_master brm_p ON p.branch_id = brm_p.id
-      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1
-      LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4
+      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1 AND stp.school_id = p.school_id
+      LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4 AND s.school_id = p.school_id${cleanBranchId ? ' AND s.branch_id = ?' : ''}
       LEFT JOIN branch_master brm ON s.branch_id = brm.id
       WHERE (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
 
-    const params = [schoolId, schoolId];
+    const params = [];
+    if (cleanBranchId) params.push(cleanBranchId);
+    params.push(schoolId, schoolId);
 
     if (String(status) === '1' || String(status).toLowerCase() === 'active') {
       sql += ` AND p.status = 1`;
@@ -294,9 +299,9 @@ class ParentModel {
       params.push(sectionId);
     }
 
-    if (branchId) {
-      sql += ` AND (p.branch_id = ? OR (p.branch_id IS NULL AND (s.branch_id = ? OR s.branch_id IS NULL)))`;
-      params.push(Number(branchId), Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND p.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     sql += ` GROUP BY p.id ORDER BY p.id DESC LIMIT ? OFFSET ?`;
@@ -309,11 +314,13 @@ class ParentModel {
       SELECT COUNT(DISTINCT p.id) AS total
       FROM parent_info p
       LEFT JOIN parent_master pm ON p.parent_id = pm.id
-      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1
-      LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4
+      LEFT JOIN student_to_parent stp ON (p.id = stp.father_id OR p.id = stp.mother_id OR p.id = stp.guardian_id) AND stp.status = 1 AND stp.school_id = p.school_id
+      LEFT JOIN student_master s ON stp.student_id = s.id AND s.status != 4 AND s.school_id = p.school_id${cleanBranchId ? ' AND s.branch_id = ?' : ''}
       WHERE (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
-    const countParams = [schoolId, schoolId];
+    const countParams = [];
+    if (cleanBranchId) countParams.push(cleanBranchId);
+    countParams.push(schoolId, schoolId);
 
     if (String(status) === '1' || String(status).toLowerCase() === 'active') {
       countSql += ` AND p.status = 1`;
@@ -348,9 +355,9 @@ class ParentModel {
       countParams.push(sectionId);
     }
 
-    if (branchId) {
-      countSql += ` AND (p.branch_id = ? OR (p.branch_id IS NULL AND (s.branch_id = ? OR s.branch_id IS NULL)))`;
-      countParams.push(Number(branchId), Number(branchId));
+    if (cleanBranchId) {
+      countSql += ` AND p.branch_id = ?`;
+      countParams.push(cleanBranchId);
     }
 
     const [countRows] = await pool.query(countSql, countParams);
@@ -361,6 +368,7 @@ class ParentModel {
 
   static async getById(id, schoolId, branchId = null) {
     await ParentModel.repairCorruptedStudentParentLinks();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `
       SELECT 
         p.*,
@@ -377,15 +385,16 @@ class ParentModel {
       WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4
     `;
     const params = [id, schoolId, schoolId];
-    if (branchId) {
-      sql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND p.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     sql += ` LIMIT 1`;
     const [rows] = await pool.query(sql, params);
     if (!rows[0]) return null;
 
     const parent = rows[0];
+    const effectiveBranchId = cleanBranchId || DataScope.parseBranchId(parent.branch_id);
 
     parent.address = {
       address1: parent.address1 || null,
@@ -400,11 +409,15 @@ class ParentModel {
       city_name: parent.city_name || '',
     };
 
-    // Resolve both father and mother through student_to_parent link if available
-    const [stpRows] = await pool.query(
-      `SELECT father_id, mother_id FROM student_to_parent WHERE (father_id = ? OR mother_id = ?) AND status != 4 LIMIT 1`,
-      [id, id]
-    );
+    // Resolve both father and mother through student_to_parent link if available (strictly school & branch scoped)
+    let stpSql = `SELECT father_id, mother_id FROM student_to_parent WHERE (father_id = ? OR mother_id = ?) AND (school_id = ? OR ? IS NULL) AND status != 4`;
+    const stpParams = [id, id, schoolId, schoolId];
+    if (effectiveBranchId) {
+      stpSql += ` AND branch_id = ?`;
+      stpParams.push(effectiveBranchId);
+    }
+    stpSql += ` LIMIT 1`;
+    const [stpRows] = await pool.query(stpSql, stpParams);
 
     let father = null;
     let mother = null;
@@ -414,9 +427,9 @@ class ParentModel {
       if (father_id) {
         let fSql = `SELECT p.*, pm.email AS email FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
         const fParams = [father_id, schoolId, schoolId];
-        if (branchId) {
-          fSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
-          fParams.push(Number(branchId));
+        if (cleanBranchId) {
+          fSql += ` AND p.branch_id = ?`;
+          fParams.push(cleanBranchId);
         }
         const [fRows] = await pool.query(fSql, fParams);
         if (fRows.length > 0) father = fRows[0];
@@ -424,9 +437,9 @@ class ParentModel {
       if (mother_id) {
         let mSql = `SELECT p.*, pm.email AS email FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
         const mParams = [mother_id, schoolId, schoolId];
-        if (branchId) {
-          mSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
-          mParams.push(Number(branchId));
+        if (cleanBranchId) {
+          mSql += ` AND p.branch_id = ?`;
+          mParams.push(cleanBranchId);
         }
         const [mRows] = await pool.query(mSql, mParams);
         if (mRows.length > 0) mother = mRows[0];
@@ -472,7 +485,7 @@ class ParentModel {
         s.section AS section_id,
         s.picture
       FROM student_to_parent stp
-      JOIN student_master s ON stp.student_id = s.id
+      JOIN student_master s ON stp.student_id = s.id AND stp.school_id = s.school_id
       LEFT JOIN gender_master g ON g.id = s.gender
       LEFT JOIN class_master cm ON s.class = cm.id
       LEFT JOIN section_master sec ON s.section = sec.id
@@ -481,9 +494,9 @@ class ParentModel {
         AND stp.status != 4 AND s.status != 4
     `;
     const childrenParams = [id, id, id, schoolId, schoolId];
-    if (branchId) {
-      childrenSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-      childrenParams.push(Number(branchId));
+    if (cleanBranchId) {
+      childrenSql += ` AND s.branch_id = ?`;
+      childrenParams.push(cleanBranchId);
     }
     childrenSql += ` GROUP BY s.id ORDER BY (s.status = 1) DESC, s.id DESC`;
     const [children] = await pool.query(childrenSql, childrenParams);
@@ -540,14 +553,30 @@ class ParentModel {
       status = 1,
     } = data;
 
-    const finalBranchId = branchId || data.branch_id || data.branchId || null;
+    const candidateBranchId = DataScope.parseBranchId(branchId ?? data.branch_id ?? data.branchId);
+    let finalBranchId = null;
+    if (candidateBranchId) {
+      const [bRows] = await pool.query(
+        'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
+        [candidateBranchId, schoolId]
+      );
+      if (!bRows || bRows.length === 0) {
+        const err = new Error('Invalid branch selected for this school.');
+        err.statusCode = 400;
+        throw err;
+      }
+      finalBranchId = Number(bRows[0].id);
+    } else {
+      finalBranchId = await DataScope.getMainBranchId(schoolId);
+    }
+
     const cleanEmail = ParentModel.normalizeEmail(email);
     const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
 
     const savedPic = picture
       ? await saveBase64File(picture, 'parent/profile', 'Parent-Profile', {
           schoolId,
-          branchId: finalBranchId ? Number(finalBranchId) : null,
+          branchId: finalBranchId,
         })
       : null;
 
@@ -567,7 +596,7 @@ class ParentModel {
     const [result] = await pool.query(sql, [
       parentAccountId,
       schoolId,
-      finalBranchId ? Number(finalBranchId) : null,
+      finalBranchId,
       first_name,
       last_name,
       cleanPhone,
@@ -608,20 +637,21 @@ class ParentModel {
       status = 1,
     } = data;
 
-    const finalBranchId = branchId || data.branch_id || data.branchId || null;
+    const filterBranchId = DataScope.parseBranchId(branchId);
     const cleanEmail = ParentModel.normalizeEmail(email);
     const cleanPhone = phone && String(phone).trim() ? String(phone).trim() : null;
 
-    let currentRowSql = `SELECT p.id, p.parent_id, pm.email AS email, p.picture FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
+    let currentRowSql = `SELECT p.id, p.parent_id, p.branch_id, pm.email AS email, p.picture FROM parent_info p LEFT JOIN parent_master pm ON p.parent_id = pm.id WHERE p.id = ? AND (p.school_id = ? OR ? IS NULL) AND p.status != 4`;
     const currentRowParams = [id, schoolId, schoolId];
-    if (finalBranchId) {
-      currentRowSql += ` AND (p.branch_id = ? OR p.branch_id IS NULL)`;
-      currentRowParams.push(Number(finalBranchId));
+    if (filterBranchId) {
+      currentRowSql += ` AND p.branch_id = ?`;
+      currentRowParams.push(filterBranchId);
     }
     const [currentRows] = await pool.query(currentRowSql + ' LIMIT 1', currentRowParams);
     if (!currentRows || currentRows.length === 0) return false;
 
     const currentRow = currentRows[0];
+    const parentBranchId = DataScope.parseBranchId(currentRow.branch_id) || filterBranchId || null;
     const currentEmail = ParentModel.normalizeEmail(currentRow.email);
     const oldParentAccountId = currentRow.parent_id ? Number(currentRow.parent_id) : null;
     let nextParentAccountId = oldParentAccountId;
@@ -689,11 +719,12 @@ class ParentModel {
 
     const oldParentPic = currentRow.picture || null;
     let nextParentPic = undefined;
+    const isNewBase64Pic = typeof picture === 'string' && picture.startsWith('data:');
     if (picture !== undefined) {
       nextParentPic = picture
         ? await saveBase64File(picture, 'parent/profile', 'Parent-Profile', {
             schoolId,
-            branchId: finalBranchId ? Number(finalBranchId) : null,
+            branchId: parentBranchId,
           })
         : null;
       sql += `, picture = ?`;
@@ -703,45 +734,59 @@ class ParentModel {
     sql += ` WHERE id = ? AND (school_id = ? OR ? IS NULL)`;
     params.push(id, schoolId, schoolId);
 
-    if (finalBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(finalBranchId));
+    if (filterBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(filterBranchId);
     }
 
     const [result] = await pool.query(sql, params);
-    if (result.affectedRows > 0 && picture !== undefined && oldParentPic && oldParentPic !== nextParentPic) {
-      await hardDeleteFile(oldParentPic, { schoolId });
+    if (!result || result.affectedRows === 0) {
+      if (isNewBase64Pic && nextParentPic && nextParentPic !== oldParentPic) {
+        await hardDeleteFile(nextParentPic, { schoolId, branchId: parentBranchId }).catch(() => {});
+      }
+      return false;
     }
-    if (result.affectedRows > 0 && oldParentAccountId && oldParentAccountId !== nextParentAccountId) {
+
+    if (picture !== undefined && oldParentPic && oldParentPic !== nextParentPic) {
+      await hardDeleteFile(oldParentPic, { schoolId, branchId: parentBranchId });
+    }
+    if (oldParentAccountId && oldParentAccountId !== nextParentAccountId) {
       await ParentModel.cleanupOrphanedCredential(oldParentAccountId).catch(() => {});
     }
-    return result.affectedRows > 0;
+    return true;
   }
 
   static async delete(id, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let oldParentPic = null;
+    let oldParentBranchId = null;
     try {
-      let picSql = `SELECT picture FROM parent_info WHERE id = ? AND (school_id = ? OR ? IS NULL) AND status != 4`;
+      let picSql = `SELECT picture, branch_id FROM parent_info WHERE id = ? AND (school_id = ? OR ? IS NULL) AND status != 4`;
       const picParams = [id, schoolId, schoolId];
-      if (branchId) {
-        picSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        picParams.push(Number(branchId));
+      if (cleanBranchId) {
+        picSql += ` AND branch_id = ?`;
+        picParams.push(cleanBranchId);
       }
       const [pRows] = await pool.query(picSql + ' LIMIT 1', picParams);
       oldParentPic = pRows?.[0]?.picture || null;
+      oldParentBranchId = DataScope.parseBranchId(pRows?.[0]?.branch_id);
     } catch (_) {}
 
     // Soft-delete ONLY this school/branch profile in parent_info; never touch parent_master.
-    let sql = `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND (school_id = ? OR ? IS NULL)`;
+    let sql = `UPDATE parent_info SET status = 4, picture = NULL WHERE id = ? AND (school_id = ? OR ? IS NULL) AND status != 4`;
     const params = [id, schoolId, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
+    if (!result || result.affectedRows === 0) {
+      return false;
+    }
 
-    if (result.affectedRows > 0 && oldParentPic) {
-      await hardDeleteFile(oldParentPic, { schoolId: Number(schoolId) || null }).catch(() => {});
+    const deleteBranchId = cleanBranchId || oldParentBranchId || null;
+    if (oldParentPic) {
+      await hardDeleteFile(oldParentPic, { schoolId: Number(schoolId) || null, branchId: deleteBranchId }).catch(() => {});
     }
 
     // Detach ONLY the deleted parent's reference from student_to_parent so the other parent's
@@ -754,9 +799,9 @@ class ParentModel {
                             AND (school_id = ? OR ? IS NULL)
                             AND status != 4`;
       const stpSelectParams = [deletedId, deletedId, deletedId, schoolId, schoolId];
-      if (branchId) {
-        stpSelectSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        stpSelectParams.push(Number(branchId));
+      if (cleanBranchId) {
+        stpSelectSql += ` AND branch_id = ?`;
+        stpSelectParams.push(cleanBranchId);
       }
       const [linkedRows] = await pool.query(stpSelectSql, stpSelectParams);
 
@@ -775,40 +820,86 @@ class ParentModel {
         await pool.query(
           `UPDATE student_to_parent
            SET father_id = ?, mother_id = ?, guardian_id = ?, status = ?
-           WHERE id = ?`,
-          [nextFatherId, nextMotherId, nextGuardianId, nextStatus, row.id]
+           WHERE id = ? AND (school_id = ? OR ? IS NULL)`,
+          [nextFatherId, nextMotherId, nextGuardianId, nextStatus, row.id, schoolId, schoolId]
         );
       }
     } catch (e) {
       console.error('Error updating student_to_parent links on parent delete:', e.message);
     }
 
-    return result.affectedRows > 0;
+    return true;
   }
 
   static async linkStudentToParent(schoolId, { student_id, father_id = null, mother_id = null, guardian_id = null, branch_id = null, branchId = null }) {
-    let finalBranchId = branch_id || branchId;
-    if (!finalBranchId) {
-      const [stRows] = await pool.query(`SELECT branch_id FROM student_master WHERE id = ?`, [student_id]);
-      finalBranchId = stRows[0]?.branch_id || null;
+    const scopedBranchId = DataScope.parseBranchId(branch_id ?? branchId);
+
+    // 1. Verify student exists within school (+ branch scope when set)
+    let stSql = `SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
+    const stParams = [student_id, schoolId];
+    if (scopedBranchId) {
+      stSql += ` AND branch_id = ?`;
+      stParams.push(scopedBranchId);
+    }
+    stSql += ` LIMIT 1`;
+    const [stRows] = await pool.query(stSql, stParams);
+    if (!stRows || stRows.length === 0) {
+      const err = new Error('Student not found or unauthorized for this branch.');
+      err.statusCode = 404;
+      throw err;
     }
 
-    const [existing] = await pool.query(
-      `SELECT id FROM student_to_parent WHERE student_id = ? AND (school_id = ? OR ? IS NULL)`,
-      [student_id, schoolId, schoolId]
+    const finalBranchId =
+      DataScope.parseBranchId(stRows[0].branch_id) ||
+      scopedBranchId ||
+      (await DataScope.getMainBranchId(schoolId));
+
+    // 2. Verify every provided non-null parent belongs to the same school & student's branch
+    const parentIdsToVerify = Array.from(
+      new Set(
+        [father_id, mother_id, guardian_id]
+          .filter((pid) => pid !== null && pid !== undefined && String(pid).trim() !== '' && Number(pid) > 0)
+          .map((pid) => Number(pid))
+      )
     );
+    if (parentIdsToVerify.length > 0) {
+      const placeholders = parentIdsToVerify.map(() => '?').join(',');
+      let pCheckSql = `SELECT id FROM parent_info WHERE id IN (${placeholders}) AND school_id = ? AND status != 4`;
+      const pCheckParams = [...parentIdsToVerify, schoolId];
+      if (finalBranchId) {
+        pCheckSql += ` AND branch_id = ?`;
+        pCheckParams.push(finalBranchId);
+      }
+      const [pCheckRows] = await pool.query(pCheckSql, pCheckParams);
+      if (!pCheckRows || pCheckRows.length !== parentIdsToVerify.length) {
+        const err = new Error('One or more selected parents do not belong to this student\'s branch.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    let existingSql = `SELECT id FROM student_to_parent WHERE student_id = ? AND school_id = ?`;
+    const existingParams = [student_id, schoolId];
+    if (finalBranchId) {
+      existingSql += ` AND branch_id = ?`;
+      existingParams.push(finalBranchId);
+    }
+    const [existing] = await pool.query(existingSql, existingParams);
 
     if (existing.length > 0) {
       const nextStatus = father_id || mother_id || guardian_id ? 1 : 4;
-      const [result] = await pool.query(
-        `UPDATE student_to_parent SET father_id = ?, mother_id = ?, guardian_id = ?, branch_id = COALESCE(branch_id, ?), status = ? WHERE student_id = ? AND (school_id = ? OR ? IS NULL)`,
-        [father_id, mother_id, guardian_id, finalBranchId ? Number(finalBranchId) : null, nextStatus, student_id, schoolId, schoolId]
-      );
+      let updSql = `UPDATE student_to_parent SET father_id = ?, mother_id = ?, guardian_id = ?, branch_id = COALESCE(branch_id, ?), status = ? WHERE student_id = ? AND school_id = ?`;
+      const updParams = [father_id || null, mother_id || null, guardian_id || null, finalBranchId, nextStatus, student_id, schoolId];
+      if (finalBranchId) {
+        updSql += ` AND branch_id = ?`;
+        updParams.push(finalBranchId);
+      }
+      const [result] = await pool.query(updSql, updParams);
       return result.affectedRows > 0;
     } else {
       const [result] = await pool.query(
         `INSERT INTO student_to_parent (school_id, branch_id, student_id, father_id, mother_id, guardian_id, status) VALUES (?, ?, ?, ?, ?, ?, 1)`,
-        [schoolId, finalBranchId ? Number(finalBranchId) : null, student_id, father_id, mother_id, guardian_id]
+        [schoolId, finalBranchId, student_id, father_id || null, mother_id || null, guardian_id || null]
       );
       return result.insertId;
     }
@@ -1059,16 +1150,20 @@ class ParentModel {
     const ids = [Number(studentId)];
     try {
       const [stuRows] = await pool.query(
-        `SELECT admission_number, school_id FROM student_master WHERE id = ? LIMIT 1`,
+        `SELECT admission_number, school_id, branch_id FROM student_master WHERE id = ? LIMIT 1`,
         [studentId]
       );
       const admNo = stuRows?.[0]?.admission_number ? String(stuRows[0].admission_number).trim() : '';
       const effectiveSchoolId = schoolId || stuRows?.[0]?.school_id || null;
+      const studentBranchId = DataScope.parseBranchId(stuRows?.[0]?.branch_id);
       if (admNo && effectiveSchoolId) {
-        const [allRows] = await pool.query(
-          `SELECT id FROM student_master WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?)) AND status != 4`,
-          [effectiveSchoolId, admNo]
-        );
+        let sessSql = `SELECT id FROM student_master WHERE school_id = ? AND LOWER(TRIM(admission_number)) = LOWER(TRIM(?)) AND status != 4`;
+        const sessParams = [effectiveSchoolId, admNo];
+        if (studentBranchId) {
+          sessSql += ` AND branch_id = ?`;
+          sessParams.push(studentBranchId);
+        }
+        const [allRows] = await pool.query(sessSql, sessParams);
         for (const r of allRows || []) {
           if (r.id && !ids.includes(Number(r.id))) {
             ids.push(Number(r.id));
@@ -1080,6 +1175,7 @@ class ParentModel {
   }
 
   static async getChildFullProfile(studentId, schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let sql = `
       SELECT 
         s.*,
@@ -1117,9 +1213,9 @@ class ParentModel {
       WHERE s.id = ? AND (s.school_id = ? OR ? IS NULL) AND s.status != 4
     `;
     const params = [studentId, schoolId, schoolId];
-    if (branchId) {
-      sql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      sql += ` AND s.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     sql += ` LIMIT 1`;
 
@@ -1584,8 +1680,8 @@ class ParentModel {
         `;
         const esmParams = [res.exam_id, res.class_id, schoolId, schoolId];
         if (effectiveBranchId) {
-          esmSql += ` AND (branch_id = ? OR branch_id IS NULL) ORDER BY (branch_id = ?) DESC, id DESC LIMIT 1`;
-          esmParams.push(effectiveBranchId, effectiveBranchId);
+          esmSql += ` AND branch_id = ? ORDER BY id DESC LIMIT 1`;
+          esmParams.push(Number(effectiveBranchId));
         } else {
           esmSql += ` ORDER BY id DESC LIMIT 1`;
         }
@@ -1818,6 +1914,15 @@ class ParentModel {
         (options.limit !== undefined && options.limit !== null && options.limit !== ''));
 
     try {
+      let resolvedBranchId = DataScope.parseBranchId(options?.branchId ?? options?.branch_id);
+      if (!resolvedBranchId && studentId) {
+        const [stRows] = await pool.query(
+          `SELECT branch_id FROM student_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1`,
+          [studentId, schoolId, schoolId]
+        );
+        resolvedBranchId = DataScope.parseBranchId(stRows?.[0]?.branch_id);
+      }
+
       const fromAndJoins = `
          FROM study_materials sm
          LEFT JOIN subject_master sub ON sm.subject_id = sub.id
@@ -1825,12 +1930,16 @@ class ParentModel {
          LEFT JOIN section_master sec ON sm.section_id = sec.id
          LEFT JOIN material_types mt ON sm.material_type_id = mt.id
       `;
-      const baseWhere = `
+      let baseWhere = `
          WHERE (sm.class_id = ? OR sm.class_id IS NULL OR ? IS NULL)
            AND (sm.school_id = ? OR ? IS NULL)
            AND sm.status = 1
       `;
       const baseParams = [classId, classId, schoolId, schoolId];
+      if (resolvedBranchId) {
+        baseWhere += ` AND sm.branch_id = ?`;
+        baseParams.push(resolvedBranchId);
+      }
 
       const selectCols = `
         SELECT
@@ -1974,10 +2083,18 @@ class ParentModel {
     }
   }
 
-  static async getChildTimetable(studentId, schoolId, classId, sectionId) {
+  static async getChildTimetable(studentId, schoolId, classId, sectionId, branchId = null) {
     try {
+      let resolvedBranchId = DataScope.parseBranchId(branchId);
+      if (!resolvedBranchId && studentId) {
+        const [stRows] = await pool.query(
+          `SELECT branch_id FROM student_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1`,
+          [studentId, schoolId, schoolId]
+        );
+        resolvedBranchId = DataScope.parseBranchId(stRows?.[0]?.branch_id);
+      }
       const AcademicModel = require('./academic.model');
-      return await AcademicModel.getRoutines(schoolId, { classId, sectionId });
+      return await AcademicModel.getRoutines(schoolId, { classId, sectionId, branchId: resolvedBranchId });
     } catch (e) {
       console.error('Error fetching child timetable:', e);
       return [];
@@ -2090,9 +2207,16 @@ class ParentModel {
           hn.hostel_fee,
           rm.room_number
          FROM student_hostel sh
-         LEFT JOIN hostel_name_master hn ON sh.hostel_name = hn.id
-         LEFT JOIN hostel_room_master rm ON (sh.room_number = rm.id OR sh.room_number = rm.room_number)
-         LEFT JOIN academic_year_master ay ON (sh.academic_year = ay.id OR sh.academic_year = ay.academic_year)
+         LEFT JOIN student_master s ON sh.student_id = s.id AND s.school_id = sh.school_id
+         LEFT JOIN hostel_name_master hn ON sh.hostel_name = hn.id AND hn.school_id = sh.school_id
+         LEFT JOIN hostel_room_master rm
+           ON (sh.room_number = rm.id OR (sh.room_number = rm.room_number AND rm.hostel_id = sh.hostel_name))
+          AND rm.school_id = sh.school_id
+          AND (COALESCE(sh.branch_id, s.branch_id) IS NULL OR rm.branch_id = COALESCE(sh.branch_id, s.branch_id))
+         LEFT JOIN academic_year_master ay
+           ON (sh.academic_year = ay.id OR sh.academic_year = ay.academic_year)
+          AND ay.school_id = sh.school_id
+          AND (COALESCE(sh.branch_id, s.branch_id) IS NULL OR ay.branch_id = COALESCE(sh.branch_id, s.branch_id))
          WHERE sh.student_id = ? AND (sh.school_id = ? OR ? IS NULL) AND sh.status = 1 AND sh.hostel_name > 0
          LIMIT 1`,
         [studentId, schoolId, schoolId]
@@ -2446,18 +2570,21 @@ class ParentModel {
       }
       let oldChildPic = null;
       let nextChildPic = null;
+      let studentBranchId = null;
       if (picture !== undefined && picture) {
         try {
           const [sRows] = await pool.query(
-            'SELECT picture FROM student_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
+            'SELECT picture, branch_id FROM student_master WHERE id = ? AND (school_id = ? OR ? IS NULL) LIMIT 1',
             [studentId, schoolId, schoolId]
           );
           oldChildPic = sRows?.[0]?.picture || null;
+          studentBranchId = DataScope.parseBranchId(sRows?.[0]?.branch_id);
         } catch (_) {}
 
         if (String(picture).startsWith('data:image')) {
           const savedPic = await saveBase64File(picture, 'student/student_pic', 'Profile', {
             schoolId,
+            branchId: studentBranchId,
           });
           if (savedPic) {
             nextChildPic = savedPic;
@@ -2480,7 +2607,7 @@ class ParentModel {
           params
         );
         if (nextChildPic && oldChildPic && oldChildPic !== nextChildPic) {
-          await hardDeleteFile(oldChildPic, { schoolId });
+          await hardDeleteFile(oldChildPic, { schoolId, branchId: studentBranchId });
         }
       }
 

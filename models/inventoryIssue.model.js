@@ -168,17 +168,6 @@ class InventoryIssueModel {
     try {
       await conn.beginTransaction();
 
-      if (idempotencyKey) {
-        const [existing] = await conn.query(
-          `SELECT id, issue_number, fee_invoice_id FROM inv_issues WHERE school_id = ? AND idempotency_key = ? LIMIT 1`,
-          [schoolId, idempotencyKey]
-        );
-        if (existing.length > 0) {
-          await conn.rollback();
-          return existing[0];
-        }
-      }
-
       const [storeRows] = await conn.query(
         `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [storeId, schoolId]
@@ -188,8 +177,25 @@ class InventoryIssueModel {
         err.statusCode = 400;
         throw err;
       }
-      const branchId = storeRows[0].branch_id || resolvedBranchId;
-      const settings = await InventorySettingModel.getSettings(schoolId, conn);
+      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
+      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
+        const err = new Error('Selected store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
+
+      if (idempotencyKey) {
+        const [existing] = await conn.query(
+          `SELECT id, issue_number, fee_invoice_id FROM inv_issues WHERE school_id = ? AND branch_id = ? AND idempotency_key = ? LIMIT 1`,
+          [schoolId, branchId, idempotencyKey]
+        );
+        if (existing.length > 0) {
+          await conn.rollback();
+          return existing[0];
+        }
+      }
+      const settings = await InventorySettingModel.getSettings(schoolId, branchId, conn);
 
       // Resolve recipient exclusive-arc ID
       const studentId = recipientType === 'STUDENT' && payload.student_id ? Number(payload.student_id) : null;
@@ -205,16 +211,54 @@ class InventoryIssueModel {
         throw err;
       }
 
+      // Strictly verify recipient belongs to (schoolId, branchId)
+      const recipientTableMap = {
+        STUDENT: { table: 'student_master', id: studentId, label: 'Student' },
+        TEACHER: { table: 'teacher_master', id: teacherId, label: 'Teacher' },
+        STAFF: { table: 'user_master', id: staffId, label: 'Staff member' },
+        ADMIN_USER: { table: 'user_master', id: userId, label: 'Admin user' },
+        HOSTEL_ROOM: { table: 'hostel_room_master', id: hostelRoomId, label: 'Hostel room' },
+        TRANSPORT_BUS: { table: 'bus_master', id: busId, label: 'Transport vehicle' },
+      };
+      const recCheck = recipientTableMap[recipientType];
+      if (!recCheck || !recCheck.id) {
+        const err = new Error(`Unsupported recipient type "${recipientType}".`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const [recRows] = await conn.query(
+        `SELECT id FROM \`${recCheck.table}\` WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+        [recCheck.id, schoolId, branchId]
+      );
+      if (recRows.length === 0) {
+        const err = new Error(`${recCheck.label} not found or does not belong to this campus branch.`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      // Validate optional requisition belongs to (schoolId, branchId)
+      if (payload.requisition_id) {
+        const [reqRows] = await conn.query(
+          `SELECT id FROM inv_requisitions WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+          [Number(payload.requisition_id), schoolId, branchId]
+        );
+        if (reqRows.length === 0) {
+          const err = new Error('Linked requisition not found or does not belong to this campus branch.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
       // Build line items either from kit_bundle_id or explicit payload.items
       let rawItems = Array.isArray(payload.items) ? payload.items : [];
       let kitBundle = null;
       if (kitBundleId) {
         const [kbRows] = await conn.query(
-          `SELECT * FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-          [kitBundleId, schoolId]
+          `SELECT * FROM inv_kit_bundles WHERE id = ? AND school_id = ? AND status = 1 AND branch_id = ? LIMIT 1`,
+          [kitBundleId, schoolId, branchId]
         );
         if (kbRows.length === 0) {
-          const err = new Error('Selected Academic Kit Bundle is invalid or inactive.');
+          const err = new Error('Selected Academic Kit Bundle is invalid, inactive, or not accessible for this campus.');
           err.statusCode = 400;
           throw err;
         }
@@ -240,6 +284,7 @@ class InventoryIssueModel {
 
       const issueNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_issues',
         'issue_number',
         'issue_prefix',
@@ -294,12 +339,12 @@ class InventoryIssueModel {
                   COALESCE(it.is_returnable_default, 0) AS is_returnable_default
            FROM inv_items i
            LEFT JOIN inv_item_types it ON i.item_type_id = it.id
-           WHERE i.id = ? AND i.school_id = ? AND i.status = 1
+           WHERE i.id = ? AND i.school_id = ? AND i.status = 1 AND i.branch_id = ?
            LIMIT 1`,
-          [itemId, schoolId]
+          [itemId, schoolId, branchId]
         );
         if (itemRows.length === 0) {
-          const err = new Error(`Catalog item #${itemId} is invalid or inactive.`);
+          const err = new Error(`Catalog item #${itemId} is invalid, inactive, or not accessible for this campus.`);
           err.statusCode = 400;
           throw err;
         }
@@ -523,8 +568,8 @@ class InventoryIssueModel {
         Number(settings?.auto_create_student_invoice ?? 1) === 1
       ) {
         const [stuRows] = await conn.query(
-          `SELECT id, class, section, academic_year, branch_id FROM student_master WHERE id = ? AND school_id = ? LIMIT 1`,
-          [studentId, schoolId]
+          `SELECT id, class, section, academic_year, branch_id FROM student_master WHERE id = ? AND school_id = ? AND branch_id = ? LIMIT 1`,
+          [studentId, schoolId, branchId]
         );
         const stu = stuRows[0];
         if (stu) {
@@ -584,8 +629,8 @@ class InventoryIssueModel {
 
       if (payload.requisition_id) {
         await conn.query(
-          `UPDATE inv_requisitions SET req_status = 'FULFILLED' WHERE id = ? AND school_id = ?`,
-          [Number(payload.requisition_id), schoolId]
+          `UPDATE inv_requisitions SET req_status = 'FULFILLED' WHERE id = ? AND school_id = ? AND branch_id = ?`,
+          [Number(payload.requisition_id), schoolId, branchId]
         );
       }
 
@@ -673,11 +718,12 @@ class InventoryIssueModel {
     return rows;
   }
 
-  static async processReturn(schoolId, resolvedBranchId, actorUserId, payload) {
+  static async processReturn(schoolId, resolvedBranchId, actorUserId, payload, scopedBranchId = null) {
     const issueItemId = Number(payload.issue_item_id);
     const returnedQty = Math.max(0.0001, parseFloat(payload.returned_qty) || 1);
     const disposition = String(payload.return_disposition || 'GOOD_RESTOCK').toUpperCase();
     const penaltyAmount = Math.max(0, parseFloat(payload.penalty_amount) || 0);
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
 
     if (!issueItemId) {
       const err = new Error('Issued line item ID is required to process a return.');
@@ -689,18 +735,26 @@ class InventoryIssueModel {
     try {
       await conn.beginTransaction();
 
-      const [iiRows] = await conn.query(
-        `SELECT ii.*, iss.store_id, iss.branch_id, iss.issue_number, iss.recipient_type, iss.student_id, iss.academic_year_id,
-                i.item_name, i.fee_component_id
-         FROM inv_issue_items ii
-         INNER JOIN inv_issues iss ON ii.issue_id = iss.id
-         INNER JOIN inv_items i ON ii.item_id = i.id
-         WHERE ii.id = ? AND ii.school_id = ?
-         LIMIT 1 FOR UPDATE`,
-        [issueItemId, schoolId]
-      );
+      let iiSql = `
+        SELECT ii.*, iss.store_id, iss.branch_id, iss.issue_number, iss.recipient_type, iss.student_id, iss.academic_year_id,
+               i.item_name, i.fee_component_id
+        FROM inv_issue_items ii
+        INNER JOIN inv_issues iss ON ii.issue_id = iss.id
+        INNER JOIN inv_items i ON ii.item_id = i.id
+        WHERE ii.id = ? AND ii.school_id = ?
+      `;
+      const iiParams = [issueItemId, schoolId];
+      if (parsedScopedBranchId) {
+        iiSql += ` AND iss.branch_id = ?`;
+        iiParams.push(parsedScopedBranchId);
+      }
+      iiSql += ` LIMIT 1 FOR UPDATE`;
+
+      const [iiRows] = await conn.query(iiSql, iiParams);
       if (iiRows.length === 0) {
-        throw new Error('Issued item record not found.');
+        const err = new Error('Issued item record not found or does not belong to your campus branch.');
+        err.statusCode = 404;
+        throw err;
       }
       const ii = iiRows[0];
 
@@ -710,23 +764,26 @@ class InventoryIssueModel {
         (parseFloat(ii.written_off_qty) || 0);
 
       if (returnedQty > pendingQty + 0.0001) {
-        throw new Error(`Return quantity (${returnedQty}) exceeds unreturned quantity (${pendingQty}).`);
+        const err = new Error(`Return quantity (${returnedQty}) exceeds unreturned quantity (${pendingQty}).`);
+        err.statusCode = 400;
+        throw err;
       }
 
       const returnToStoreId = Number(payload.return_to_store_id || ii.store_id);
       const [retStoreRows] = await conn.query(
-        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-        [returnToStoreId, schoolId]
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1 LIMIT 1`,
+        [returnToStoreId, schoolId, ii.branch_id]
       );
       if (retStoreRows.length === 0) {
-        const err = new Error('Selected return-to store is invalid or inactive.');
+        const err = new Error('Selected return-to store is invalid, inactive, or does not belong to the issuing campus branch.');
         err.statusCode = 400;
         throw err;
       }
-      const branchId = retStoreRows[0].branch_id || ii.branch_id || resolvedBranchId;
+      const branchId = Number(ii.branch_id);
 
       const returnNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_returns',
         'return_number',
         'return_prefix',
@@ -889,8 +946,8 @@ class InventoryIssueModel {
       const nextIssueStatus = totSet >= totIss ? 'CLOSED_RETURNED' : 'PARTIALLY_RETURNED';
 
       await conn.query(
-        `UPDATE inv_issues SET issue_status = ? WHERE id = ? AND school_id = ?`,
-        [nextIssueStatus, ii.issue_id, schoolId]
+        `UPDATE inv_issues SET issue_status = ? WHERE id = ? AND school_id = ? AND branch_id = ?`,
+        [nextIssueStatus, ii.issue_id, schoolId, branchId]
       );
 
       await conn.commit();
@@ -911,7 +968,7 @@ class InventoryIssueModel {
   // =========================================================
   // 3. NO-DUES CLEARANCE CHECK (Student TC / Teacher / Staff Exit)
   // =========================================================
-  static async checkNoDues(schoolId, { recipientType = 'STUDENT', recipientId }) {
+  static async checkNoDues(schoolId, { recipientType = 'STUDENT', recipientId, branchId = null }, scopedBranchId = null) {
     const id = Number(recipientId);
     if (!id) {
       const err = new Error('Recipient ID is required for No-Dues verification.');
@@ -919,9 +976,36 @@ class InventoryIssueModel {
       throw err;
     }
 
-    let col = 'student_id';
-    if (recipientType === 'TEACHER') col = 'teacher_id';
-    else if (recipientType === 'STAFF' || recipientType === 'ADMIN_USER') col = 'staff_id';
+    const normalizedType = String(recipientType || 'STUDENT').toUpperCase();
+    const effectiveBranchId = scopedBranchId ? Number(scopedBranchId) : branchId ? Number(branchId) : null;
+
+    // Verify recipient belongs to scoped branch when branch-scoped
+    if (effectiveBranchId) {
+      let checkTable = 'student_master';
+      if (normalizedType === 'TEACHER') checkTable = 'teacher_master';
+      else if (normalizedType === 'STAFF' || normalizedType === 'ADMIN_USER') checkTable = 'user_master';
+      const [recRows] = await pool.query(
+        `SELECT id FROM \`${checkTable}\` WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+        [id, schoolId, effectiveBranchId]
+      );
+      if (recRows.length === 0) {
+        const err = new Error('Recipient not found in your campus branch.');
+        err.statusCode = 404;
+        throw err;
+      }
+    }
+
+    let recipientWhereSql = `iss.student_id = ?`;
+    const recipientParams = [id];
+    if (normalizedType === 'TEACHER') {
+      recipientWhereSql = `iss.teacher_id = ?`;
+    } else if (normalizedType === 'STAFF' || normalizedType === 'ADMIN_USER') {
+      recipientWhereSql = `(iss.staff_id = ? OR iss.user_id = ?)`;
+      recipientParams.push(id);
+    }
+
+    const issueBranchSql = effectiveBranchId ? ` AND iss.branch_id = ?` : '';
+    const issueParams = [schoolId, ...recipientParams, ...(effectiveBranchId ? [effectiveBranchId] : [])];
 
     const [unreturnedItems] = await pool.query(
       `SELECT ii.id AS issue_item_id,
@@ -941,43 +1025,72 @@ class InventoryIssueModel {
        INNER JOIN inv_items i ON ii.item_id = i.id
        LEFT JOIN inv_asset_serials a ON ii.asset_serial_id = a.id
        WHERE iss.school_id = ?
-         AND iss.\`${col}\` = ?
+         AND ${recipientWhereSql}
+         ${issueBranchSql}
          AND iss.status != 4
          AND iss.issue_status != 'CANCELLED'
          AND ii.is_returnable = 1
          AND (ii.issued_qty - ii.returned_qty - ii.written_off_qty) > 0`,
-      [schoolId, id]
+      issueParams
     );
 
     let unpaidInventoryInvoices = [];
-    if (recipientType === 'STUDENT') {
+    if (normalizedType === 'STUDENT') {
+      const fiBranchSql = effectiveBranchId ? ` AND fi.branch_id = ?` : '';
+      const issSubBranchSql = effectiveBranchId ? ` AND branch_id = ?` : '';
+      const retSubBranchSql = effectiveBranchId ? ` AND r.branch_id = ?` : '';
+      const invParams = [
+        schoolId,
+        id,
+        ...(effectiveBranchId ? [effectiveBranchId] : []),
+        schoolId,
+        id,
+        ...(effectiveBranchId ? [effectiveBranchId] : []),
+        schoolId,
+        id,
+        ...(effectiveBranchId ? [effectiveBranchId] : []),
+      ];
+
       const [invRows] = await pool.query(
         `SELECT fi.id, fi.invoice_no, fi.title, fi.total_amount, fi.paid_amount, fi.due_amount, fi.status
          FROM fee_invoices fi
          WHERE fi.school_id = ?
            AND fi.student_id = ?
+           ${fiBranchSql}
            AND fi.status != '4'
            AND fi.due_amount > 0
            AND (
-             fi.id IN (SELECT fee_invoice_id FROM inv_issues WHERE school_id = ? AND student_id = ? AND fee_invoice_id IS NOT NULL)
+             fi.id IN (SELECT fee_invoice_id FROM inv_issues WHERE school_id = ? AND student_id = ?${issSubBranchSql} AND fee_invoice_id IS NOT NULL)
              OR fi.id IN (
                SELECT r.damage_fee_invoice_id
                FROM inv_returns r
                INNER JOIN inv_issue_items ii ON r.issue_item_id = ii.id
                INNER JOIN inv_issues iss ON ii.issue_id = iss.id
-               WHERE r.school_id = ? AND iss.student_id = ? AND r.damage_fee_invoice_id IS NOT NULL
+               WHERE r.school_id = ? AND iss.student_id = ?${retSubBranchSql} AND r.damage_fee_invoice_id IS NOT NULL
              )
            )`,
-        [schoolId, id, schoolId, id, schoolId, id]
+        invParams
       );
       unpaidInventoryInvoices = invRows;
     }
 
-    const settings = await InventorySettingModel.getSettings(schoolId);
+    let settingsBranchId = effectiveBranchId;
+    if (!settingsBranchId) {
+      let lookupTable = 'student_master';
+      if (normalizedType === 'TEACHER') lookupTable = 'teacher_master';
+      else if (normalizedType === 'STAFF' || normalizedType === 'ADMIN_USER') lookupTable = 'user_master';
+      const [recBranchRows] = await pool.query(
+        `SELECT branch_id FROM \`${lookupTable}\` WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+        [id, schoolId]
+      );
+      settingsBranchId = recBranchRows[0]?.branch_id ? Number(recBranchRows[0].branch_id) : null;
+    }
+
+    const settings = await InventorySettingModel.getSettings(schoolId, settingsBranchId);
     const isCleared = unreturnedItems.length === 0 && unpaidInventoryInvoices.length === 0;
 
     return {
-      recipientType,
+      recipientType: normalizedType,
       recipientId: id,
       isCleared,
       blockCertificateGeneration: !isCleared && Number(settings?.block_tc_on_unreturned_asset ?? 1) === 1,

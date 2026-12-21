@@ -131,7 +131,7 @@ class TeacherDashboardController {
       let aySql = `SELECT id, academic_year, start_date, end_date, is_current FROM academic_year_master WHERE school_id = ? AND status = 1`;
       const ayParams = [schoolId];
       if (branchId) {
-        aySql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        aySql += ` AND branch_id = ?`;
         ayParams.push(Number(branchId));
       }
       aySql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
@@ -163,7 +163,7 @@ class TeacherDashboardController {
           csParams.push(teacher.section);
         }
         if (branchId) {
-          csSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          csSql += ` AND branch_id = ?`;
           csParams.push(Number(branchId));
         }
         const [classStudents] = await pool.query(csSql, csParams);
@@ -173,7 +173,7 @@ class TeacherDashboardController {
       let ssSql = `SELECT COUNT(*) AS count FROM student_master WHERE school_id = ? AND status = 1`;
       const ssParams = [schoolId];
       if (branchId) {
-        ssSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        ssSql += ` AND branch_id = ?`;
         ssParams.push(Number(branchId));
       }
       const [schoolStudents] = await pool.query(ssSql, ssParams);
@@ -213,7 +213,7 @@ class TeacherDashboardController {
           attParams.push(teacher.section);
         }
         if (branchId) {
-          attSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+          attSql += ` AND s.branch_id = ?`;
           attParams.push(Number(branchId));
         }
         attSql += ` GROUP BY sa.attendance`;
@@ -251,14 +251,23 @@ class TeacherDashboardController {
       };
       let teacherRecentDays = [];
 
+      const teacherCode =
+        teacher.teacher_id && String(teacher.teacher_id).trim() && String(teacher.teacher_id).trim() !== String(teacherId)
+          ? String(teacher.teacher_id).trim()
+          : null;
+
       try {
-        const [tAttRows] = await pool.query(
-          `SELECT * FROM teacher_attendance 
-           WHERE (teacher_id = ? OR teacher_id = ?) 
-             AND (status != 4 OR status IS NULL)
-           ORDER BY date DESC`,
-          [teacherId, teacher.teacher_id || '']
-        );
+        let tAttSql = `SELECT * FROM teacher_attendance
+           WHERE school_id = ?
+             AND ${teacherCode ? '(teacher_id = ? OR teacher_id = ?)' : 'teacher_id = ?'}
+             AND (status != 4 OR status IS NULL)`;
+        const tAttParams = teacherCode ? [schoolId, teacherId, teacherCode] : [schoolId, teacherId];
+        if (branchId) {
+          tAttSql += ` AND branch_id = ?`;
+          tAttParams.push(Number(branchId));
+        }
+        tAttSql += ` ORDER BY date DESC`;
+        const [tAttRows] = await pool.query(tAttSql, tAttParams);
 
         if (tAttRows && tAttRows.length > 0) {
           const parsed = calculateTeacherAttendanceStats(tAttRows, now);
@@ -276,9 +285,10 @@ class TeacherDashboardController {
       try {
         const dayNum = now.getDay() === 0 ? 7 : now.getDay();
         const hasHomeroomClassSection = Boolean(Number(teacher.class) && Number(teacher.section));
+        const teacherIdClause = teacherCode ? `(r.teacher_id = ? OR r.teacher_id = ?)` : `r.teacher_id = ?`;
         const teacherMatchClause = hasHomeroomClassSection
-          ? `(r.teacher_id = ? OR r.teacher_id = ? OR (r.class_id = ? AND r.section_id = ?))`
-          : `(r.teacher_id = ? OR r.teacher_id = ?)`;
+          ? `(${teacherIdClause} OR (r.class_id = ? AND r.section_id = ?))`
+          : teacherIdClause;
         let rSql = `SELECT 
             r.id,
             r.period_id,
@@ -298,11 +308,14 @@ class TeacherDashboardController {
             AND ${teacherMatchClause}
             AND (LOWER(d.day_name) = LOWER(?) OR d.id = ? OR r.day = ?)
             AND (r.status != 4 OR r.status IS NULL)`;
-        const rParams = hasHomeroomClassSection
-          ? [schoolId, teacherId, teacher.teacher_id || '', Number(teacher.class), Number(teacher.section), todayDayName, dayNum, dayNum]
-          : [schoolId, teacherId, teacher.teacher_id || '', todayDayName, dayNum, dayNum];
+        const rParams = [schoolId, teacherId];
+        if (teacherCode) rParams.push(teacherCode);
+        if (hasHomeroomClassSection) {
+          rParams.push(Number(teacher.class), Number(teacher.section));
+        }
+        rParams.push(todayDayName, dayNum, dayNum);
         if (branchId) {
-          rSql += ` AND (r.branch_id = ? OR r.branch_id IS NULL)`;
+          rSql += ` AND r.branch_id = ?`;
           rParams.push(Number(branchId));
         }
         rSql += ` ORDER BY pm.start_time ASC, r.id ASC`;
@@ -330,12 +343,14 @@ class TeacherDashboardController {
         console.error('Error fetching notices:', err.message);
       }
 
-      // 7. Upcoming Events & Holidays
+      // 7. Upcoming Events & Holidays (strictly active status = 1)
       let events = [];
       let holidays = [];
       try {
-        events = await AnnouncementModel.getAllEvents(schoolId, branchId);
-        holidays = await AnnouncementModel.getAllHolidays(schoolId, branchId);
+        const allEvents = await AnnouncementModel.getAllEvents(schoolId, branchId);
+        events = (allEvents || []).filter((e) => Number(e.status ?? 1) === 1);
+        const allHolidays = await AnnouncementModel.getAllHolidays(schoolId, branchId);
+        holidays = (allHolidays || []).filter((h) => Number(h.status ?? 1) === 1);
       } catch (err) {
         console.error('Error fetching events/holidays:', err.message);
       }
@@ -346,11 +361,18 @@ class TeacherDashboardController {
       let syllabus = [];
 
       try {
-        let assignSql = `SELECT COUNT(*) AS count FROM assignments WHERE school_id = ? AND (status != 4 OR status IS NULL)`;
+        let assignSql = `SELECT COUNT(*) AS count FROM assignments a WHERE a.school_id = ? AND (a.status != 4 OR a.status IS NULL)`;
         const assignParams = [schoolId];
         if (branchId) {
-          assignSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+          assignSql += ` AND a.branch_id = ?`;
           assignParams.push(Number(branchId));
+        }
+        if (assignedClasses.length > 0) {
+          assignSql += ` AND (a.class_id IN (?) OR (a.created_by = ? AND a.creator_type = 'teacher'))`;
+          assignParams.push(assignedClasses, Number(teacherId));
+        } else {
+          assignSql += ` AND (a.created_by = ? AND a.creator_type = 'teacher')`;
+          assignParams.push(Number(teacherId));
         }
         const [assignRows] = await pool.query(assignSql, assignParams);
         totalAssignments = assignRows[0]?.count || 0;
@@ -370,7 +392,7 @@ class TeacherDashboardController {
         `;
         const sylParams = [schoolId];
         if (branchId) {
-          sylSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+          sylSql += ` AND s.branch_id = ?`;
           sylParams.push(Number(branchId));
         }
 
@@ -417,12 +439,13 @@ class TeacherDashboardController {
         let leaveSql = `SELECT l.*, lm.leave_name
            FROM leaves l
            LEFT JOIN leave_master lm ON l.leave_id = lm.id
-           WHERE (l.staff_id = ? OR l.staff_id = ?) 
+           WHERE l.school_id = ?
+             AND ${teacherCode ? '(l.staff_id = ? OR l.staff_id = ?)' : 'l.staff_id = ?'}
              AND l.role = 2 
              AND (l.status != 4 OR l.status IS NULL)`;
-        const leaveParams = [teacherId, teacher.teacher_id || ''];
+        const leaveParams = teacherCode ? [schoolId, teacherId, teacherCode] : [schoolId, teacherId];
         if (branchId) {
-          leaveSql += ` AND (l.branch_id = ? OR l.branch_id IS NULL)`;
+          leaveSql += ` AND l.branch_id = ?`;
           leaveParams.push(Number(branchId));
         }
         leaveSql += ` ORDER BY l.id DESC LIMIT 50`;

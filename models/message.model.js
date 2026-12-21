@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const { hardDeleteFile } = require('../utils/file.util');
+const DataScope = require('../utils/dataScope.util');
 
 /**
  * Message Model
@@ -74,28 +75,67 @@ class MessageModel {
   }
 
   /**
-   * Verify that a target user ID belongs to the given school tenant
+   * Verify that a target user ID belongs to the given school tenant (and same branch for non-SuperAdmin callers).
+   * - SuperAdmin callers (`isSuperAdmin === true`) may reach any branch in the school.
+   * - Branch-scoped callers require recipient's `branch_id === branchId` (allowing SuperAdmins `admin_type = 1`
+   *   when `role === 'admin'`, and allowing parents linked to an active child in `branchId` when `role === 'parent'`).
    */
-  static async isUserInSchool(schoolId, role, userId) {
+  static async isUserInSchool(schoolId, role, userId, options = {}) {
     const parsedSchoolId = Number(schoolId);
     const parsedUserId = Number(userId);
     if (!parsedSchoolId || !parsedUserId) return false;
 
+    const { branchId = null, isSuperAdmin = false } = options || {};
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const enforceBranch = !isSuperAdmin && Boolean(cleanBranchId);
+
     const r = String(role || '').toLowerCase();
     let sql = '';
+    const params = [parsedUserId, parsedSchoolId];
+
     if (r === 'teacher') {
-      sql = 'SELECT id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
+      sql = 'SELECT id FROM teacher_master WHERE id = ? AND school_id = ? AND status != 4';
+      if (enforceBranch) {
+        sql += ' AND branch_id = ?';
+        params.push(cleanBranchId);
+      }
+      sql += ' LIMIT 1';
     } else if (r === 'student') {
-      sql = 'SELECT id FROM student_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
+      sql = 'SELECT id FROM student_master WHERE id = ? AND school_id = ? AND status != 4';
+      if (enforceBranch) {
+        sql += ' AND branch_id = ?';
+        params.push(cleanBranchId);
+      }
+      sql += ' LIMIT 1';
     } else if (r === 'parent') {
-      sql = 'SELECT id FROM parent_info WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
+      sql = 'SELECT p.id FROM parent_info p WHERE p.id = ? AND p.school_id = ? AND p.status != 4';
+      if (enforceBranch) {
+        sql += ` AND (
+          p.branch_id = ?
+          OR EXISTS (
+            SELECT 1 FROM student_to_parent stp
+            JOIN student_master s ON stp.student_id = s.id
+            WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
+              AND s.school_id = p.school_id
+              AND (s.status = 1 OR s.status = '1')
+              AND s.branch_id = ?
+          )
+        )`;
+        params.push(cleanBranchId, cleanBranchId);
+      }
+      sql += ' LIMIT 1';
     } else if (r === 'admin') {
-      sql = 'SELECT id FROM user_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1';
+      sql = 'SELECT id FROM user_master WHERE id = ? AND school_id = ? AND status != 4';
+      if (enforceBranch) {
+        sql += ' AND (branch_id = ? OR admin_type = 1)';
+        params.push(cleanBranchId);
+      }
+      sql += ' LIMIT 1';
     } else {
       return false;
     }
 
-    const [rows] = await pool.query(sql, [parsedUserId, parsedSchoolId]);
+    const [rows] = await pool.query(sql, params);
     return rows.length > 0;
   }
 
@@ -131,9 +171,11 @@ class MessageModel {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
     `;
 
+    const cleanBranchId = DataScope.parseBranchId(branch_id);
+
     const [result] = await pool.execute(sql, [
       Number(school_id),
-      branch_id ? Number(branch_id) : null,
+      cleanBranchId,
       Number(sender),
       String(sender_role).toLowerCase(),
       Number(reciver),
@@ -147,7 +189,7 @@ class MessageModel {
     return {
       id: result.insertId,
       school_id: Number(school_id),
-      branch_id: branch_id ? Number(branch_id) : null,
+      branch_id: cleanBranchId,
       sender: Number(sender),
       sender_role: String(sender_role).toLowerCase(),
       reciver: Number(reciver),
@@ -301,7 +343,7 @@ class MessageModel {
     const normalizedRole = String(role).toLowerCase();
     const parsedSchoolId = Number(school_id);
     const parsedUserId = Number(userId);
-    const parsedBranchId = branch_id ? Number(branch_id) : null;
+    const parsedBranchId = DataScope.parseBranchId(branch_id);
 
     let contacts = [];
 
@@ -336,7 +378,7 @@ class MessageModel {
       `;
       const userParams = [parsedSchoolId, parsedUserId];
       if (parsedBranchId) {
-        userSql += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
+        userSql += ` AND (u.branch_id = ? OR u.admin_type = 1)`;
         userParams.push(parsedBranchId);
       }
       userSql += ` ORDER BY u.admin_type ASC, u.first_name ASC`;
@@ -384,13 +426,14 @@ class MessageModel {
       `;
       const teacherParams = [parsedSchoolId];
       if (parsedBranchId) {
-        teacherSql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
+        teacherSql += ` AND t.branch_id = ?`;
         teacherParams.push(parsedBranchId);
       }
       teacherSql += ` ORDER BY t.first_name ASC`;
       const [teachers] = await pool.query(teacherSql, teacherParams);
 
       // 3. Parents from parent_info
+      const parentParams = [];
       let parentSql = `SELECT 
           p.id,
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
@@ -404,18 +447,25 @@ class MessageModel {
             FROM student_to_parent stp
             JOIN student_master s ON stp.student_id = s.id
             WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
+              AND s.school_id = p.school_id
               AND (s.status = 1 OR s.status = '1')
+              ${parsedBranchId ? 'AND s.branch_id = ?' : ''}
           ) AS child_name
         FROM parent_info p
         LEFT JOIN parent_master pm ON p.parent_id = pm.id
         WHERE p.school_id = ? AND p.status = 1`;
-      const parentParams = [parsedSchoolId];
+      if (parsedBranchId) {
+        parentParams.push(parsedBranchId);
+      }
+      parentParams.push(parsedSchoolId);
       if (parsedBranchId) {
         parentSql += ` AND EXISTS (
           SELECT 1 FROM student_to_parent stp
           JOIN student_master s ON stp.student_id = s.id
           WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
-            AND (s.branch_id = ? OR s.branch_id IS NULL)
+            AND s.school_id = p.school_id
+            AND (s.status = 1 OR s.status = '1')
+            AND s.branch_id = ?
         )`;
         parentParams.push(parsedBranchId);
       }
@@ -442,7 +492,7 @@ class MessageModel {
       `;
       const studentParams = [parsedSchoolId];
       if (parsedBranchId) {
-        studentSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+        studentSql += ` AND s.branch_id = ?`;
         studentParams.push(parsedBranchId);
       }
       studentSql += ` ORDER BY cm.class_name ASC, s.first_name ASC`;
@@ -480,7 +530,7 @@ class MessageModel {
       `;
       const userParams = [parsedSchoolId];
       if (parsedBranchId) {
-        userSql += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
+        userSql += ` AND (u.branch_id = ? OR u.admin_type = 1)`;
         userParams.push(parsedBranchId);
       }
       userSql += ` ORDER BY u.admin_type ASC, u.first_name ASC`;
@@ -528,13 +578,14 @@ class MessageModel {
       `;
       const teacherParams = [parsedSchoolId, parsedUserId];
       if (parsedBranchId) {
-        teacherSql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
+        teacherSql += ` AND t.branch_id = ?`;
         teacherParams.push(parsedBranchId);
       }
       teacherSql += ` ORDER BY t.first_name ASC`;
       const [colleagues] = await pool.query(teacherSql, teacherParams);
 
       // 3. Parents
+      const parentParams = [];
       let parentSql = `SELECT 
           p.id,
           CONCAT(TRIM(COALESCE(p.first_name, '')), ' ', TRIM(COALESCE(p.last_name, ''))) AS name,
@@ -548,18 +599,25 @@ class MessageModel {
             FROM student_to_parent stp
             JOIN student_master s ON stp.student_id = s.id
             WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
+              AND s.school_id = p.school_id
               AND (s.status = 1 OR s.status = '1')
+              ${parsedBranchId ? 'AND s.branch_id = ?' : ''}
           ) AS child_name
         FROM parent_info p
         LEFT JOIN parent_master pm ON p.parent_id = pm.id
         WHERE p.school_id = ? AND p.status = 1`;
-      const parentParams = [parsedSchoolId];
+      if (parsedBranchId) {
+        parentParams.push(parsedBranchId);
+      }
+      parentParams.push(parsedSchoolId);
       if (parsedBranchId) {
         parentSql += ` AND EXISTS (
           SELECT 1 FROM student_to_parent stp
           JOIN student_master s ON stp.student_id = s.id
           WHERE (stp.father_id = p.id OR stp.mother_id = p.id OR stp.guardian_id = p.id)
-            AND (s.branch_id = ? OR s.branch_id IS NULL)
+            AND s.school_id = p.school_id
+            AND (s.status = 1 OR s.status = '1')
+            AND s.branch_id = ?
         )`;
         parentParams.push(parsedBranchId);
       }
@@ -586,7 +644,7 @@ class MessageModel {
       `;
       const studentParams = [parsedSchoolId];
       if (parsedBranchId) {
-        studentSql += ` AND (s.branch_id = ? OR s.branch_id IS NULL)`;
+        studentSql += ` AND s.branch_id = ?`;
         studentParams.push(parsedBranchId);
       }
       studentSql += ` ORDER BY cm.class_name ASC, s.first_name ASC`;
@@ -636,7 +694,7 @@ class MessageModel {
       `;
       const teacherParams = [parsedSchoolId];
       if (parsedBranchId) {
-        teacherSql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
+        teacherSql += ` AND t.branch_id = ?`;
         teacherParams.push(parsedBranchId);
       }
       teacherSql += ` ORDER BY t.first_name ASC`;
@@ -672,7 +730,7 @@ class MessageModel {
       `;
       const userParams = [parsedSchoolId];
       if (parsedBranchId) {
-        userSql += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
+        userSql += ` AND (u.branch_id = ? OR u.admin_type = 1)`;
         userParams.push(parsedBranchId);
       }
       userSql += ` ORDER BY u.admin_type ASC, u.first_name ASC`;
@@ -722,7 +780,7 @@ class MessageModel {
       `;
       const teacherParams = [parsedSchoolId];
       if (parsedBranchId) {
-        teacherSql += ` AND (t.branch_id = ? OR t.branch_id IS NULL)`;
+        teacherSql += ` AND t.branch_id = ?`;
         teacherParams.push(parsedBranchId);
       }
       teacherSql += ` ORDER BY t.first_name ASC`;
@@ -758,7 +816,7 @@ class MessageModel {
       `;
       const userParams = [parsedSchoolId];
       if (parsedBranchId) {
-        userSql += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
+        userSql += ` AND (u.branch_id = ? OR u.admin_type = 1)`;
         userParams.push(parsedBranchId);
       }
       userSql += ` ORDER BY u.admin_type ASC, u.first_name ASC`;
@@ -1018,14 +1076,14 @@ class MessageModel {
   /**
    * Delete a message (soft delete)
    */
-  static async deleteMessage({ school_id, messageId, userId, role }) {
+  static async deleteMessage({ school_id, messageId, userId, role, branchId = null, isSuperAdmin = false }) {
     if (!school_id) throw new Error('school_id is required');
     const parsedId = Number(messageId);
     if (!parsedId) throw new Error('Invalid message ID');
 
     // 1. Fetch message
     const [rows] = await pool.query(
-      `SELECT id, school_id, sender, sender_role, reciver, receiver_role, message, file, status
+      `SELECT id, school_id, branch_id, sender, sender_role, reciver, receiver_role, message, file, status
        FROM message
        WHERE id = ? AND school_id = ?`,
       [parsedId, Number(school_id)]
@@ -1042,21 +1100,30 @@ class MessageModel {
       return { success: false, alreadyDeleted: true, message: 'Message is already deleted.' };
     }
 
-    // Permission check: Sender or School Admin
+    // Permission check: Sender, SuperAdmin, or same-branch Admin
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     const isSender =
       Number(msg.sender) === Number(userId) &&
       String(msg.sender_role).toLowerCase() === String(role).toLowerCase();
     const isAdmin = String(role).toLowerCase() === 'admin';
+    const isSameBranchAdmin =
+      isAdmin &&
+      Boolean(cleanBranchId) &&
+      msg.branch_id !== null &&
+      Number(msg.branch_id) === cleanBranchId;
 
-    if (!isSender && !isAdmin) {
+    if (!isSender && !isSuperAdmin && !isSameBranchAdmin) {
       return { success: false, forbidden: true, message: 'You are not authorized to delete this message.' };
     }
 
     // 2. Perform soft-delete (status = 0) and clean up attached cloud file
-    const [delResult] = await pool.query(
-      `UPDATE message SET status = 0, file = NULL WHERE id = ? AND school_id = ?`,
-      [parsedId, Number(school_id)]
-    );
+    let delSql = `UPDATE message SET status = 0, file = NULL WHERE id = ? AND school_id = ?`;
+    const delParams = [parsedId, Number(school_id)];
+    if (!isSender && !isSuperAdmin && isSameBranchAdmin) {
+      delSql += ` AND branch_id = ?`;
+      delParams.push(cleanBranchId);
+    }
+    const [delResult] = await pool.query(delSql, delParams);
 
     if (delResult.affectedRows > 0 && msg.file) {
       await hardDeleteFile(msg.file, { schoolId: Number(school_id) }).catch((err) =>

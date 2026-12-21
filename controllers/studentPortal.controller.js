@@ -148,9 +148,9 @@ class StudentPortalController {
       let todayClasses = [];
       let weeklyClassesCount = 0;
       try {
-        let routines = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId);
+        let routines = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId, branchId);
         if ((!routines || routines.length === 0) && classId && sectionId) {
-          routines = await ParentModel.getChildTimetable(studentId, schoolId, classId, null);
+          routines = await ParentModel.getChildTimetable(studentId, schoolId, classId, null, branchId);
         }
         weeklyClassesCount = routines.length;
 
@@ -176,7 +176,7 @@ class StudentPortalController {
       // 3. Study Materials Count
       let materialsCount = 0;
       try {
-        const materials = await ParentModel.getChildStudyMaterials(studentId, schoolId, classId);
+        const materials = await ParentModel.getChildStudyMaterials(studentId, schoolId, classId, { branchId });
         materialsCount = materials.length;
       } catch (e) {
         console.error('Error fetching study materials count:', e.message);
@@ -335,11 +335,11 @@ class StudentPortalController {
       const student = await ParentModel.getChildFullProfile(studentId, schoolId);
       const classId = student ? student.class : null;
       const sectionId = student ? student.section : null;
-      const branchId = student ? student.branch_id : null;
+      const branchId = student?.branch_id || StudentPortalController.getBranchId(req) || null;
 
-      let data = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId);
+      let data = await ParentModel.getChildTimetable(studentId, schoolId, classId, sectionId, branchId);
       if ((!data || data.length === 0) && classId && sectionId) {
-        data = await ParentModel.getChildTimetable(studentId, schoolId, classId, null);
+        data = await ParentModel.getChildTimetable(studentId, schoolId, classId, null, branchId);
       }
 
       const formatted = (data || []).map((cls, idx) => ({
@@ -350,12 +350,8 @@ class StudentPortalController {
       }));
 
       const AcademicModel = require('../models/academic.model');
-      let rawDays = await AcademicModel.getDays(schoolId, branchId);
-      let days = (rawDays || []).filter((d) => Number(d.status) === 1);
-      if (days.length === 0 && branchId) {
-        const schoolDays = await AcademicModel.getDays(schoolId, null);
-        days = (schoolDays || []).filter((d) => Number(d.status) === 1);
-      }
+      const rawDays = await AcademicModel.getDays(schoolId, branchId);
+      const days = (rawDays || []).filter((d) => Number(d.status) === 1);
 
       return ApiResponse.success(res, 'Student timetable fetched successfully.', {
         routines: formatted,
@@ -492,8 +488,9 @@ class StudentPortalController {
 
       const student = await ParentModel.getChildFullProfile(studentId, schoolId);
       const classId = student ? student.class : null;
+      const branchId = student?.branch_id || StudentPortalController.getBranchId(req) || null;
 
-      const data = await ParentModel.getChildStudyMaterials(studentId, schoolId, classId);
+      const data = await ParentModel.getChildStudyMaterials(studentId, schoolId, classId, { branchId });
       const safeAll = Array.isArray(data) ? data : [];
 
       if (hasPaginationParams(req.query)) {
@@ -553,8 +550,14 @@ class StudentPortalController {
    */
   static async getMaterialTypes(req, res, next) {
     try {
+      const studentId = StudentPortalController.getStudentId(req);
       const schoolId = StudentPortalController.getSchoolId(req);
-      const data = await AcademicModel.getMaterialTypes(schoolId);
+      let branchId = StudentPortalController.getBranchId(req);
+      if (!branchId && studentId) {
+        const student = await ParentModel.getChildFullProfile(studentId, schoolId);
+        branchId = student?.branch_id || null;
+      }
+      const data = await AcademicModel.getMaterialTypes(schoolId, { branchId });
       return ApiResponse.success(res, 'Material types fetched successfully.', data?.material_types || data || []);
     } catch (error) {
       next(error);

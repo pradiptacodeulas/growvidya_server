@@ -162,12 +162,8 @@ class TeacherAcademicController {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
       const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
-      let days = await AcademicModel.getDays(schoolId, branchId);
-      let activeDays = (days || []).filter((d) => Number(d.status) === 1);
-      if (activeDays.length === 0 && branchId) {
-        const schoolDays = await AcademicModel.getDays(schoolId, null);
-        activeDays = (schoolDays || []).filter((d) => Number(d.status) === 1);
-      }
+      const days = await AcademicModel.getDays(schoolId, branchId);
+      const activeDays = (days || []).filter((d) => Number(d.status) === 1);
       return ApiResponse.success(res, 'Active days fetched successfully', activeDays);
     } catch (error) {
       next(error);
@@ -232,8 +228,9 @@ class TeacherAcademicController {
   static async getSyllabusById(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const { id } = req.params;
-      const data = await AcademicModel.getSyllabusById(id, schoolId);
+      const data = await AcademicModel.getSyllabusById(id, schoolId, branchId);
       if (!data) return ApiResponse.error(res, 'Syllabus item not found', null, 404);
       return ApiResponse.success(res, 'Syllabus item fetched successfully', data);
     } catch (error) {
@@ -244,7 +241,12 @@ class TeacherAcademicController {
   static async createSyllabus(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
-      const insertId = await AcademicModel.createSyllabus(schoolId, req.body);
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
+      const { branch_id: _ignoredBranchId, branchId: _ignoredBranchIdCamel, ...safeBody } = req.body || {};
+      const insertId = await AcademicModel.createSyllabus(schoolId, {
+        ...safeBody,
+        branch_id: branchId,
+      });
       return ApiResponse.success(res, 'Syllabus added successfully', { id: insertId }, 201);
     } catch (error) {
       next(error);
@@ -254,8 +256,15 @@ class TeacherAcademicController {
   static async updateSyllabus(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const { id } = req.params;
-      const updated = await AcademicModel.updateSyllabus(id, schoolId, req.body);
+      const { branch_id: _ignoredBranchId, branchId: _ignoredBranchIdCamel, ...safeBody } = req.body || {};
+      const updated = await AcademicModel.updateSyllabus(
+        id,
+        schoolId,
+        { ...safeBody, branch_id: branchId },
+        branchId
+      );
       if (!updated) return ApiResponse.error(res, 'Syllabus record not found', null, 404);
       return ApiResponse.success(res, 'Syllabus updated successfully');
     } catch (error) {
@@ -266,6 +275,7 @@ class TeacherAcademicController {
   static async updateSyllabusStatus(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const { id } = req.params;
       const { status } = req.body;
 
@@ -273,7 +283,7 @@ class TeacherAcademicController {
         return ApiResponse.error(res, 'Status is required.', null, 400);
       }
 
-      const updated = await AcademicModel.updateSyllabusStatus(id, schoolId, status);
+      const updated = await AcademicModel.updateSyllabusStatus(id, schoolId, status, branchId);
       if (!updated) {
         return ApiResponse.error(res, 'Syllabus record not found.', null, 404);
       }
@@ -287,8 +297,9 @@ class TeacherAcademicController {
   static async deleteSyllabus(req, res, next) {
     try {
       const schoolId = TeacherAcademicController.getSchoolId(req);
+      const branchId = await TeacherAcademicController.resolveTeacherBranchId(req, schoolId);
       const { id } = req.params;
-      const deleted = await AcademicModel.deleteSyllabus(id, schoolId);
+      const deleted = await AcademicModel.deleteSyllabus(id, schoolId, branchId);
       if (!deleted) return ApiResponse.error(res, 'Syllabus record not found or could not be deleted', null, 404);
       return ApiResponse.success(res, 'Syllabus deleted successfully');
     } catch (error) {

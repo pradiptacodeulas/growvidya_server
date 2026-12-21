@@ -284,11 +284,15 @@ class AttendanceDeviceModel {
     return map;
   }
 
-  static async getDefaultAcademicYearId(schoolId) {
-    const [rows] = await pool.query(
-      `SELECT id FROM academic_year_master WHERE school_id = ? ORDER BY is_current DESC, id DESC LIMIT 1`,
-      [schoolId]
-    );
+  static async getDefaultAcademicYearId(schoolId, branchId = null) {
+    let sql = `SELECT id FROM academic_year_master WHERE school_id = ? AND (status != 4 OR status IS NULL)`;
+    const params = [schoolId];
+    if (branchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    sql += ` ORDER BY is_current DESC, id DESC LIMIT 1`;
+    const [rows] = await pool.query(sql, params);
     return rows && rows[0] ? Number(rows[0].id) : 0;
   }
 
@@ -420,13 +424,16 @@ class AttendanceDeviceModel {
     // Load current day record once if not cached in this batch
     let existing = cachedRecord;
     if (existing === undefined) {
-      const [existingRows] = await pool.query(
-        `SELECT id, attendance, status, check_in_time, check_out_time, source
+      let existSql = `SELECT id, attendance, status, check_in_time, check_out_time, source
          FROM \`${tableMeta.table}\`
-         WHERE school_id = ? AND \`${tableMeta.fkCol}\` = ? AND att_date = ?
-         LIMIT 1`,
-        [schoolId, entityId, dateStr]
-      );
+         WHERE school_id = ? AND \`${tableMeta.fkCol}\` = ? AND att_date = ?`;
+      const existParams = [schoolId, entityId, dateStr];
+      if (branchId) {
+        existSql += ` AND branch_id = ?`;
+        existParams.push(Number(branchId));
+      }
+      existSql += ` LIMIT 1`;
+      const [existingRows] = await pool.query(existSql, existParams);
       existing = existingRows && existingRows.length > 0 ? existingRows[0] : null;
     }
 
@@ -440,27 +447,33 @@ class AttendanceDeviceModel {
     const performCheckInInsertOrUpgrade = async () => {
       if (existing) {
         if (entityType === 'student') {
-          await pool.query(
-            `UPDATE student_attendance
+          let updSql = `UPDATE student_attendance
              SET attendance = ?, academic_year = ?, notes = ?, date = ?, status = 1,
                  source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
                  branch_id = COALESCE(?, branch_id),
                  check_out_time = NULL, check_out_source = NULL,
                  check_out_device_info = NULL, check_out_marked_by = NULL
-             WHERE id = ?`,
-            [attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
-          );
+             WHERE id = ? AND school_id = ?`;
+          const updParams = [attendance, academicYear, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id, schoolId];
+          if (branchId) {
+            updSql += ` AND branch_id = ?`;
+            updParams.push(Number(branchId));
+          }
+          await pool.query(updSql, updParams);
         } else {
-          await pool.query(
-            `UPDATE \`${tableMeta.table}\`
+          let updSql = `UPDATE \`${tableMeta.table}\`
              SET attendance = ?, notes = ?, date = ?, status = 1,
                  source = 'machine', check_in_time = ?, device_info = ?, marked_by = ?,
                  branch_id = COALESCE(?, branch_id),
                  check_out_time = NULL, check_out_source = NULL,
                  check_out_device_info = NULL, check_out_marked_by = NULL
-             WHERE id = ?`,
-            [attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id]
-          );
+             WHERE id = ? AND school_id = ?`;
+          const updParams = [attendance, notes, dateStr, dateTimeStr, deviceInfo, markedBy, branchId, existing.id, schoolId];
+          if (branchId) {
+            updSql += ` AND branch_id = ?`;
+            updParams.push(Number(branchId));
+          }
+          await pool.query(updSql, updParams);
         }
         return {
           saved: true,
@@ -532,15 +545,18 @@ class AttendanceDeviceModel {
     };
 
     const performCheckOutUpdate = async (hadPreviousCheckOut) => {
-      await pool.query(
-        `UPDATE \`${tableMeta.table}\`
+      let outSql = `UPDATE \`${tableMeta.table}\`
          SET check_out_time = ?,
              check_out_source = 'machine',
              check_out_device_info = ?,
              check_out_marked_by = ?
-         WHERE id = ?`,
-        [dateTimeStr, deviceInfo, markedBy, existing.id]
-      );
+         WHERE id = ? AND school_id = ?`;
+      const outParams = [dateTimeStr, deviceInfo, markedBy, existing.id, schoolId];
+      if (branchId) {
+        outSql += ` AND branch_id = ?`;
+        outParams.push(Number(branchId));
+      }
+      await pool.query(outSql, outParams);
       const existingAtt = Number(existing.attendance);
       return {
         saved: true,
@@ -648,13 +664,16 @@ class AttendanceDeviceModel {
 
     // Admin manually marked Present/Late/Halfday without a timestamp -> backfill check_in_time
     if (!checkInStr) {
-      await pool.query(
-        `UPDATE \`${tableMeta.table}\`
+      let bfSql = `UPDATE \`${tableMeta.table}\`
          SET check_in_time = ?,
              device_info = COALESCE(device_info, ?)
-         WHERE id = ?`,
-        [dateTimeStr, deviceInfo, existing.id]
-      );
+         WHERE id = ? AND school_id = ?`;
+      const bfParams = [dateTimeStr, deviceInfo, existing.id, schoolId];
+      if (branchId) {
+        bfSql += ` AND branch_id = ?`;
+        bfParams.push(Number(branchId));
+      }
+      await pool.query(bfSql, bfParams);
       return {
         saved: true,
         skipped: false,
@@ -796,6 +815,26 @@ class AttendanceDeviceModel {
     // 2. Bulk lookup entities & branch late_after cutoffs (zero N+1 queries)
     const scopedBranchId = branchId ? Number(branchId) : null;
 
+    // Verify registered attendance machine belongs to scopedBranchId when deviceId is provided
+    if (cleanDeviceId && scopedBranchId) {
+      const [machineRows] = await pool.query(
+        `SELECT id, branch_id FROM school_attendance_machines
+         WHERE school_id = ? AND device_serial_number = ? AND (status != 4 OR status IS NULL)
+         LIMIT 1`,
+        [schoolId, cleanDeviceId]
+      );
+      if (machineRows && machineRows.length > 0) {
+        const machineBranchId = machineRows[0].branch_id ? Number(machineRows[0].branch_id) : null;
+        if (machineBranchId && machineBranchId !== scopedBranchId) {
+          const err = new Error(
+            `Attendance device "${cleanDeviceId}" is registered to a different branch and cannot upload attendance for branchId ${scopedBranchId}.`
+          );
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+    }
+
     const [resolvedEntities, branchLateAfterMap, defaultAcademicYearId] = await Promise.all([
       AttendanceDeviceModel.bulkResolveEntities(schoolId, {
         studentCodes: Array.from(studentCodesSet),
@@ -805,7 +844,7 @@ class AttendanceDeviceModel {
       }),
       AttendanceDeviceModel.getBranchLateAfterMap(schoolId),
       studentCodesSet.size > 0
-        ? AttendanceDeviceModel.getDefaultAcademicYearId(schoolId)
+        ? AttendanceDeviceModel.getDefaultAcademicYearId(schoolId, scopedBranchId)
         : Promise.resolve(0),
     ]);
 
@@ -844,9 +883,7 @@ class AttendanceDeviceModel {
 
       const isBranchMismatch =
         scopedBranchId &&
-        (item.entityType === 'staff'
-          ? Boolean(entity.branchId) && entity.branchId !== scopedBranchId
-          : !entity.branchId || entity.branchId !== scopedBranchId);
+        (!entity.branchId || entity.branchId !== scopedBranchId);
 
       if (isBranchMismatch) {
         resultsByIndex[item.index] = {
@@ -967,14 +1004,15 @@ class AttendanceDeviceModel {
 
     // 5. Best-effort update last_sync_at on registered school_attendance_machines
     if (cleanDeviceId) {
-      pool
-        .query(
-          `UPDATE school_attendance_machines
+      let syncSql = `UPDATE school_attendance_machines
            SET last_sync_at = NOW(), updated_at = NOW()
-           WHERE school_id = ? AND device_serial_number = ?`,
-          [schoolId, cleanDeviceId]
-        )
-        .catch(() => {});
+           WHERE school_id = ? AND device_serial_number = ?`;
+      const syncParams = [schoolId, cleanDeviceId];
+      if (scopedBranchId) {
+        syncSql += ` AND branch_id = ?`;
+        syncParams.push(scopedBranchId);
+      }
+      pool.query(syncSql, syncParams).catch(() => {});
     }
 
     // 6. Compute summary in original input order

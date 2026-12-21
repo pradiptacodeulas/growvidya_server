@@ -119,7 +119,13 @@ class InventoryProcurementModel {
         err.statusCode = 400;
         throw err;
       }
-      const branchId = storeRows[0].branch_id || resolvedBranchId;
+      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
+      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
+        const err = new Error('Target store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
 
       const reqItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
       if (reqItemIds.length === 0) {
@@ -128,17 +134,18 @@ class InventoryProcurementModel {
         throw err;
       }
       const [activeReqItems] = await conn.query(
-        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
-        [reqItemIds, schoolId]
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
+        [reqItemIds, schoolId, branchId]
       );
       if (activeReqItems.length !== reqItemIds.length) {
-        const err = new Error('One or more requested catalog items are invalid or inactive.');
+        const err = new Error('One or more requested catalog items are invalid, inactive, or do not belong to this campus.');
         err.statusCode = 400;
         throw err;
       }
 
       const reqNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_requisitions',
         'requisition_no',
         'req_prefix',
@@ -194,7 +201,7 @@ class InventoryProcurementModel {
     }
   }
 
-  static async reviewRequisition(id, schoolId, reviewerUserId, { action, approvedItems = [], remarks = null }) {
+  static async reviewRequisition(id, schoolId, reviewerUserId, { action, approvedItems = [], remarks = null }, scopedBranchId = null) {
     const statusMap = {
       APPROVE: 'APPROVED',
       REJECT: 'REJECTED',
@@ -207,23 +214,29 @@ class InventoryProcurementModel {
       throw err;
     }
 
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+    const branchClauseSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const branchClauseParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [rows] = await conn.query(
-        `SELECT * FROM inv_requisitions WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
-        [id, schoolId]
+        `SELECT * FROM inv_requisitions WHERE id = ? AND school_id = ? AND status != 4${branchClauseSql} LIMIT 1 FOR UPDATE`,
+        [id, schoolId, ...branchClauseParams]
       );
       if (rows.length === 0) {
-        throw new Error('Requisition not found.');
+        const err = new Error('Requisition not found or does not belong to your campus branch.');
+        err.statusCode = 404;
+        throw err;
       }
 
       await conn.query(
         `UPDATE inv_requisitions
          SET req_status = ?, reviewed_by_user_id = ?, reviewed_at = NOW(), remarks = COALESCE(?, remarks)
-         WHERE id = ? AND school_id = ?`,
-        [nextStatus, reviewerUserId || null, remarks, id, schoolId]
+         WHERE id = ? AND school_id = ?${branchClauseSql}`,
+        [nextStatus, reviewerUserId || null, remarks, id, schoolId, ...branchClauseParams]
       );
 
       if (nextStatus === 'APPROVED' && Array.isArray(approvedItems) && approvedItems.length > 0) {
@@ -363,16 +376,34 @@ class InventoryProcurementModel {
         err.statusCode = 400;
         throw err;
       }
-      const branchId = storeRows[0].branch_id || resolvedBranchId;
+      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
+      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
+        const err = new Error('Receiving store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
 
       const [supplierRows] = await conn.query(
-        `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-        [supplierId, schoolId]
+        `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 AND branch_id = ? LIMIT 1`,
+        [supplierId, schoolId, branchId]
       );
       if (supplierRows.length === 0) {
-        const err = new Error('Selected supplier is invalid or inactive.');
+        const err = new Error('Selected supplier is invalid, inactive, or does not belong to this campus.');
         err.statusCode = 400;
         throw err;
+      }
+
+      if (payload.requisition_id) {
+        const [reqRows] = await conn.query(
+          `SELECT id FROM inv_requisitions WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+          [Number(payload.requisition_id), schoolId, branchId]
+        );
+        if (reqRows.length === 0) {
+          const err = new Error('Linked requisition not found or does not belong to this campus branch.');
+          err.statusCode = 400;
+          throw err;
+        }
       }
 
       const poItemIds = [...new Set(items.map((it) => Number(it.item_id)).filter((x) => Number.isInteger(x) && x > 0))];
@@ -382,18 +413,19 @@ class InventoryProcurementModel {
         throw err;
       }
       const [activePoItems] = await conn.query(
-        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1`,
-        [poItemIds, schoolId]
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
+        [poItemIds, schoolId, branchId]
       );
       if (activePoItems.length !== poItemIds.length) {
-        const err = new Error('One or more PO catalog items are invalid or inactive.');
+        const err = new Error('One or more PO catalog items are invalid, inactive, or do not belong to this campus.');
         err.statusCode = 400;
         throw err;
       }
 
-      const settings = await InventorySettingModel.getSettings(schoolId, conn);
+      const settings = await InventorySettingModel.getSettings(schoolId, branchId, conn);
       const poNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_purchase_orders',
         'po_number',
         'po_prefix',
@@ -484,8 +516,8 @@ class InventoryProcurementModel {
 
       if (payload.requisition_id) {
         await conn.query(
-          `UPDATE inv_requisitions SET req_status = 'FULFILLED' WHERE id = ? AND school_id = ?`,
-          [Number(payload.requisition_id), schoolId]
+          `UPDATE inv_requisitions SET req_status = 'FULFILLED' WHERE id = ? AND school_id = ? AND branch_id = ?`,
+          [Number(payload.requisition_id), schoolId, branchId]
         );
       }
 
@@ -499,20 +531,26 @@ class InventoryProcurementModel {
     }
   }
 
-  static async updatePurchaseOrderStatus(id, schoolId, actorUserId, isSuperAdmin, { po_status }) {
+  static async updatePurchaseOrderStatus(id, schoolId, actorUserId, isSuperAdmin, { po_status }, scopedBranchId = null) {
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+    const branchClauseSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const branchClauseParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [rows] = await conn.query(
-        `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
-        [id, schoolId]
+        `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND status != 4${branchClauseSql} LIMIT 1 FOR UPDATE`,
+        [id, schoolId, ...branchClauseParams]
       );
       if (rows.length === 0) {
-        throw new Error('Purchase order not found.');
+        const err = new Error('Purchase order not found or does not belong to your campus branch.');
+        err.statusCode = 404;
+        throw err;
       }
       const po = rows[0];
-      const settings = await InventorySettingModel.getSettings(schoolId, conn);
+      const settings = await InventorySettingModel.getSettings(schoolId, po.branch_id, conn);
 
       // Maker-Checker rule for PO approval above po_auto_approve_limit (Super Admin exempt)
       if (
@@ -535,8 +573,8 @@ class InventoryProcurementModel {
          SET po_status = ?,
              approved_by = CASE WHEN ? = 'APPROVED' THEN ? ELSE approved_by END,
              approved_at = CASE WHEN ? = 'APPROVED' THEN NOW() ELSE approved_at END
-         WHERE id = ? AND school_id = ?`,
-        [po_status, po_status, actorUserId || null, po_status, id, schoolId]
+         WHERE id = ? AND school_id = ?${branchClauseSql}`,
+        [po_status, po_status, actorUserId || null, po_status, id, schoolId, ...branchClauseParams]
       );
 
       await conn.commit();
@@ -661,18 +699,6 @@ class InventoryProcurementModel {
     try {
       await conn.beginTransaction();
 
-      // Check idempotency key if supplied
-      if (idempotencyKey) {
-        const [existingGrn] = await conn.query(
-          `SELECT id, grn_number, total_accepted_value FROM inv_grn WHERE school_id = ? AND idempotency_key = ? LIMIT 1`,
-          [schoolId, idempotencyKey]
-        );
-        if (existingGrn.length > 0) {
-          await conn.rollback();
-          return existingGrn[0];
-        }
-      }
-
       const [storeRows] = await conn.query(
         `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
         [storeId, schoolId]
@@ -682,15 +708,33 @@ class InventoryProcurementModel {
         err.statusCode = 400;
         throw err;
       }
-      const branchId = storeRows[0].branch_id || resolvedBranchId;
+      const parsedResolvedBranch = resolvedBranchId ? Number(resolvedBranchId) : null;
+      if (parsedResolvedBranch && Number(storeRows[0].branch_id) !== parsedResolvedBranch) {
+        const err = new Error('Receiving store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
+
+      // Check idempotency key scoped to (schoolId, branchId)
+      if (idempotencyKey) {
+        const [existingGrn] = await conn.query(
+          `SELECT id, grn_number, total_accepted_value FROM inv_grn WHERE school_id = ? AND branch_id = ? AND idempotency_key = ? LIMIT 1`,
+          [schoolId, branchId, idempotencyKey]
+        );
+        if (existingGrn.length > 0) {
+          await conn.rollback();
+          return existingGrn[0];
+        }
+      }
 
       if (supplierId) {
         const [supRows] = await conn.query(
-          `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-          [supplierId, schoolId]
+          `SELECT id FROM inv_suppliers WHERE id = ? AND school_id = ? AND status = 1 AND branch_id = ? LIMIT 1`,
+          [supplierId, schoolId, branchId]
         );
         if (supRows.length === 0) {
-          const err = new Error('Selected supplier is invalid or inactive.');
+          const err = new Error('Selected supplier is invalid, inactive, or does not belong to this campus.');
           err.statusCode = 400;
           throw err;
         }
@@ -698,19 +742,24 @@ class InventoryProcurementModel {
 
       if (poId) {
         const [poRows] = await conn.query(
-          `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
-          [poId, schoolId]
+          `SELECT * FROM inv_purchase_orders WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1 FOR UPDATE`,
+          [poId, schoolId, branchId]
         );
         if (poRows.length === 0) {
-          throw new Error('Linked Purchase Order not found.');
+          const err = new Error('Linked Purchase Order not found or does not belong to this campus branch.');
+          err.statusCode = 400;
+          throw err;
         }
         if (['DRAFT', 'PENDING_APPROVAL', 'CANCELLED'].includes(poRows[0].po_status)) {
-          throw new Error(`Cannot post GRN against a Purchase Order in "${poRows[0].po_status}" state.`);
+          const err = new Error(`Cannot post GRN against a Purchase Order in "${poRows[0].po_status}" state.`);
+          err.statusCode = 400;
+          throw err;
         }
       }
 
       const grnNo = await InventorySettingModel.generateVoucherNumber(
         schoolId,
+        branchId,
         'inv_grn',
         'grn_number',
         'grn_prefix',
@@ -756,11 +805,11 @@ class InventoryProcurementModel {
         if (!itemId || (acceptedQty <= 0 && rejectedQty <= 0)) continue;
 
         const [itemRows] = await conn.query(
-          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
-          [itemId, schoolId]
+          `SELECT * FROM inv_items WHERE id = ? AND school_id = ? AND status = 1 AND branch_id = ? LIMIT 1`,
+          [itemId, schoolId, branchId]
         );
         if (itemRows.length === 0) {
-          const err = new Error(`Catalog item #${itemId} is invalid or inactive.`);
+          const err = new Error(`Catalog item #${itemId} is invalid, inactive, or not accessible for this campus.`);
           err.statusCode = 400;
           throw err;
         }
@@ -920,8 +969,8 @@ class InventoryProcurementModel {
         const totRec = parseFloat(poItemStats[0]?.total_received) || 0;
         const nextPoStatus = totOrd > 0 && totRec >= totOrd ? 'FULLY_RECEIVED' : 'PARTIALLY_RECEIVED';
         await conn.query(
-          `UPDATE inv_purchase_orders SET po_status = ? WHERE id = ? AND school_id = ?`,
-          [nextPoStatus, poId, schoolId]
+          `UPDATE inv_purchase_orders SET po_status = ? WHERE id = ? AND school_id = ? AND branch_id = ?`,
+          [nextPoStatus, poId, schoolId, branchId]
         );
       }
 

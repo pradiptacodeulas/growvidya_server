@@ -8,11 +8,12 @@ class InventorySettingModel {
   static async initTable() {
     const conn = await pool.getConnection();
     try {
-      // 1. inv_tenant_settings (1:1 with school_master)
+      // 1. inv_tenant_settings (1:1 per school branch)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_tenant_settings (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
+          branch_id INT(11) NOT NULL,
           valuation_method ENUM('WEIGHTED_AVG','FIFO') NOT NULL DEFAULT 'WEIGHTED_AVG',
           po_prefix VARCHAR(20) NOT NULL DEFAULT 'PO',
           grn_prefix VARCHAR(20) NOT NULL DEFAULT 'GRN',
@@ -29,17 +30,18 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_settings_school (school_id),
-          CONSTRAINT fk_inv_settings_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE
+          UNIQUE KEY uq_inv_settings_school_branch (school_id, branch_id),
+          CONSTRAINT fk_inv_settings_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
+          CONSTRAINT fk_inv_settings_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 2a. inv_item_types (Dynamic Item Types Master, school-wide or branch-specific)
+      // 2a. inv_item_types (Dynamic Item Types Master, strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_item_types (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           type_name VARCHAR(150) NOT NULL,
           type_code VARCHAR(50) NOT NULL,
           is_returnable_default TINYINT(1) NOT NULL DEFAULT 0,
@@ -47,19 +49,19 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_item_type_code (school_id, type_code),
+          UNIQUE KEY uq_inv_item_type_branch_code (school_id, branch_id, type_code),
           INDEX idx_inv_item_type_school_branch (school_id, branch_id, status),
           CONSTRAINT fk_inv_item_type_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_item_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_item_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 2. inv_categories (Item categories, school-wide or branch-specific)
+      // 2. inv_categories (Item categories, strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_categories (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           category_name VARCHAR(150) NOT NULL,
           category_code VARCHAR(50) NOT NULL,
           default_item_type_id INT(11) DEFAULT NULL,
@@ -68,49 +70,49 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_cat_code (school_id, category_code),
+          UNIQUE KEY uq_inv_cat_branch_code (school_id, branch_id, category_code),
           INDEX idx_inv_cat_school_branch (school_id, branch_id, status),
           CONSTRAINT fk_inv_cat_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_cat_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL,
+          CONSTRAINT fk_inv_cat_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_cat_default_item_type FOREIGN KEY (default_item_type_id) REFERENCES inv_item_types(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 3. inv_units (Units of Measure)
+      // 3. inv_units (Units of Measure, strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_units (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           unit_name VARCHAR(100) NOT NULL,
           unit_symbol VARCHAR(30) NOT NULL,
           allow_decimal TINYINT(1) NOT NULL DEFAULT 0,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_unit_symbol (school_id, unit_symbol),
-          INDEX idx_inv_unit_school (school_id, status),
+          UNIQUE KEY uq_inv_unit_branch_symbol (school_id, branch_id, unit_symbol),
+          INDEX idx_inv_unit_school (school_id, branch_id, status),
           CONSTRAINT fk_inv_unit_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_unit_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_unit_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 4. inv_store_types (Dynamic Campus Store Types Master)
+      // 4. inv_store_types (Dynamic Campus Store Types Master, strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_store_types (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           type_name VARCHAR(150) NOT NULL,
           type_code VARCHAR(50) NOT NULL,
           description TEXT DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_store_type_code (school_id, type_code),
+          UNIQUE KEY uq_inv_store_type_branch_code (school_id, branch_id, type_code),
           INDEX idx_inv_store_type_school_branch (school_id, branch_id, status),
           CONSTRAINT fk_inv_store_type_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_store_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_store_type_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -139,12 +141,12 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 5. inv_items (Catalog items)
+      // 5. inv_items (Catalog items, strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_items (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           category_id INT(11) NOT NULL,
           base_unit_id INT(11) NOT NULL,
           purchase_unit_id INT(11) DEFAULT NULL,
@@ -165,11 +167,11 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_item_sku (school_id, sku_code),
+          UNIQUE KEY uq_inv_item_branch_sku (school_id, branch_id, sku_code),
           INDEX idx_inv_item_school_branch (school_id, branch_id, category_id, status),
           INDEX idx_inv_item_type (school_id, item_type_id),
           CONSTRAINT fk_inv_item_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_item_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL,
+          CONSTRAINT fk_inv_item_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_item_category FOREIGN KEY (category_id) REFERENCES inv_categories(id),
           CONSTRAINT fk_inv_item_type FOREIGN KEY (item_type_id) REFERENCES inv_item_types(id) ON DELETE RESTRICT,
           CONSTRAINT fk_inv_item_base_unit FOREIGN KEY (base_unit_id) REFERENCES inv_units(id),
@@ -180,12 +182,12 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 6. inv_suppliers
+      // 6. inv_suppliers (strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_suppliers (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           supplier_code VARCHAR(50) NOT NULL,
           company_name VARCHAR(200) NOT NULL,
           contact_person VARCHAR(150) DEFAULT NULL,
@@ -200,10 +202,10 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_supplier_code (school_id, supplier_code),
+          UNIQUE KEY uq_inv_supplier_branch_code (school_id, branch_id, supplier_code),
           INDEX idx_inv_supplier_school (school_id, branch_id, status),
           CONSTRAINT fk_inv_supplier_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_supplier_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL
+          CONSTRAINT fk_inv_supplier_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
@@ -229,12 +231,12 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // 8. inv_kit_bundles
+      // 8. inv_kit_bundles (strictly branch-scoped)
       await conn.query(`
         CREATE TABLE IF NOT EXISTS inv_kit_bundles (
           id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
           school_id INT(11) NOT NULL,
-          branch_id INT(11) DEFAULT NULL,
+          branch_id INT(11) NOT NULL,
           bundle_code VARCHAR(50) NOT NULL,
           bundle_name VARCHAR(200) NOT NULL,
           academic_year_id INT(11) DEFAULT NULL,
@@ -247,10 +249,10 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_kit_code (school_id, bundle_code),
+          UNIQUE KEY uq_inv_kit_branch_code (school_id, branch_id, bundle_code),
           INDEX idx_inv_kit_school_class (school_id, branch_id, class_id, status),
           CONSTRAINT fk_inv_kit_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
-          CONSTRAINT fk_inv_kit_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE SET NULL,
+          CONSTRAINT fk_inv_kit_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_kit_ay FOREIGN KEY (academic_year_id) REFERENCES academic_year_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_class FOREIGN KEY (class_id) REFERENCES class_master(id) ON DELETE SET NULL,
           CONSTRAINT fk_inv_kit_section FOREIGN KEY (section_id) REFERENCES section_master(id) ON DELETE SET NULL,
@@ -354,7 +356,7 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_req_no (school_id, requisition_no),
+          UNIQUE KEY uq_inv_req_branch_no (school_id, branch_id, requisition_no),
           INDEX idx_inv_req_school_branch (school_id, branch_id, req_status, status),
           CONSTRAINT fk_inv_req_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_req_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
@@ -410,7 +412,7 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_po_no (school_id, po_number),
+          UNIQUE KEY uq_inv_po_branch_no (school_id, branch_id, po_number),
           INDEX idx_inv_po_school_branch (school_id, branch_id, po_status, status),
           CONSTRAINT fk_inv_po_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_po_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
@@ -467,8 +469,8 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_grn_no (school_id, grn_number),
-          UNIQUE KEY uq_inv_grn_idem (school_id, idempotency_key),
+          UNIQUE KEY uq_inv_grn_branch_no (school_id, branch_id, grn_number),
+          UNIQUE KEY uq_inv_grn_branch_idem (school_id, branch_id, idempotency_key),
           INDEX idx_inv_grn_school_branch (school_id, branch_id, grn_status, status),
           CONSTRAINT fk_inv_grn_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_grn_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
@@ -524,7 +526,7 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_asset_tag (school_id, asset_tag_code),
+          UNIQUE KEY uq_inv_asset_branch_tag (school_id, branch_id, asset_tag_code),
           INDEX idx_inv_asset_school_store (school_id, branch_id, store_id, item_id, lifecycle_state),
           CONSTRAINT fk_inv_asset_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_asset_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
@@ -563,9 +565,9 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_issue_no (school_id, issue_number),
+          UNIQUE KEY uq_inv_issue_branch_no (school_id, branch_id, issue_number),
           UNIQUE KEY uq_inv_issue_fee_inv (fee_invoice_id),
-          UNIQUE KEY uq_inv_issue_idem (school_id, idempotency_key),
+          UNIQUE KEY uq_inv_issue_branch_idem (school_id, branch_id, idempotency_key),
           INDEX idx_inv_issue_school_branch (school_id, branch_id, recipient_type, issue_status),
           INDEX idx_inv_issue_student (school_id, student_id),
           INDEX idx_inv_issue_teacher (school_id, teacher_id),
@@ -647,7 +649,7 @@ class InventorySettingModel {
           remarks TEXT DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_return_no (school_id, return_number),
+          UNIQUE KEY uq_inv_return_branch_no (school_id, branch_id, return_number),
           UNIQUE KEY uq_inv_return_fee_inv (damage_fee_invoice_id),
           INDEX idx_inv_return_school_branch (school_id, branch_id, status),
           CONSTRAINT fk_inv_ret_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
@@ -682,7 +684,7 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_transfer_no (school_id, transfer_number),
+          UNIQUE KEY uq_inv_transfer_branch_no (school_id, from_branch_id, transfer_number),
           INDEX idx_inv_transfer_school (school_id, from_branch_id, to_branch_id, transfer_status),
           CONSTRAINT fk_inv_trf_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_trf_from_branch FOREIGN KEY (from_branch_id) REFERENCES branch_master(id),
@@ -736,7 +738,7 @@ class InventorySettingModel {
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          UNIQUE KEY uq_inv_audit_no (school_id, audit_number),
+          UNIQUE KEY uq_inv_audit_branch_no (school_id, branch_id, audit_number),
           INDEX idx_inv_audit_school_branch (school_id, branch_id, store_id, audit_status),
           CONSTRAINT fk_inv_aud_school FOREIGN KEY (school_id) REFERENCES school_master(id) ON DELETE CASCADE,
           CONSTRAINT fk_inv_aud_branch FOREIGN KEY (branch_id) REFERENCES branch_master(id) ON DELETE CASCADE,
@@ -815,12 +817,18 @@ class InventorySettingModel {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // Ensure 1:1 inv_tenant_settings exists for every active school
-      const [schools] = await conn.query(
-        `SELECT id, school_name FROM school_master WHERE status != 4`
+      // Ensure 1:1 inv_tenant_settings exists for every active school branch
+      const [settingsBranchCol] = await conn.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'inv_tenant_settings' AND COLUMN_NAME = 'branch_id' LIMIT 1`
       );
-      for (const s of schools) {
-        await InventorySettingModel.ensureTenantDefaults(s.id, null, conn);
+      if (settingsBranchCol && settingsBranchCol.length > 0) {
+        const [branches] = await conn.query(
+          `SELECT id, school_id FROM branch_master WHERE status IN (1, 2)`
+        );
+        for (const b of branches) {
+          await InventorySettingModel.ensureTenantDefaults(b.school_id, b.id, conn);
+        }
       }
     } catch (err) {
       console.error('[InventorySettingModel.initTable] Error:', err.message);
@@ -831,38 +839,77 @@ class InventorySettingModel {
   }
 
   /**
-   * Ensure the 1:1 inv_tenant_settings row exists for a school.
+   * Resolve and validate a concrete branch_id for a school.
+   */
+  static async requireValidBranch(schoolId, branchId, externalConn = null) {
+    const db = externalConn || pool;
+    const parsedSchoolId = Number(schoolId);
+    const parsedBranchId = DataScope.parseBranchId(branchId);
+    if (!parsedSchoolId || !parsedBranchId) {
+      const err = new Error('A valid campus branch is required for inventory operations.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const [rows] = await db.query(
+      `SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [parsedBranchId, parsedSchoolId]
+    );
+    if (!rows || rows.length === 0) {
+      const err = new Error('Selected campus branch is invalid for this school.');
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsedBranchId;
+  }
+
+  /**
+   * Ensure the 1:1 inv_tenant_settings row exists for a specific school branch.
    * Zero static/default master rows are auto-seeded (masters are created manually by admins).
    */
-  static async ensureTenantDefaults(schoolId, mainBranchId = null, externalConn = null) {
+  static async ensureTenantDefaults(schoolId, branchId = null, externalConn = null) {
     const db = externalConn || pool;
     const parsedSchoolId = Number(schoolId);
     if (!parsedSchoolId) return;
 
+    const resolvedBranchId =
+      DataScope.parseBranchId(branchId) ||
+      DataScope.parseBranchId(await DataScope.getMainBranchId(parsedSchoolId));
+    if (!resolvedBranchId) return;
+
     await db.query(
       `INSERT IGNORE INTO inv_tenant_settings (
-        school_id, valuation_method, po_prefix, grn_prefix, issue_prefix, transfer_prefix,
+        school_id, branch_id, valuation_method, po_prefix, grn_prefix, issue_prefix, transfer_prefix,
         req_prefix, return_prefix, audit_prefix, po_approval_required, po_auto_approve_limit,
         auto_create_student_invoice, block_tc_on_unreturned_asset, expiry_alert_days, status
-      ) VALUES (?, 'WEIGHTED_AVG', 'PO', 'GRN', 'ISS', 'TRF', 'REQ', 'RET', 'AUD', 1, 10000.00, 1, 1, 30, 1)`,
-      [parsedSchoolId]
+      ) VALUES (?, ?, 'WEIGHTED_AVG', 'PO', 'GRN', 'ISS', 'TRF', 'REQ', 'RET', 'AUD', 1, 10000.00, 1, 1, 30, 1)`,
+      [parsedSchoolId, resolvedBranchId]
     );
   }
 
-  static async getSettings(schoolId, conn = null) {
-    const db = conn || pool;
+  static async getSettings(schoolId, branchIdOrConn = null, maybeConn = null) {
+    const isSecondArgConn =
+      branchIdOrConn && typeof branchIdOrConn === 'object' && typeof branchIdOrConn.query === 'function';
+    const db = (isSecondArgConn ? branchIdOrConn : maybeConn) || pool;
+    const rawBranchId = isSecondArgConn ? null : branchIdOrConn;
+
     const parsedSchoolId = Number(schoolId);
-    await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, null, db);
+    const resolvedBranchId =
+      DataScope.parseBranchId(rawBranchId) ||
+      DataScope.parseBranchId(await DataScope.getMainBranchId(parsedSchoolId));
+    if (!parsedSchoolId || !resolvedBranchId) return null;
+
+    await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, resolvedBranchId, db);
     const [rows] = await db.query(
-      `SELECT * FROM inv_tenant_settings WHERE school_id = ? LIMIT 1`,
-      [parsedSchoolId]
+      `SELECT * FROM inv_tenant_settings WHERE school_id = ? AND branch_id = ? LIMIT 1`,
+      [parsedSchoolId, resolvedBranchId]
     );
     return rows[0] || null;
   }
 
-  static async updateSettings(schoolId, payload = {}) {
+  static async updateSettings(schoolId, branchId, payload = {}) {
     const parsedSchoolId = Number(schoolId);
-    await InventorySettingModel.ensureTenantDefaults(parsedSchoolId);
+    const validBranchId = await InventorySettingModel.requireValidBranch(parsedSchoolId, branchId);
+    await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, validBranchId);
 
     const allowedFields = [
       'valuation_method',
@@ -904,34 +951,51 @@ class InventorySettingModel {
     }
 
     if (sets.length > 0) {
-      params.push(parsedSchoolId);
+      params.push(parsedSchoolId, validBranchId);
       await pool.query(
-        `UPDATE inv_tenant_settings SET ${sets.join(', ')} WHERE school_id = ?`,
+        `UPDATE inv_tenant_settings SET ${sets.join(', ')} WHERE school_id = ? AND branch_id = ?`,
         params
       );
     }
 
-    return await InventorySettingModel.getSettings(parsedSchoolId);
+    return await InventorySettingModel.getSettings(parsedSchoolId, validBranchId);
   }
 
   /**
-   * Generate sequential or timestamp-unique voucher numbers per tenant using configured prefix
+   * Generate sequential or timestamp-unique voucher numbers per campus branch using configured branch prefix
    */
-  static async generateVoucherNumber(schoolId, table, colName, prefixKey, defaultPrefix, conn = null) {
+  static async generateVoucherNumber(schoolId, branchId, table, colName, prefixKey, defaultPrefix, conn = null) {
     const db = conn || pool;
-    const settings = await InventorySettingModel.getSettings(schoolId, db);
+    const parsedSchoolId = Number(schoolId);
+    const parsedBranchId =
+      DataScope.parseBranchId(branchId) ||
+      DataScope.parseBranchId(await DataScope.getMainBranchId(parsedSchoolId));
+    const branchCol = table === 'inv_transfers' ? 'from_branch_id' : 'branch_id';
+
+    const settings = await InventorySettingModel.getSettings(parsedSchoolId, parsedBranchId, db);
     const prefix = (settings && settings[prefixKey] ? String(settings[prefixKey]).trim() : defaultPrefix).toUpperCase();
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const [countRows] = await db.query(
-      `SELECT COUNT(*) AS cnt FROM \`${table}\` WHERE school_id = ?`,
-      [schoolId]
-    );
+
+    const countParams = [parsedSchoolId];
+    let countSql = `SELECT COUNT(*) AS cnt FROM \`${table}\` WHERE school_id = ?`;
+    if (parsedBranchId) {
+      countSql += ` AND \`${branchCol}\` = ?`;
+      countParams.push(parsedBranchId);
+    }
+    const [countRows] = await db.query(countSql, countParams);
     const seq = String(Number(countRows[0]?.cnt || 0) + 1).padStart(4, '0');
     const candidate = `${prefix}-${dateStr}-${seq}`;
-    const [dup] = await db.query(
-      `SELECT id FROM \`${table}\` WHERE school_id = ? AND \`${colName}\` = ? LIMIT 1`,
-      [schoolId, candidate]
-    );
+
+    const dupParams = [parsedSchoolId];
+    let dupSql = `SELECT id FROM \`${table}\` WHERE school_id = ?`;
+    if (parsedBranchId) {
+      dupSql += ` AND \`${branchCol}\` = ?`;
+      dupParams.push(parsedBranchId);
+    }
+    dupSql += ` AND \`${colName}\` = ? LIMIT 1`;
+    dupParams.push(candidate);
+
+    const [dup] = await db.query(dupSql, dupParams);
     if (dup.length > 0) {
       const rand = Math.floor(1000 + Math.random() * 9000);
       return `${prefix}-${dateStr}-${seq}-${rand}`;

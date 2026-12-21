@@ -1,24 +1,53 @@
 const SuperAdminModel = require('../models/superAdmin.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
+const { pool } = require('../config/db.config');
 
 class SuperAdminController {
+  static verifySuperAdminContext(req, res) {
+    const schoolId = req.user?.schoolId || req.user?.school_id;
+    if (!schoolId) {
+      ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
+      return null;
+    }
+    const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
+    const isSuperAdmin = req.isSuperAdmin === true || adminType === 1;
+    if (!isSuperAdmin) {
+      ApiResponse.error(res, 'Access denied. Only School Super Admin can access organization analytics.', null, 403);
+      return null;
+    }
+    return Number(schoolId);
+  }
+
   /**
    * Get Super Admin Organization Dashboard Stats
-   * Supports optional ?branch_id= query or X-Branch-Id header to filter stats to a specific campus
+   * Always returns consolidated organization-wide metrics unless an explicit ?branch_id= query param is provided.
+   * Ignores X-Branch-Id header so always-selected navbar branch never narrows Organization Dashboard.
    */
   static async getDashboard(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
       const rawQueryBranch = req.query.branch_id ?? req.query.branchId;
       let branchId = null;
-      if (rawQueryBranch !== undefined && rawQueryBranch !== null && rawQueryBranch !== '') {
-        branchId = rawQueryBranch === 'all' || rawQueryBranch === '0' ? null : Number(rawQueryBranch) || null;
-      } else {
-        branchId = req.branchId || req.user?.branchId || req.user?.branch_id || null;
+
+      if (rawQueryBranch !== undefined && rawQueryBranch !== null && String(rawQueryBranch).trim() !== '') {
+        const trimmed = String(rawQueryBranch).trim().toLowerCase();
+        if (trimmed !== 'all' && trimmed !== '0') {
+          const parsed = DataScope.parseBranchId(rawQueryBranch);
+          if (!parsed) {
+            return ApiResponse.error(res, 'Valid Branch ID parameter is required.', null, 400);
+          }
+          const [bRows] = await pool.query(
+            'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status IN (1, 2) LIMIT 1',
+            [parsed, schoolId]
+          );
+          if (!bRows || bRows.length === 0) {
+            return ApiResponse.error(res, 'Branch not found or access denied.', null, 404);
+          }
+          branchId = Number(bRows[0].id);
+        }
       }
 
       const stats = await SuperAdminModel.getOrganizationStats(schoolId, branchId);
@@ -33,10 +62,8 @@ class SuperAdminController {
    */
   static async getBranches(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
       const branches = await SuperAdminModel.getBranchesPerformance(schoolId);
       return ApiResponse.success(res, 'Branches performance retrieved successfully.', branches);
@@ -50,13 +77,11 @@ class SuperAdminController {
    */
   static async getBranchById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
-      const branchId = req.params.id;
-      if (!branchId || !Number.isInteger(Number(branchId)) || Number(branchId) <= 0) {
+      const branchId = DataScope.parseBranchId(req.params.id);
+      if (!branchId) {
         return ApiResponse.error(res, 'Valid Branch ID parameter is required.', null, 400);
       }
 
@@ -82,13 +107,11 @@ class SuperAdminController {
    */
   static async getBranchTeachers(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
-      const branchId = req.params.id;
-      if (!branchId || !Number.isInteger(Number(branchId)) || Number(branchId) <= 0) {
+      const branchId = DataScope.parseBranchId(req.params.id);
+      if (!branchId) {
         return ApiResponse.error(res, 'Valid Branch ID parameter is required.', null, 400);
       }
 
@@ -111,10 +134,8 @@ class SuperAdminController {
    */
   static async getStorage(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
       const storage = await SuperAdminModel.getStorageBreakdown(schoolId);
       return ApiResponse.success(res, 'Organization storage metrics fetched successfully.', storage);
@@ -128,10 +149,8 @@ class SuperAdminController {
    */
   static async getSubscription(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const schoolId = SuperAdminController.verifySuperAdminContext(req, res);
+      if (!schoolId) return;
 
       const subscription = await SuperAdminModel.getSubscriptionUsage(schoolId);
       return ApiResponse.success(res, 'Subscription usage metrics fetched successfully.', subscription);

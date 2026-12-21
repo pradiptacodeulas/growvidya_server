@@ -1,5 +1,6 @@
 const AdminFeesModel = require('../models/adminFees.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminFeesController {
   // =========================================================
@@ -8,8 +9,7 @@ class AdminFeesController {
 
   static async getAllComponents(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { status, search } = req.query;
       const components = await AdminFeesModel.getAllComponents({ schoolId, branchId, status, search });
       return ApiResponse.success(res, 'Fee components retrieved successfully.', { components });
@@ -20,8 +20,7 @@ class AdminFeesController {
 
   static async getComponentById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const component = await AdminFeesModel.getComponentById(id, schoolId, branchId);
       if (!component) {
@@ -35,8 +34,20 @@ class AdminFeesController {
 
   static async createComponent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body.branch_id !== undefined ? req.body.branch_id : (req.branchId || req.query.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let branchId;
+      if (scope.isSuperAdmin) {
+        const rawBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        if (rawBranch !== undefined) {
+          const parsed = DataScope.parseBranchId(rawBranch);
+          branchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+        } else {
+          branchId = scope.branchId;
+        }
+      } else {
+        branchId = await scope.resolveBranchForCreate();
+      }
       const { name, code, tax_rate, taxRate, account_code, accountCode, description, status } = req.body;
 
       if (!name) {
@@ -62,13 +73,38 @@ class AdminFeesController {
 
   static async updateComponent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const currentBranchId = req.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const currentBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
-      const { name, code, tax_rate, taxRate, account_code, accountCode, description, status, branch_id } = req.body;
+      const { name, code, tax_rate, taxRate, account_code, accountCode, description, status, branch_id, branchId: camelBranchId } = req.body;
+
+      const existing = await AdminFeesModel.getComponentById(id, schoolId, null);
+      if (!existing) {
+        return ApiResponse.error(res, 'Fee component not found.', null, 404);
+      }
+      if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+        return ApiResponse.error(
+          res,
+          !existing.branch_id
+            ? 'Only Super Admins can modify school-wide fee components.'
+            : 'You do not have permission to modify a fee component from another branch.',
+          null,
+          403
+        );
+      }
+
+      let targetBranchId = undefined;
+      if (scope.isSuperAdmin) {
+        const rawBranch = branch_id !== undefined ? branch_id : camelBranchId;
+        if (rawBranch !== undefined) {
+          const parsed = DataScope.parseBranchId(rawBranch);
+          targetBranchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
+        }
+      }
 
       const success = await AdminFeesModel.updateComponent(id, schoolId, {
-        branchId: branch_id !== undefined ? branch_id : undefined,
+        branchId: targetBranchId,
         name,
         code,
         taxRate: tax_rate !== undefined ? tax_rate : taxRate,
@@ -89,10 +125,27 @@ class AdminFeesController {
 
   static async deleteComponent(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const currentBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
-      const success = await AdminFeesModel.deleteComponent(id, schoolId, branchId);
+
+      const existing = await AdminFeesModel.getComponentById(id, schoolId, null);
+      if (!existing) {
+        return ApiResponse.error(res, 'Fee component not found.', null, 404);
+      }
+      if (!scope.isSuperAdmin && (!existing.branch_id || Number(existing.branch_id) !== Number(scope.branchId))) {
+        return ApiResponse.error(
+          res,
+          !existing.branch_id
+            ? 'Only Super Admins can delete school-wide fee components.'
+            : 'You do not have permission to delete a fee component from another branch.',
+          null,
+          403
+        );
+      }
+
+      const success = await AdminFeesModel.deleteComponent(id, schoolId, currentBranchId);
       if (!success) {
         return ApiResponse.error(res, 'Fee component not found.', null, 404);
       }
@@ -108,8 +161,7 @@ class AdminFeesController {
 
   static async getAllStructures(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { academic_year_id, academicYearId, class_id, classId, status, search } = req.query;
       const structures = await AdminFeesModel.getAllStructures({
         schoolId,
@@ -127,8 +179,7 @@ class AdminFeesController {
 
   static async getStructureById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const structure = await AdminFeesModel.getStructureById(id, schoolId, branchId);
       if (!structure) {
@@ -142,27 +193,22 @@ class AdminFeesController {
 
   static async saveStructure(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin = Boolean(
-        req.user?.isSuperAdmin ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin'
-      );
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const isSuperAdmin = scope.isSuperAdmin;
 
       let branchId = null;
       if (isSuperAdmin) {
         const rawBranch = req.body?.branch_id !== undefined ? req.body?.branch_id : req.body?.branchId;
-        if (rawBranch !== undefined && rawBranch !== null && rawBranch !== '' && rawBranch !== '0' && rawBranch !== 0) {
-          branchId = Number(rawBranch) || null;
+        if (rawBranch !== undefined) {
+          const parsed = DataScope.parseBranchId(rawBranch);
+          branchId = parsed ? await scope.resolveBranchForCreate(parsed) : null;
         } else {
-          branchId = null;
+          branchId = scope.branchId;
         }
       } else {
         // Non-superadmin branch admin: strictly locked to assigned branch
-        branchId = req.branchId || req.user?.branchId || req.user?.branch_id || null;
+        branchId = await scope.resolveBranchForCreate();
       }
 
       const {
@@ -207,7 +253,7 @@ class AdminFeesController {
 
       const targetStructureId = id || req.params?.id;
       if (targetStructureId) {
-        const existingStructure = await AdminFeesModel.getStructureById(targetStructureId, schoolId, isSuperAdmin ? null : branchId);
+        const existingStructure = await AdminFeesModel.getStructureById(targetStructureId, schoolId, null);
         if (!existingStructure) {
           return ApiResponse.error(res, 'Fee structure not found.', null, 404);
         }
@@ -223,7 +269,7 @@ class AdminFeesController {
           if (!existingStructure.branch_id) {
             return ApiResponse.error(res, 'Only Super Admins can modify school-wide fee structures.', null, 403);
           }
-          if (branchId && Number(existingStructure.branch_id) !== Number(branchId)) {
+          if (!scope.branchId || Number(existingStructure.branch_id) !== Number(scope.branchId)) {
             return ApiResponse.error(res, 'You do not have permission to modify a fee structure from another branch.', null, 403);
           }
         }
@@ -239,6 +285,7 @@ class AdminFeesController {
         id: targetStructureId,
         schoolId,
         branchId,
+        callerBranchId: isSuperAdmin ? null : branchId,
         name,
         classIds: class_id !== undefined ? class_id : classIds,
         sectionId: section_id !== undefined ? section_id : sectionId,
@@ -268,25 +315,22 @@ class AdminFeesController {
 
       return ApiResponse.success(res, message, { id: structureId, allocatedCount });
     } catch (error) {
+      if (error && (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404)) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
+      }
       next(error);
     }
   }
 
   static async deleteStructure(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin = Boolean(
-        req.user?.isSuperAdmin ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin'
-      );
-      const branchId = isSuperAdmin ? null : (req.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const isSuperAdmin = scope.isSuperAdmin;
+      const branchId = isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
 
-      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, branchId);
+      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, null);
       if (!existingStructure) {
         return ApiResponse.error(res, 'Fee structure not found.', null, 404);
       }
@@ -304,7 +348,7 @@ class AdminFeesController {
         if (!existingStructure.branch_id) {
           return ApiResponse.error(res, 'Only Super Admins can delete school-wide fee structures.', null, 403);
         }
-        if (branchId && Number(existingStructure.branch_id) !== Number(branchId)) {
+        if (!branchId || Number(existingStructure.branch_id) !== Number(branchId)) {
           return ApiResponse.error(res, 'You do not have permission to delete fee structures of another branch.', null, 403);
         }
       }
@@ -321,16 +365,10 @@ class AdminFeesController {
 
   static async togglePublishStructure(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin = Boolean(
-        req.user?.isSuperAdmin ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin'
-      );
-      const branchId = isSuperAdmin ? null : (req.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const isSuperAdmin = scope.isSuperAdmin;
+      const branchId = isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
       const { is_published } = req.body;
 
@@ -338,7 +376,7 @@ class AdminFeesController {
         return ApiResponse.error(res, 'Structure ID is required.', null, 400);
       }
 
-      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, branchId);
+      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, null);
       if (!existingStructure) {
         return ApiResponse.error(res, 'Fee structure not found.', null, 404);
       }
@@ -364,7 +402,7 @@ class AdminFeesController {
         if (!existingStructure.branch_id) {
           return ApiResponse.error(res, 'Only Super Admins can publish or unpublish school-wide fee structures.', null, 403);
         }
-        if (branchId && Number(existingStructure.branch_id) !== Number(branchId)) {
+        if (!branchId || Number(existingStructure.branch_id) !== Number(branchId)) {
           return ApiResponse.error(res, 'You do not have permission to modify fee structures of another branch.', null, 403);
         }
       }
@@ -388,16 +426,10 @@ class AdminFeesController {
 
   static async updateStructureStatus(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin = Boolean(
-        req.user?.isSuperAdmin ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin'
-      );
-      const branchId = isSuperAdmin ? null : (req.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      const isSuperAdmin = scope.isSuperAdmin;
+      const branchId = isSuperAdmin ? null : scope.branchId;
       const { id } = req.params;
       const { status } = req.body;
 
@@ -410,7 +442,7 @@ class AdminFeesController {
         return ApiResponse.error(res, 'Status must be 1 (Active) or 2 (Inactive).', null, 400);
       }
 
-      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, branchId);
+      const existingStructure = await AdminFeesModel.getStructureById(id, schoolId, null);
       if (!existingStructure) {
         return ApiResponse.error(res, 'Fee structure not found.', null, 404);
       }
@@ -419,7 +451,7 @@ class AdminFeesController {
         if (!existingStructure.branch_id) {
           return ApiResponse.error(res, 'Only Super Admins can update status of school-wide fee structures.', null, 403);
         }
-        if (branchId && Number(existingStructure.branch_id) !== Number(branchId)) {
+        if (!branchId || Number(existingStructure.branch_id) !== Number(branchId)) {
           return ApiResponse.error(res, 'You do not have permission to modify fee structures of another branch.', null, 403);
         }
       }
@@ -445,8 +477,7 @@ class AdminFeesController {
 
   static async getAllocations(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { class_id, section_id, structure_id, academic_year_id, search, page, limit } = req.query;
       const result = await AdminFeesModel.getAllocations({
         schoolId,
@@ -475,8 +506,16 @@ class AdminFeesController {
 
   static async allocateStructureToStudents(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.body?.branch_id || req.body?.branchId || req.branchId || req.user?.branch_id || req.user?.branchId || null;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let branchId = scope.branchId;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsedBodyBranch = DataScope.parseBranchId(rawBodyBranch);
+        if (parsedBodyBranch) {
+          branchId = await scope.resolveBranchForCreate(parsedBodyBranch);
+        }
+      }
       const {
         academic_year_id,
         academicYearId,
@@ -507,14 +546,16 @@ class AdminFeesController {
 
       return ApiResponse.success(res, `Fee structure assigned to ${count} student(s) successfully.`, { count });
     } catch (error) {
+      if (error && (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404)) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
+      }
       next(error);
     }
   }
 
   static async deleteAllocation(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || req.query.branchId || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const success = await AdminFeesModel.deleteAllocation(id, schoolId, branchId);
       if (!success) {
@@ -532,9 +573,7 @@ class AdminFeesController {
 
   static async getAllInvoices(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const {
         class_id,
         section_id,
@@ -584,11 +623,7 @@ class AdminFeesController {
 
   static async getInvoiceById(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || null;
-      if (!schoolId) {
-        return ApiResponse.error(res, 'School context required. Please log in again.', null, 401);
-      }
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       let { id } = req.params;
 
       if (typeof id === 'string' && !/^\d+$/.test(id)) {
@@ -612,8 +647,7 @@ class AdminFeesController {
 
   static async checkDuplicateInvoice(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paramsSrc = { ...req.query, ...req.body };
       const {
         fee_structure_id,
@@ -659,18 +693,16 @@ class AdminFeesController {
 
   static async generateInvoices(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-      const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
-      const isSuperAdmin = Boolean(
-        req.user?.isSuperAdmin ||
-        adminType === 1 ||
-        roleStr === 'super admin' ||
-        roleStr === 'superadmin'
-      );
-      const branchId = isSuperAdmin
-        ? (req.body?.branch_id || req.branchId || req.query.branch_id || null)
-        : (req.branchId || req.user?.branchId || req.user?.branch_id || null);
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
+      let branchId = scope.branchId;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsedBodyBranch = DataScope.parseBranchId(rawBodyBranch);
+        if (parsedBodyBranch) {
+          branchId = await scope.resolveBranchForCreate(parsedBodyBranch);
+        }
+      }
 
       const {
         academic_year_id,
@@ -733,8 +765,7 @@ class AdminFeesController {
 
   static async deleteInvoice(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const success = await AdminFeesModel.deleteInvoice(id, schoolId, branchId);
       if (!success) {
@@ -748,8 +779,7 @@ class AdminFeesController {
 
   static async getBatchInvoiceDetails(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const rawIds = req.body?.invoiceIds || req.body?.ids || req.query.ids || [];
       let parsedIds = [];
       if (Array.isArray(rawIds)) {
@@ -779,9 +809,7 @@ class AdminFeesController {
 
   static async getCollectionStats(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const rawAcademicYearId = req.query.academic_year_id || req.query.academicYearId || null;
       const academicYearId =
         rawAcademicYearId && String(rawAcademicYearId).toLowerCase() !== 'all'
@@ -796,9 +824,7 @@ class AdminFeesController {
 
   static async getAllPayments(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const rawBranchId = req.branchId || req.query.branch_id || req.query.branchId || null;
-      const branchId = rawBranchId && String(rawBranchId).toLowerCase() !== 'all' ? rawBranchId : null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const {
         academic_year_id,
         academicYearId,
@@ -837,8 +863,7 @@ class AdminFeesController {
 
   static async getPaymentById(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const payment = await AdminFeesModel.getPaymentById(id, schoolId, branchId);
       if (!payment) {
@@ -855,8 +880,7 @@ class AdminFeesController {
    */
   static async getPaymentReceiptHtml(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const { id } = req.params;
       const payment = await AdminFeesModel.getPaymentById(id, schoolId, branchId);
       if (!payment) {
@@ -875,8 +899,7 @@ class AdminFeesController {
    */
   static async downloadReceiptPdf(req, res, next) {
     try {
-      const schoolId = req.user?.schoolId || req.user?.school_id;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const params = { ...req.query, ...req.body, ...req.params };
 
       // Parse candidate / payment IDs
@@ -931,9 +954,17 @@ class AdminFeesController {
 
   static async recordPayment(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
+      const scope = DataScope.getDataScope(req);
+      const schoolId = scope.schoolId;
       const collectedBy = req.user.id;
-      const branchId = req.body?.branch_id || req.branchId || req.query.branch_id || null;
+      let branchId = scope.branchId;
+      if (scope.isSuperAdmin) {
+        const rawBodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+        const parsedBodyBranch = DataScope.parseBranchId(rawBodyBranch);
+        if (parsedBodyBranch) {
+          branchId = await scope.resolveBranchForCreate(parsedBodyBranch);
+        }
+      }
       const {
         student_id,
         studentId,
@@ -978,7 +1009,7 @@ class AdminFeesController {
 
       return ApiResponse.success(res, `Payment recorded successfully. Receipt No: ${result.receiptNo}`, result, 201);
     } catch (error) {
-      if (error && (error.statusCode === 400 || error.statusCode === 404)) {
+      if (error && (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404)) {
         return ApiResponse.error(res, error.message, null, error.statusCode);
       }
       next(error);
@@ -991,8 +1022,7 @@ class AdminFeesController {
    */
   static async verifyPayment(req, res, next) {
     try {
-      const schoolId = req.user.schoolId;
-      const branchId = req.branchId || req.query.branch_id || null;
+      const { schoolId, branchId } = DataScope.getDataScope(req);
       const paymentId = Number(req.params.id);
       const { action, reason, rejectionReason } = req.body;
 
@@ -1025,7 +1055,7 @@ class AdminFeesController {
 
       return ApiResponse.success(res, message, result);
     } catch (error) {
-      if (error && (error.statusCode === 400 || error.statusCode === 404)) {
+      if (error && (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 404)) {
         return ApiResponse.error(res, error.message, null, error.statusCode);
       }
       next(error);

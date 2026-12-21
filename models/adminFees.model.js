@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class AdminFeesModel {
   static isPartialPaymentAllowed(val) {
@@ -30,9 +31,10 @@ class AdminFeesModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      query += ` AND (fc.branch_id = ? OR fc.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND fc.branch_id = ?`;
+      params.push(cleanBranchId);
     }
 
     if (status !== undefined && status !== '') {
@@ -60,16 +62,17 @@ class AdminFeesModel {
       WHERE fc.id = ? AND fc.school_id = ? AND fc.status != 4
     `;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (fc.branch_id = ? OR fc.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND fc.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(query, params);
     return rows[0] || null;
   }
 
   static async createComponent({ schoolId, branchId, name, code, taxRate, accountCode, description, status }) {
-    const resolvedBranchId = branchId ? Number(branchId) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branchId);
     const query = `
       INSERT INTO fee_components (school_id, branch_id, name, code, tax_rate, account_code, description, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
@@ -92,9 +95,10 @@ class AdminFeesModel {
     const updates = [];
     const params = [];
 
-    if (branchId !== undefined) {
+    const effectiveBranchId = DataScope.parseBranchId(currentBranchId);
+    if (branchId !== undefined && !effectiveBranchId) {
       updates.push('branch_id = ?');
-      params.push(branchId ? Number(branchId) : null);
+      params.push(DataScope.parseBranchId(branchId));
     }
     if (name !== undefined) {
       updates.push('name = ?');
@@ -123,13 +127,12 @@ class AdminFeesModel {
 
     if (updates.length === 0) return true;
 
-    query += updates.join(', ') + ` WHERE id = ? AND school_id = ?`;
+    query += updates.join(', ') + ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, schoolId);
 
-    const effectiveBranchId = currentBranchId || (branchId !== undefined ? branchId : null);
     if (effectiveBranchId) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+      query += ` AND branch_id = ?`;
+      params.push(effectiveBranchId);
     }
 
     const [result] = await pool.query(query, params);
@@ -137,11 +140,12 @@ class AdminFeesModel {
   }
 
   static async deleteComponent(id, schoolId, branchId = null) {
-    let query = `UPDATE fee_components SET status = 4 WHERE id = ? AND school_id = ?`;
+    let query = `UPDATE fee_components SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
@@ -183,9 +187,10 @@ class AdminFeesModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND (fs.branch_id = ? OR fs.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     if (academicYearId) {
       query += ` AND fs.academic_year_id = ?`;
@@ -278,9 +283,10 @@ class AdminFeesModel {
       WHERE fs.id = ? AND fs.school_id = ? AND fs.status != 4
     `;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       query += ` AND (fs.branch_id = ? OR fs.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(query, params);
     if (rows.length === 0) return null;
@@ -311,8 +317,8 @@ class AdminFeesModel {
 
     if (classIds.length > 0) {
       const [classes] = await pool.query(
-        `SELECT id, class_name FROM class_master WHERE id IN (?) AND status != 4`,
-        [classIds]
+        `SELECT id, class_name FROM class_master WHERE id IN (?) AND school_id = ? AND status != 4`,
+        [classIds, schoolId]
       );
       const classMap = {};
       classes.forEach((c) => {
@@ -333,6 +339,7 @@ class AdminFeesModel {
     id,
     schoolId,
     branchId,
+    callerBranchId = null,
     name,
     classIds,
     sectionId,
@@ -355,24 +362,38 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
+      const strictBranchId = DataScope.parseBranchId(callerBranchId);
+      const cleanBranchId = strictBranchId || DataScope.parseBranchId(branchId);
       const classIdStr = Array.isArray(classIds) ? classIds.join(',') : (classIds || '');
       const effectiveAllowPartial = this.isPartialPaymentAllowed(allowPartialPayment);
 
       let structureId = id;
       let effectivePublished = isPublished ? 1 : 0;
+      let resolvedStructureBranchId = cleanBranchId;
       if (id) {
-        // Fetch current published status to guarantee published structures cannot be reverted to draft
-        const [existingRows] = await connection.query(
-          `SELECT is_published FROM fee_structures WHERE id = ? AND school_id = ? AND status != 4`,
-          [id, schoolId]
-        );
-        const wasPublished = existingRows.length > 0 && Number(existingRows[0].is_published) === 1;
+        // Fetch current row and enforce strict branch ownership for non-SuperAdmins
+        let existSql = `SELECT id, is_published, branch_id FROM fee_structures WHERE id = ? AND school_id = ? AND status != 4`;
+        const existParams = [id, schoolId];
+        if (strictBranchId) {
+          existSql += ` AND branch_id = ?`;
+          existParams.push(strictBranchId);
+        }
+        const [existingRows] = await connection.query(existSql, existParams);
+        if (existingRows.length === 0) {
+          const err = new Error('Fee structure not found or access denied.');
+          err.statusCode = 403;
+          throw err;
+        }
+        const wasPublished = Number(existingRows[0].is_published) === 1;
         effectivePublished = wasPublished ? 1 : (isPublished ? 1 : 0);
+        resolvedStructureBranchId = strictBranchId
+          || DataScope.parseBranchId(branchId)
+          || DataScope.parseBranchId(existingRows[0].branch_id);
 
         // Update
-        const updateQuery = `
+        let updateQuery = `
           UPDATE fee_structures SET
-            branch_id = COALESCE(?, branch_id),
+            ${strictBranchId ? '' : 'branch_id = COALESCE(?, branch_id),'}
             name = ?,
             class_id = ?,
             section_id = ?,
@@ -388,10 +409,13 @@ class AdminFeesModel {
             generate_on_day = ?,
             description = ?,
             status = ?
-          WHERE id = ? AND school_id = ?
+          WHERE id = ? AND school_id = ? AND status != 4
         `;
-        await connection.query(updateQuery, [
-          branchId ? Number(branchId) : null,
+        const updateParams = [];
+        if (!strictBranchId) {
+          updateParams.push(cleanBranchId);
+        }
+        updateParams.push(
           name,
           classIdStr,
           sectionId || null,
@@ -408,19 +432,40 @@ class AdminFeesModel {
           description || null,
           status !== undefined ? status : 1,
           id,
-          schoolId,
-        ]);
-
-        await connection.query(
-          `UPDATE student_fee_allocations SET allow_partial_payment = ? WHERE fee_structure_id = ? AND school_id = ?`,
-          [effectiveAllowPartial, id, schoolId]
+          schoolId
         );
-        await connection.query(
-          `UPDATE fee_invoices SET allow_partial_payment = ? WHERE fee_structure_id = ? AND school_id = ? AND status != 'Paid'`,
-          [effectiveAllowPartial, id, schoolId]
+        if (strictBranchId) {
+          updateQuery += ` AND branch_id = ?`;
+          updateParams.push(strictBranchId);
+        }
+        const [updateResult] = await connection.query(updateQuery, updateParams);
+        const matched = Boolean(
+          updateResult.affectedRows > 0 ||
+          (updateResult.info && !updateResult.info.includes('Rows matched: 0'))
         );
+        if (!matched) {
+          const err = new Error('Fee structure not found or access denied.');
+          err.statusCode = 403;
+          throw err;
+        }
 
-        // Delete existing components to re-insert
+        let allocUpdateSql = `UPDATE student_fee_allocations SET allow_partial_payment = ? WHERE fee_structure_id = ? AND school_id = ?`;
+        const allocUpdateParams = [effectiveAllowPartial, id, schoolId];
+        if (strictBranchId) {
+          allocUpdateSql += ` AND branch_id = ?`;
+          allocUpdateParams.push(strictBranchId);
+        }
+        await connection.query(allocUpdateSql, allocUpdateParams);
+
+        let invUpdateSql = `UPDATE fee_invoices SET allow_partial_payment = ? WHERE fee_structure_id = ? AND school_id = ? AND status != 'Paid'`;
+        const invUpdateParams = [effectiveAllowPartial, id, schoolId];
+        if (strictBranchId) {
+          invUpdateSql += ` AND branch_id = ?`;
+          invUpdateParams.push(strictBranchId);
+        }
+        await connection.query(invUpdateSql, invUpdateParams);
+
+        // Delete existing components to re-insert (only after ownership verified)
         await connection.query(`DELETE FROM fee_structure_components WHERE fee_structure_id = ?`, [id]);
       } else {
         // Insert
@@ -433,7 +478,7 @@ class AdminFeesModel {
         `;
         const [result] = await connection.query(insertQuery, [
           schoolId,
-          branchId ? Number(branchId) : null,
+          cleanBranchId,
           name,
           classIdStr,
           sectionId || null,
@@ -462,7 +507,7 @@ class AdminFeesModel {
             await connection.query(
               `INSERT INTO fee_structure_components (branch_id, fee_structure_id, fee_component_id, amount, created_at)
                VALUES (?, ?, ?, ?, NOW())`,
-              [branchId ? Number(branchId) : null, structureId, compId, amount]
+              [resolvedStructureBranchId, structureId, compId, amount]
             );
           }
         }
@@ -483,16 +528,20 @@ class AdminFeesModel {
         if (targetClassIds.length > 0) {
           let effectiveAcademicYearId = academicYearId;
           if (!effectiveAcademicYearId) {
-            const [currentYearRows] = await connection.query(
-              `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 LIMIT 1`,
-              [schoolId]
-            );
+            let aySql = `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1`;
+            const ayParams = [schoolId];
+            if (resolvedStructureBranchId) {
+              aySql += ` AND branch_id = ?`;
+              ayParams.push(resolvedStructureBranchId);
+            }
+            aySql += ` ORDER BY id DESC LIMIT 1`;
+            const [currentYearRows] = await connection.query(aySql, ayParams);
             effectiveAcademicYearId = currentYearRows[0]?.id || null;
           }
 
           const numericTargetClassIds = targetClassIds.filter((cid) => /^\d+$/.test(String(cid))).map(Number);
           let studentQuery = `
-            SELECT sm.id
+            SELECT sm.id, sm.branch_id
             FROM student_master sm
             WHERE sm.school_id = ? 
               AND sm.status = 1
@@ -503,13 +552,16 @@ class AdminFeesModel {
             studentQuery += ` AND sm.class IN (?)`;
             studentQueryParams.push(numericTargetClassIds);
           } else {
-            studentQuery += ` AND sm.class IN (SELECT id FROM class_master WHERE school_id = ? AND class_name IN (?) AND status != 4)`;
+            studentQuery += ` AND sm.class IN (SELECT id FROM class_master WHERE school_id = ? AND class_name IN (?) AND status != 4${resolvedStructureBranchId ? ' AND branch_id = ?' : ''})`;
             studentQueryParams.push(schoolId, targetClassIds);
+            if (resolvedStructureBranchId) {
+              studentQueryParams.push(resolvedStructureBranchId);
+            }
           }
 
-          if (branchId) {
+          if (resolvedStructureBranchId) {
             studentQuery += ` AND sm.branch_id = ?`;
-            studentQueryParams.push(Number(branchId));
+            studentQueryParams.push(resolvedStructureBranchId);
           }
 
           if (sectionId) {
@@ -517,8 +569,11 @@ class AdminFeesModel {
               studentQuery += ` AND sm.section = ?`;
               studentQueryParams.push(Number(sectionId));
             } else {
-              studentQuery += ` AND sm.section IN (SELECT id FROM section_master WHERE school_id = ? AND section_name = ? AND status != 4)`;
+              studentQuery += ` AND sm.section IN (SELECT id FROM section_master WHERE school_id = ? AND section_name = ? AND status != 4${resolvedStructureBranchId ? ' AND branch_id = ?' : ''})`;
               studentQueryParams.push(schoolId, String(sectionId).trim());
+              if (resolvedStructureBranchId) {
+                studentQueryParams.push(resolvedStructureBranchId);
+              }
             }
           }
 
@@ -526,6 +581,9 @@ class AdminFeesModel {
 
           if (students.length > 0) {
             const studentIds = students.map((s) => s.id);
+            const studentBranchMap = new Map(
+              students.map((s) => [Number(s.id), DataScope.parseBranchId(s.branch_id)])
+            );
 
             const [alreadyAllocated] = await connection.query(
               `SELECT student_id FROM student_fee_allocations 
@@ -541,7 +599,7 @@ class AdminFeesModel {
               const todayStr = now.toISOString().split('T')[0];
               const insertRows = toAllocateStudentIds.map((sid) => [
                 schoolId,
-                branchId ? Number(branchId) : null,
+                studentBranchMap.get(Number(sid)) || resolvedStructureBranchId || null,
                 sid,
                 structureId,
                 effectiveAcademicYearId,
@@ -577,22 +635,24 @@ class AdminFeesModel {
   static async deleteStructure(id, schoolId, branchId = null) {
     let query = `UPDATE fee_structures SET status = 4 WHERE id = ? AND school_id = ? AND (is_published = 0 OR is_published IS NULL)`;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
   }
 
   static async togglePublishStructure(id, schoolId, targetStatus = null, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let checkQuery = `SELECT id, name, is_published, class_id, section_id, academic_year_id, branch_id, allow_partial_payment 
        FROM fee_structures 
        WHERE id = ? AND school_id = ? AND status != 4`;
     const checkParams = [id, schoolId];
-    if (branchId) {
-      checkQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      checkParams.push(Number(branchId));
+    if (cleanBranchId) {
+      checkQuery += ` AND branch_id = ?`;
+      checkParams.push(cleanBranchId);
     }
     const [rows] = await pool.query(checkQuery, checkParams);
     if (rows.length === 0) return null;
@@ -618,31 +678,37 @@ class AdminFeesModel {
 
     const newStatus = 1;
 
-    let updateQuery = `UPDATE fee_structures SET is_published = ? WHERE id = ? AND school_id = ?`;
+    let updateQuery = `UPDATE fee_structures SET is_published = ? WHERE id = ? AND school_id = ? AND status != 4`;
     const updateParams = [newStatus, id, schoolId];
-    if (branchId) {
-      updateQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      updateParams.push(Number(branchId));
+    if (cleanBranchId) {
+      updateQuery += ` AND branch_id = ?`;
+      updateParams.push(cleanBranchId);
     }
-    await pool.query(updateQuery, updateParams);
+    const [updateRes] = await pool.query(updateQuery, updateParams);
+    if (!updateRes.affectedRows) return null;
 
     let allocatedCount = 0;
+    const effectiveBranchId = cleanBranchId || DataScope.parseBranchId(current.branch_id);
     if (newStatus === 1 && current.class_id) {
       try {
         const classIds = String(current.class_id).split(',').map((c) => c.trim()).filter(Boolean);
         if (classIds.length > 0) {
           let effectiveAcademicYearId = current.academic_year_id;
           if (!effectiveAcademicYearId) {
-            const [currentYearRows] = await pool.query(
-              `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 LIMIT 1`,
-              [schoolId]
-            );
+            let aySql = `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1`;
+            const ayParams = [schoolId];
+            if (effectiveBranchId) {
+              aySql += ` AND branch_id = ?`;
+              ayParams.push(effectiveBranchId);
+            }
+            aySql += ` ORDER BY id DESC LIMIT 1`;
+            const [currentYearRows] = await pool.query(aySql, ayParams);
             effectiveAcademicYearId = currentYearRows[0]?.id || null;
           }
 
           const numericClassIds = classIds.filter((cid) => /^\d+$/.test(String(cid))).map(Number);
           let studentQuery = `
-            SELECT sm.id
+            SELECT sm.id, sm.branch_id
             FROM student_master sm
             WHERE sm.school_id = ? 
               AND sm.status = 1
@@ -653,13 +719,16 @@ class AdminFeesModel {
             studentQuery += ` AND sm.class IN (?)`;
             studentQueryParams.push(numericClassIds);
           } else {
-            studentQuery += ` AND sm.class IN (SELECT id FROM class_master WHERE school_id = ? AND class_name IN (?) AND status != 4)`;
+            studentQuery += ` AND sm.class IN (SELECT id FROM class_master WHERE school_id = ? AND class_name IN (?) AND status != 4${effectiveBranchId ? ' AND branch_id = ?' : ''})`;
             studentQueryParams.push(schoolId, classIds);
+            if (effectiveBranchId) {
+              studentQueryParams.push(effectiveBranchId);
+            }
           }
 
-          if (current.branch_id) {
+          if (effectiveBranchId) {
             studentQuery += ` AND sm.branch_id = ?`;
-            studentQueryParams.push(Number(current.branch_id));
+            studentQueryParams.push(effectiveBranchId);
           }
 
           if (current.section_id && String(current.section_id).trim()) {
@@ -672,8 +741,11 @@ class AdminFeesModel {
               studentQuery += ` AND sm.section IN (?)`;
               studentQueryParams.push(numericSectionIds);
             } else if (sectionTokens.length > 0) {
-              studentQuery += ` AND sm.section IN (SELECT id FROM section_master WHERE school_id = ? AND section_name IN (?) AND status != 4)`;
+              studentQuery += ` AND sm.section IN (SELECT id FROM section_master WHERE school_id = ? AND section_name IN (?) AND status != 4${effectiveBranchId ? ' AND branch_id = ?' : ''})`;
               studentQueryParams.push(schoolId, sectionTokens);
+              if (effectiveBranchId) {
+                studentQueryParams.push(effectiveBranchId);
+              }
             }
           }
 
@@ -686,6 +758,9 @@ class AdminFeesModel {
 
           if (students.length > 0) {
             const studentIds = students.map((s) => s.id);
+            const studentBranchMap = new Map(
+              students.map((s) => [Number(s.id), DataScope.parseBranchId(s.branch_id)])
+            );
             const [alreadyAllocated] = await pool.query(
               `SELECT student_id FROM student_fee_allocations 
                WHERE school_id = ? AND fee_structure_id = ? AND academic_year_id = ? AND status != 4 AND student_id IN (?)`,
@@ -698,10 +773,9 @@ class AdminFeesModel {
             if (toAllocateStudentIds.length > 0) {
               const now = new Date();
               const todayStr = now.toISOString().split('T')[0];
-              const resolvedBranchId = branchId ? Number(branchId) : (current.branch_id ? Number(current.branch_id) : null);
               const insertRows = toAllocateStudentIds.map((sid) => [
                 schoolId,
-                resolvedBranchId,
+                studentBranchMap.get(Number(sid)) || effectiveBranchId || null,
                 sid,
                 id,
                 effectiveAcademicYearId,
@@ -738,9 +812,10 @@ class AdminFeesModel {
   static async updateStructureStatus(id, schoolId, status, branchId = null) {
     let query = `UPDATE fee_structures SET status = ? WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [Number(status), id, schoolId];
-    if (branchId) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
@@ -759,9 +834,10 @@ class AdminFeesModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      whereClause += ` AND (sm.branch_id = ? OR fs.branch_id = ? OR fs.branch_id IS NULL)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      whereClause += ` AND COALESCE(sfa.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     if (classId) {
       whereClause += ` AND sm.class = ? AND (fs.class_id IS NULL OR TRIM(fs.class_id) = '' OR FIND_IN_SET(?, REPLACE(fs.class_id, ' ', '')) > 0)`;
@@ -861,36 +937,74 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
-      // Check if structure is published
-      const [structRows] = await connection.query(
-        `SELECT id, name, is_published, status, academic_year_id, branch_id, allow_partial_payment FROM fee_structures WHERE id = ? AND school_id = ? AND status != 4`,
-        [feeStructureId, schoolId]
-      );
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+
+      // Check if structure is published and accessible to caller branch
+      let structSql = `SELECT id, name, is_published, status, academic_year_id, branch_id, allow_partial_payment FROM fee_structures WHERE id = ? AND school_id = ? AND status != 4`;
+      const structParams = [feeStructureId, schoolId];
+      if (cleanBranchId) {
+        structSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+        structParams.push(cleanBranchId);
+      }
+      const [structRows] = await connection.query(structSql, structParams);
       if (structRows.length === 0) {
-        throw new Error('Fee Structure not found.');
+        const err = new Error('Fee Structure not found.');
+        err.statusCode = 404;
+        throw err;
       }
       if (Number(structRows[0].is_published) !== 1) {
-        throw new Error(`Cannot assign fee structure: "${structRows[0].name}" is in Draft mode. Fee structures must be published before students can be allocated.`);
+        const err = new Error(`Cannot assign fee structure: "${structRows[0].name}" is in Draft mode. Fee structures must be published before students can be allocated.`);
+        err.statusCode = 400;
+        throw err;
       }
+
+      const uniqueStudentIds = Array.from(
+        new Set((studentIds || []).map((sid) => Number(sid)).filter((sid) => Number.isInteger(sid) && sid > 0))
+      );
+      if (uniqueStudentIds.length === 0) {
+        const err = new Error('No valid target students provided.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      let studentVerifySql = `SELECT id, branch_id FROM student_master WHERE school_id = ? AND id IN (?) AND status != 4`;
+      const studentVerifyParams = [schoolId, uniqueStudentIds];
+      if (cleanBranchId) {
+        studentVerifySql += ` AND branch_id = ?`;
+        studentVerifyParams.push(cleanBranchId);
+      }
+      const [validStudents] = await connection.query(studentVerifySql, studentVerifyParams);
+      if (validStudents.length !== uniqueStudentIds.length) {
+        const err = new Error('One or more selected students were not found in your branch or school.');
+        err.statusCode = 403;
+        throw err;
+      }
+      const studentBranchMap = new Map(
+        validStudents.map((s) => [Number(s.id), DataScope.parseBranchId(s.branch_id)])
+      );
 
       const effectiveAllowPartial =
         allowPartialPayment !== undefined && allowPartialPayment !== null && allowPartialPayment !== ''
           ? this.isPartialPaymentAllowed(allowPartialPayment)
           : this.isPartialPaymentAllowed(structRows[0].allow_partial_payment);
 
-      let resolvedBranchId = branchId ? Number(branchId) : (structRows[0].branch_id ? Number(structRows[0].branch_id) : null);
+      const fallbackBranchId = cleanBranchId || DataScope.parseBranchId(structRows[0].branch_id);
 
       let resolvedYearId = academicYearId || structRows[0].academic_year_id || null;
       if (!resolvedYearId) {
-        const [currentYearRows] = await connection.query(
-          `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 LIMIT 1`,
-          [schoolId]
-        );
+        let aySql = `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1`;
+        const ayParams = [schoolId];
+        if (fallbackBranchId) {
+          aySql += ` AND branch_id = ?`;
+          ayParams.push(fallbackBranchId);
+        }
+        aySql += ` ORDER BY id DESC LIMIT 1`;
+        const [currentYearRows] = await connection.query(aySql, ayParams);
         resolvedYearId = currentYearRows[0]?.id || null;
       }
 
       let count = 0;
-      for (const studentId of studentIds) {
+      for (const studentId of uniqueStudentIds) {
         // Check if already allocated
         const [existing] = await connection.query(
           `SELECT id FROM student_fee_allocations 
@@ -899,12 +1013,13 @@ class AdminFeesModel {
         );
 
         if (existing.length === 0) {
+          const allocBranchId = studentBranchMap.get(studentId) || fallbackBranchId || null;
           await connection.query(
             `INSERT INTO student_fee_allocations (
                school_id, branch_id, student_id, fee_structure_id, academic_year_id,
                assigned_date, status, allow_partial_payment, created_at
              ) VALUES (?, ?, ?, ?, ?, CURDATE(), 1, ?, NOW())`,
-            [schoolId, resolvedBranchId, studentId, feeStructureId, resolvedYearId, effectiveAllowPartial]
+            [schoolId, allocBranchId, studentId, feeStructureId, resolvedYearId, effectiveAllowPartial]
           );
           count++;
         }
@@ -921,11 +1036,17 @@ class AdminFeesModel {
   }
 
   static async deleteAllocation(id, schoolId, branchId = null) {
-    let query = `UPDATE student_fee_allocations SET status = 4 WHERE id = ? AND school_id = ?`;
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    let query = `
+      UPDATE student_fee_allocations sfa
+      LEFT JOIN student_master sm ON sm.id = sfa.student_id
+      SET sfa.status = 4
+      WHERE sfa.id = ? AND sfa.school_id = ? AND sfa.status != 4
+    `;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    if (cleanBranchId) {
+      query += ` AND COALESCE(sfa.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(query, params);
     return result.affectedRows > 0;
@@ -953,10 +1074,7 @@ class AdminFeesModel {
     }
 
     const db = connection || pool;
-    const resolvedBranchId =
-      branchId !== null && branchId !== undefined && branchId !== '' && String(branchId).toLowerCase() !== 'all'
-        ? Number(branchId) || null
-        : null;
+    const resolvedBranchId = DataScope.parseBranchId(branchId);
 
     let effectiveAcademicYearId =
       academicYearId !== null && academicYearId !== undefined && academicYearId !== ''
@@ -964,10 +1082,14 @@ class AdminFeesModel {
         : null;
 
     if (!effectiveAcademicYearId) {
-      const [yearRows] = await db.query(
-        `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1 ORDER BY id DESC LIMIT 1`,
-        [sId]
-      );
+      let aySql = `SELECT id FROM academic_year_master WHERE school_id = ? AND is_current = 1 AND status = 1`;
+      const ayParams = [sId];
+      if (resolvedBranchId) {
+        aySql += ` AND branch_id = ?`;
+        ayParams.push(resolvedBranchId);
+      }
+      aySql += ` ORDER BY id DESC LIMIT 1`;
+      const [yearRows] = await db.query(aySql, ayParams);
       effectiveAcademicYearId = yearRows?.[0]?.id ? Number(yearRows[0].id) : null;
     }
 
@@ -1127,9 +1249,10 @@ class AdminFeesModel {
     `;
     const params = [schoolId];
 
-    if (branchId) {
-      whereClause += ` AND (fi.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      whereClause += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     if (classId) {
       const cleanClassId = Number(classId) || classId;
@@ -1156,16 +1279,19 @@ class AdminFeesModel {
           SELECT sm_hist.id FROM student_master sm_hist
           WHERE sm_hist.school_id = ?
             AND sm_hist.status != 4
+            ${cleanBranchId ? 'AND sm_hist.branch_id = ?' : ''}
             AND sm_hist.admission_number IS NOT NULL
             AND TRIM(sm_hist.admission_number) != ''
             AND LOWER(TRIM(sm_hist.admission_number)) = (
               SELECT LOWER(TRIM(sm_curr.admission_number))
               FROM student_master sm_curr
-              WHERE sm_curr.id = ? LIMIT 1
+              WHERE sm_curr.id = ? AND sm_curr.school_id = ? LIMIT 1
             )
         )
       )`;
-      params.push(studentId, schoolId, studentId);
+      params.push(studentId, schoolId);
+      if (cleanBranchId) params.push(cleanBranchId);
+      params.push(studentId, schoolId);
     }
     if (status && status !== 'all') {
       whereClause += ` AND LOWER(fi.status) = LOWER(?)`;
@@ -1293,9 +1419,10 @@ class AdminFeesModel {
       WHERE fi.id = ? AND fi.school_id = ?
     `;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (fi.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(query, params);
     if (rows.length === 0) return null;
@@ -1370,13 +1497,14 @@ class AdminFeesModel {
       return { exists: false };
     }
     const effectiveIssueDate = this.toLocalDateStr(issueDate);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
 
     // 1. Fetch fee structure info
     let structQuery = `SELECT id, name, class_id, section_id, frequency, start_month, due_day, grace_period_days, academic_year_id FROM fee_structures WHERE id = ? AND school_id = ?`;
     const structParams = [feeStructureId, schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       structQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      structParams.push(Number(branchId));
+      structParams.push(cleanBranchId);
     }
     const [structRows] = await pool.query(structQuery, structParams);
     if (structRows.length === 0) {
@@ -1400,17 +1528,18 @@ class AdminFeesModel {
       WHERE school_id = ? AND status = 1
     `;
     const stParams = [schoolId];
-    if (branchId) {
+    if (cleanBranchId) {
       stSql += ` AND branch_id = ?`;
-      stParams.push(Number(branchId));
+      stParams.push(cleanBranchId);
     }
     if (classId) {
       if (/^\d+$/.test(String(classId).trim())) {
         stSql += ` AND class = ?`;
         stParams.push(Number(classId));
       } else {
-        stSql += ` AND class IN (SELECT id FROM class_master WHERE school_id = ? AND LOWER(TRIM(class_name)) = LOWER(TRIM(?)) AND status != 4)`;
+        stSql += ` AND class IN (SELECT id FROM class_master WHERE school_id = ? AND LOWER(TRIM(class_name)) = LOWER(TRIM(?)) AND status != 4${cleanBranchId ? ' AND branch_id = ?' : ''})`;
         stParams.push(schoolId, String(classId).trim());
+        if (cleanBranchId) stParams.push(cleanBranchId);
       }
     } else if (structClassIds.length > 0) {
       const numericStructClassIds = structClassIds.filter((c) => /^\d+$/.test(c)).map(Number);
@@ -1424,8 +1553,9 @@ class AdminFeesModel {
         stSql += ` AND section = ?`;
         stParams.push(Number(sectionId));
       } else {
-        stSql += ` AND section IN (SELECT id FROM section_master WHERE school_id = ? AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND status != 4)`;
+        stSql += ` AND section IN (SELECT id FROM section_master WHERE school_id = ? AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND status != 4${cleanBranchId ? ' AND branch_id = ?' : ''})`;
         stParams.push(schoolId, String(sectionId).trim());
+        if (cleanBranchId) stParams.push(cleanBranchId);
       }
     } else if (structure.section_id) {
       stSql += ` AND section = ?`;
@@ -1481,9 +1611,9 @@ class AdminFeesModel {
     `;
     const checkParams = [schoolId, feeStructureId, targetStudentIds];
 
-    if (branchId) {
-      checkQuery += ` AND (fi.branch_id = ? OR fi.branch_id IS NULL)`;
-      checkParams.push(Number(branchId));
+    if (cleanBranchId) {
+      checkQuery += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+      checkParams.push(cleanBranchId);
     }
 
     if (this.isOneTime(frequency)) {
@@ -1577,12 +1707,14 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+
       // 1. Get structure and components
       let structQuery = `SELECT * FROM fee_structures WHERE id = ? AND school_id = ?`;
       const structParams = [feeStructureId, schoolId];
-      if (branchId) {
+      if (cleanBranchId) {
         structQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        structParams.push(Number(branchId));
+        structParams.push(cleanBranchId);
       }
       const [structRows] = await connection.query(structQuery, structParams);
       if (structRows.length === 0) {
@@ -1660,9 +1792,9 @@ class AdminFeesModel {
       `;
       const studentParams = [schoolId];
 
-      if (branchId) {
+      if (cleanBranchId) {
         studentQuery += ` AND branch_id = ?`;
-        studentParams.push(Number(branchId));
+        studentParams.push(cleanBranchId);
       }
 
       if (classId) {
@@ -1670,8 +1802,9 @@ class AdminFeesModel {
           studentQuery += ` AND class = ?`;
           studentParams.push(Number(classId));
         } else {
-          studentQuery += ` AND class IN (SELECT id FROM class_master WHERE school_id = ? AND LOWER(TRIM(class_name)) = LOWER(TRIM(?)) AND status != 4)`;
+          studentQuery += ` AND class IN (SELECT id FROM class_master WHERE school_id = ? AND LOWER(TRIM(class_name)) = LOWER(TRIM(?)) AND status != 4${cleanBranchId ? ' AND branch_id = ?' : ''})`;
           studentParams.push(schoolId, String(classId).trim());
+          if (cleanBranchId) studentParams.push(cleanBranchId);
         }
       } else if (structClassIds.length > 0) {
         const numericStructClassIds = structClassIds.filter((c) => /^\d+$/.test(c)).map(Number);
@@ -1686,8 +1819,9 @@ class AdminFeesModel {
           studentQuery += ` AND section = ?`;
           studentParams.push(Number(sectionId));
         } else {
-          studentQuery += ` AND section IN (SELECT id FROM section_master WHERE school_id = ? AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND status != 4)`;
+          studentQuery += ` AND section IN (SELECT id FROM section_master WHERE school_id = ? AND LOWER(TRIM(section_name)) = LOWER(TRIM(?)) AND status != 4${cleanBranchId ? ' AND branch_id = ?' : ''})`;
           studentParams.push(schoolId, String(sectionId).trim());
+          if (cleanBranchId) studentParams.push(cleanBranchId);
         }
       } else if (structure.section_id) {
         studentQuery += ` AND section = ?`;
@@ -1763,28 +1897,29 @@ class AdminFeesModel {
       for (const st of targetStudents) {
         // Prevent duplicate fee entries per student according to issue_date interval and frequency rules
         let studentDupSql = `
-          SELECT id FROM fee_invoices 
-          WHERE school_id = ? 
-            AND student_id = ? 
-            AND fee_structure_id = ? 
-            AND status != '4'
+          SELECT fi_dup.id FROM fee_invoices fi_dup
+          INNER JOIN student_master sm_dup ON sm_dup.id = fi_dup.student_id
+          WHERE fi_dup.school_id = ? 
+            AND fi_dup.student_id = ? 
+            AND fi_dup.fee_structure_id = ? 
+            AND fi_dup.status != '4'
         `;
         const studentDupParams = [schoolId, st.id, feeStructureId];
 
-        if (branchId) {
-          studentDupSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-          studentDupParams.push(Number(branchId));
+        if (cleanBranchId) {
+          studentDupSql += ` AND COALESCE(fi_dup.branch_id, sm_dup.branch_id) = ?`;
+          studentDupParams.push(cleanBranchId);
         }
 
         if (this.isOneTime(frequency)) {
           // One-time fee: any existing active invoice for this student and structure blocks duplicate generation
         } else if (intervalExpr) {
           studentDupSql += `
-            AND DATE(?) > DATE_SUB(DATE(issue_date), ${intervalExpr})
-            AND DATE(?) < DATE_ADD(DATE(issue_date), ${intervalExpr})`;
+            AND DATE(?) > DATE_SUB(DATE(fi_dup.issue_date), ${intervalExpr})
+            AND DATE(?) < DATE_ADD(DATE(fi_dup.issue_date), ${intervalExpr})`;
           studentDupParams.push(effectiveIssueDate, effectiveIssueDate);
         } else {
-          studentDupSql += ` AND DATE(issue_date) = DATE(?)`;
+          studentDupSql += ` AND DATE(fi_dup.issue_date) = DATE(?)`;
           studentDupParams.push(effectiveIssueDate);
         }
 
@@ -1798,7 +1933,7 @@ class AdminFeesModel {
         const randStr = Math.floor(1000 + Math.random() * 9000);
         const datePrefix = new Date().toISOString().slice(0, 10).replace(/-/g, '');
         const invoiceNo = `INV-${datePrefix}-${st.id}-${randStr}`;
-        const invBranchId = st.branch_id || branchId || structure.branch_id || null;
+        const invBranchId = st.branch_id || cleanBranchId || structure.branch_id || null;
 
         const [insRes] = await connection.query(
           `INSERT INTO fee_invoices (
@@ -1861,11 +1996,17 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
-      let invCheckSql = `SELECT id FROM fee_invoices WHERE id = ? AND school_id = ?`;
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      let invCheckSql = `
+        SELECT fi.id
+        FROM fee_invoices fi
+        LEFT JOIN student_master sm ON sm.id = fi.student_id
+        WHERE fi.id = ? AND fi.school_id = ? AND fi.status != '4'
+      `;
       const invCheckParams = [id, schoolId];
-      if (branchId) {
-        invCheckSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        invCheckParams.push(Number(branchId));
+      if (cleanBranchId) {
+        invCheckSql += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+        invCheckParams.push(cleanBranchId);
       }
       const [invRows] = await connection.query(invCheckSql, invCheckParams);
       if (invRows.length === 0) {
@@ -1874,17 +2015,22 @@ class AdminFeesModel {
       }
 
       await connection.query(`UPDATE fee_invoice_items SET status = 4 WHERE invoice_id = ?`, [id]);
-      await connection.query(`UPDATE fee_payments SET status = 4 WHERE invoice_id = ?`, [id]);
+      await connection.query(`UPDATE fee_payments SET status = 4 WHERE invoice_id = ? AND school_id = ?`, [id, schoolId]);
       await connection.query(
         `UPDATE lib_fines SET fee_invoice_id = NULL WHERE school_id = ? AND fee_invoice_id = ? AND status != 4`,
         [Number(schoolId), Number(id)]
       );
 
-      let updateSql = `UPDATE fee_invoices SET status = '4', updated_at = NOW() WHERE id = ? AND school_id = ?`;
+      let updateSql = `
+        UPDATE fee_invoices fi
+        LEFT JOIN student_master sm ON sm.id = fi.student_id
+        SET fi.status = '4', fi.updated_at = NOW()
+        WHERE fi.id = ? AND fi.school_id = ?
+      `;
       const updateParams = [id, schoolId];
-      if (branchId) {
-        updateSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        updateParams.push(Number(branchId));
+      if (cleanBranchId) {
+        updateSql += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+        updateParams.push(cleanBranchId);
       }
       const [res] = await connection.query(updateSql, updateParams);
       await connection.commit();
@@ -1902,16 +2048,15 @@ class AdminFeesModel {
   // =========================================================
 
   static async getCollectionStats(schoolId, branchId = null, academicYearId = null) {
-    const normalizedBranchId =
-      branchId && String(branchId).toLowerCase() !== 'all' ? Number(branchId) : null;
+    const normalizedBranchId = DataScope.parseBranchId(branchId);
     const normalizedAcademicYearId =
       academicYearId && String(academicYearId).toLowerCase() !== 'all' ? Number(academicYearId) : null;
 
     let paymentWhere = `WHERE fp.school_id = ?`;
     const payParams = [schoolId];
     if (normalizedBranchId) {
-      paymentWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      payParams.push(normalizedBranchId, normalizedBranchId);
+      paymentWhere += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      payParams.push(normalizedBranchId);
     }
     if (normalizedAcademicYearId) {
       paymentWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
@@ -1931,8 +2076,8 @@ class AdminFeesModel {
     let invWhere = `WHERE fi.school_id = ? AND fi.status != '4'`;
     const invParams = [schoolId];
     if (normalizedBranchId) {
-      invWhere += ` AND (fi.branch_id = ? OR sm.branch_id = ?)`;
-      invParams.push(normalizedBranchId, normalizedBranchId);
+      invWhere += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+      invParams.push(normalizedBranchId);
     }
     if (normalizedAcademicYearId) {
       invWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
@@ -1959,8 +2104,8 @@ class AdminFeesModel {
     const todayParams = [schoolId];
     let todayWhere = `WHERE fp.school_id = ? AND DATE(fp.payment_date) = CURDATE()`;
     if (normalizedBranchId) {
-      todayWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      todayParams.push(normalizedBranchId, normalizedBranchId);
+      todayWhere += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      todayParams.push(normalizedBranchId);
     }
     if (normalizedAcademicYearId) {
       todayWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
@@ -1981,8 +2126,8 @@ class AdminFeesModel {
        AND MONTH(fp.payment_date) = MONTH(CURDATE()) 
        AND YEAR(fp.payment_date) = YEAR(CURDATE())`;
     if (normalizedBranchId) {
-      monthWhere += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      monthParams.push(normalizedBranchId, normalizedBranchId);
+      monthWhere += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      monthParams.push(normalizedBranchId);
     }
     if (normalizedAcademicYearId) {
       monthWhere += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
@@ -2008,8 +2153,7 @@ class AdminFeesModel {
   }
 
   static async getAllPayments({ schoolId, branchId = null, academicYearId = null, studentId, invoiceId, paymentMethod, status, dateFrom, dateTo, search }) {
-    const normalizedBranchId =
-      branchId && String(branchId).toLowerCase() !== 'all' ? Number(branchId) : null;
+    const normalizedBranchId = DataScope.parseBranchId(branchId);
     const normalizedAcademicYearId =
       academicYearId && String(academicYearId).toLowerCase() !== 'all' ? Number(academicYearId) : null;
 
@@ -2059,8 +2203,8 @@ class AdminFeesModel {
     const params = [schoolId];
 
     if (normalizedBranchId) {
-      query += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(normalizedBranchId, normalizedBranchId);
+      query += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      params.push(normalizedBranchId);
     }
     if (normalizedAcademicYearId) {
       query += ` AND COALESCE(fi.academic_year_id, sm.academic_year) = ?`;
@@ -2137,9 +2281,10 @@ class AdminFeesModel {
       WHERE fp.id = ? AND fp.school_id = ?
     `;
     const params = [id, schoolId];
-    if (branchId) {
-      query += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(query, params);
     if (rows.length === 0) return null;
@@ -2206,9 +2351,10 @@ class AdminFeesModel {
 
     const params = [schoolId];
 
-    if (branchId) {
-      query += ` AND (fp.branch_id = ? OR sm.branch_id = ?)`;
-      params.push(Number(branchId), Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      query += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+      params.push(cleanBranchId);
     }
 
     if (ids.length > 0) {
@@ -2275,20 +2421,30 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
-      // 1. Fetch invoice and linked fee structure partial-payment setting
-      const [invRows] = await connection.query(
-        `SELECT 
-           fi.*,
-           CASE
-             WHEN fs.id IS NOT NULL THEN fs.allow_partial_payment
-             ELSE fi.allow_partial_payment
-           END AS effective_allow_partial_payment
-         FROM fee_invoices fi
-         LEFT JOIN fee_structures fs ON fs.id = fi.fee_structure_id
-         WHERE fi.id = ? AND fi.school_id = ?
-         FOR UPDATE`,
-        [invoiceId, schoolId]
-      );
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+
+      // 1. Fetch invoice and linked fee structure partial-payment setting (with branch enforcement)
+      let invLockSql = `
+        SELECT 
+          fi.*,
+          sm.branch_id AS student_branch_id,
+          CASE
+            WHEN fs.id IS NOT NULL THEN fs.allow_partial_payment
+            ELSE fi.allow_partial_payment
+          END AS effective_allow_partial_payment
+        FROM fee_invoices fi
+        INNER JOIN student_master sm ON sm.id = fi.student_id
+        LEFT JOIN fee_structures fs ON fs.id = fi.fee_structure_id
+        WHERE fi.id = ? AND fi.school_id = ? AND fi.status != '4'
+      `;
+      const invLockParams = [invoiceId, schoolId];
+      if (cleanBranchId) {
+        invLockSql += ` AND COALESCE(fi.branch_id, sm.branch_id) = ?`;
+        invLockParams.push(cleanBranchId);
+      }
+      invLockSql += ` FOR UPDATE`;
+
+      const [invRows] = await connection.query(invLockSql, invLockParams);
       if (invRows.length === 0) {
         const err = new Error('Invoice not found.');
         err.statusCode = 404;
@@ -2337,7 +2493,11 @@ class AdminFeesModel {
       const randNum = Math.floor(1000 + Math.random() * 9000);
       const receiptNo = `REC-${datePrefix}-${randNum}`;
       const txnNo = `TXN-${datePrefix}-${randNum}`;
-      const paymentBranchId = invoice.branch_id || branchId || null;
+      const paymentBranchId =
+        DataScope.parseBranchId(invoice.branch_id) ||
+        DataScope.parseBranchId(invoice.student_branch_id) ||
+        cleanBranchId ||
+        null;
       const paymentStatus = status || 'Success';
 
       const [payRes] = await connection.query(
@@ -2350,8 +2510,8 @@ class AdminFeesModel {
           txnNo,
           receiptNo,
           schoolId,
-          paymentBranchId ? Number(paymentBranchId) : null,
-          studentId || invoice.student_id,
+          paymentBranchId,
+          invoice.student_id,
           invoiceId,
           paidAmountNum,
           lateFeeNum,
@@ -2386,8 +2546,8 @@ class AdminFeesModel {
            paid_amount = ?,
            due_amount = ?,
            status = ?
-         WHERE id = ?`,
-        [newTotalPaid, newDueAmount, newStatus, invoiceId]
+         WHERE id = ? AND school_id = ?`,
+        [newTotalPaid, newDueAmount, newStatus, invoiceId, schoolId]
       );
 
       if (paymentStatus !== 'Pending Verification') {
@@ -2419,16 +2579,24 @@ class AdminFeesModel {
     try {
       await connection.beginTransaction();
 
-      // 1. Fetch the payment record
-      let paySql = `SELECT * FROM fee_payments WHERE id = ? AND school_id = ?`;
+      // 1. Fetch the payment record with strict branch enforcement
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      let paySql = `
+        SELECT fp.*
+        FROM fee_payments fp
+        LEFT JOIN student_master sm ON sm.id = fp.student_id
+        WHERE fp.id = ? AND fp.school_id = ?
+      `;
       const payParams = [paymentId, schoolId];
-      if (branchId) {
-        paySql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-        payParams.push(Number(branchId));
+      if (cleanBranchId) {
+        paySql += ` AND COALESCE(fp.branch_id, sm.branch_id) = ?`;
+        payParams.push(cleanBranchId);
       }
       const [payRows] = await connection.query(paySql, payParams);
       if (payRows.length === 0) {
-        throw new Error('Fee payment record not found.');
+        const err = new Error('Fee payment record not found.');
+        err.statusCode = 404;
+        throw err;
       }
       const payment = payRows[0];
 
@@ -2484,8 +2652,8 @@ class AdminFeesModel {
            status = ?, 
            notes = ?, 
            collected_by = COALESCE(?, collected_by)
-         WHERE id = ?`,
-        [newPaymentStatus, updateNote, verifiedBy || null, paymentId]
+         WHERE id = ? AND school_id = ?`,
+        [newPaymentStatus, updateNote, verifiedBy || null, paymentId, schoolId]
       );
 
       // 3. Recalculate Invoice totals and status if linked to an invoice
@@ -2535,8 +2703,8 @@ class AdminFeesModel {
                paid_amount = ?, 
                due_amount = ?, 
                status = ? 
-             WHERE id = ?`,
-            [totalApproved, newDue, newInvoiceStatus, invoiceId]
+             WHERE id = ? AND school_id = ?`,
+            [totalApproved, newDue, newInvoiceStatus, invoiceId, schoolId]
           );
 
           await this.syncLinkedLibraryFine(connection, schoolId, invoiceId, totalApproved);

@@ -200,7 +200,7 @@ class TeacherSelfAttendanceModel {
          b.attendance_radius_m, b.gps_max_accuracy_m, b.late_after, b.working_days,
          b.geo_attendance_enabled, b.status AS branch_status
        FROM teacher_master t
-       LEFT JOIN branch_master b ON b.id = t.branch_id AND b.school_id = t.school_id
+       LEFT JOIN branch_master b ON b.id = t.branch_id AND b.school_id = t.school_id AND b.status = 1
        WHERE t.id = ? AND t.school_id = ? AND t.status != 4
        LIMIT 1`,
       [teacherId, schoolId]
@@ -329,13 +329,20 @@ class TeacherSelfAttendanceModel {
   }
 
   static async getTodayHoliday(schoolId, branchId, dateStr) {
+    const params = [schoolId];
+    let branchSql = ' AND branch_id IS NULL';
+    if (branchId) {
+      branchSql = ' AND (branch_id IS NULL OR branch_id = ?)';
+      params.push(Number(branchId));
+    }
+    params.push(dateStr);
     const [rows] = await pool.query(
       `SELECT id, title FROM holiday
        WHERE school_id = ? AND status = 1
-         AND (branch_id IS NULL OR branch_id = 0 OR branch_id = ?)
+         ${branchSql}
          AND ? BETWEEN from_date AND COALESCE(to_date, from_date)
        ORDER BY id DESC LIMIT 1`,
-      [schoolId, branchId || 0, dateStr]
+      params
     );
     return rows[0] || null;
   }

@@ -3,13 +3,7 @@ const AppNotificationModel = require('../models/appNotification.model');
 const MessageModel = require('../models/message.model');
 const PushNotificationService = require('../services/pushNotification.service');
 const { getIO, getUserRoom } = require('../services/socket.service');
-
-function parsePositiveBranchId(value) {
-  if (value === null || value === undefined || value === '') return null;
-  if (String(value).trim().toLowerCase() === 'all') return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-}
+const DataScope = require('../utils/dataScope.util');
 
 function emitNotificationUnreadUpdated(actor, payload) {
   try {
@@ -25,13 +19,14 @@ function emitNotificationUnreadUpdated(actor, payload) {
 
 /**
  * Resolve normalized authenticated actor context from either SaaS Admin (`req.saasAdmin`)
- * or School Portal (`req.user`). Kept in one helper so register, unregister, inbox, and test
- * endpoints always agree on user ID, role, school ID, and branch ID.
+ * or School Portal (`req.user`). Strictly derives `{ schoolId, branchId, isSuperAdmin }`
+ * via verified `DataScope` (never trusting raw `req.headers['x-branch-id']`).
  */
 function resolveAuthenticatedActor(req) {
   if (req.saasAdmin && req.saasAdmin.id) {
     return {
       isSaasAdmin: true,
+      isSuperAdmin: false,
       schoolId: 0,
       branchId: null,
       userId: Number(req.saasAdmin.id),
@@ -39,9 +34,11 @@ function resolveAuthenticatedActor(req) {
     };
   }
 
-  const schoolId = Number(req.user?.schoolId || req.user?.school_id) || 0;
-  if (!schoolId) {
-    return { error: 'Authentication required: school ID missing.', statusCode: 401 };
+  let scope;
+  try {
+    scope = DataScope.getDataScope(req);
+  } catch (err) {
+    return { error: err.message || 'Authentication required.', statusCode: err.statusCode || 401 };
   }
 
   const rawRole = String(req.user?.roleName || req.user?.role || req.user?.portalType || '').toLowerCase();
@@ -58,17 +55,11 @@ function resolveAuthenticatedActor(req) {
     return { error: 'Unable to resolve authenticated user ID', statusCode: 401 };
   }
 
-  const branchId =
-    parsePositiveBranchId(req.user?.branch_id) ||
-    parsePositiveBranchId(req.user?.branchId) ||
-    parsePositiveBranchId(req.branchId) ||
-    parsePositiveBranchId(req.headers?.['x-branch-id']) ||
-    null;
-
   return {
     isSaasAdmin: false,
-    schoolId,
-    branchId,
+    isSuperAdmin: scope.isSuperAdmin,
+    schoolId: scope.schoolId,
+    branchId: scope.branchId,
     userId,
     role,
   };
@@ -257,6 +248,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
         page,
         limit,
         filter,
@@ -296,6 +288,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
       });
 
       return res.status(200).json({
@@ -336,6 +329,7 @@ class NotificationController {
           branch_id: actor.branchId,
           user_id: actor.userId,
           role: actor.role,
+          isSuperAdmin: actor.isSuperAdmin,
         }),
         MessageModel.getUnreadSummary({
           school_id: actor.schoolId,
@@ -380,6 +374,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
       });
 
       emitNotificationUnreadUpdated(actor, {
@@ -427,6 +422,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
       });
 
       if (!result.found) {
@@ -483,6 +479,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
       });
 
       if (!result.found) {
@@ -539,6 +536,7 @@ class NotificationController {
         branch_id: actor.branchId,
         user_id: actor.userId,
         role: actor.role,
+        isSuperAdmin: actor.isSuperAdmin,
       });
 
       if (!result.found) {

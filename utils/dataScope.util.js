@@ -8,6 +8,21 @@ const mainBranchCache = new Map();
  */
 class DataScope {
   /**
+   * Cleanly parse a branch_id candidate (normalizing 'all', '0', 0, '', null, NaN -> null).
+   */
+  static parseBranchId(val) {
+    if (val === undefined || val === null) return null;
+    if (typeof val === 'string') {
+      const trimmed = val.trim().toLowerCase();
+      if (!trimmed || trimmed === 'all' || trimmed === '0' || trimmed === 'null' || trimmed === 'undefined') {
+        return null;
+      }
+    }
+    const num = Number(val);
+    return Number.isInteger(num) && num > 0 ? num : null;
+  }
+
+  /**
    * Resolves the authoritative data scope from an Express request
    * @param {Object} req - Express request
    * @returns {Object} { schoolId, branchId, isSuperAdmin, registrationType, scope, userAssignedBranch, resolveBranchForCreate, applyBranchFilter }
@@ -21,39 +36,52 @@ class DataScope {
     }
 
     const adminType = Number(req.user?.adminType ?? req.user?.admin_type);
-    const isSuperAdmin = Boolean(req.user?.isSuperAdmin) || adminType === 1;
+    const isSuperAdmin =
+      req.isSuperAdmin !== undefined
+        ? Boolean(req.isSuperAdmin)
+        : Boolean(req.user?.isSuperAdmin) || adminType === 1;
 
-    const registrationType = req.user?.registrationType || req.user?.registration_type || 'single';
-    const userAssignedBranch = Number(req.user?.branchId ?? req.user?.branch_id) || null;
+    const registrationType = String(
+      req.registrationType || req.user?.registrationType || req.user?.registration_type || 'single'
+    ).toLowerCase();
+    const userAssignedBranch = DataScope.parseBranchId(
+      req.branchId !== undefined ? req.branchId : (req.user?.branchId ?? req.user?.branch_id)
+    );
+
+    const roleStr = String(req.user?.roleName || req.user?.role_name || req.user?.role || '').toLowerCase();
+    const isParentUser = req.user?.portalType === 'ParentPortal' || roleStr === 'parent' || Boolean(req.user?.parentId);
 
     let branchId = null;
 
     if (isSuperAdmin) {
       // Single-branch schools operate as a unified single campus; only apply explicit branch filter when registrationType === 'multiple'
-      if (String(registrationType).toLowerCase() === 'multiple') {
-        const queryBranch = req.query?.branch_id !== undefined ? req.query.branch_id : req.query?.branchId;
-        const bodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
-        const headerBranch = req.headers?.['x-branch-id'] || req.headers?.['x-branch'];
-        const middlewareBranch = req.branchId;
-
-        const raw = queryBranch !== undefined && queryBranch !== null && queryBranch !== ''
-          ? queryBranch
-          : bodyBranch !== undefined && bodyBranch !== null && bodyBranch !== ''
-          ? bodyBranch
-          : headerBranch !== undefined && headerBranch !== null && headerBranch !== ''
-          ? headerBranch
-          : middlewareBranch;
-
-        if (raw !== undefined && raw !== null && raw !== '' && raw !== 'all' && raw !== '0' && raw !== 0) {
-          branchId = Number(raw) || null;
+      if (registrationType === 'multiple') {
+        // Prefer authMiddleware-validated req.branchId when middleware ran; fall back to request params only if req.branchId is undefined
+        if (req.branchId !== undefined) {
+          branchId = DataScope.parseBranchId(req.branchId);
         } else {
-          branchId = null; // Consolidated
+          const queryBranch = req.query?.branch_id !== undefined ? req.query.branch_id : req.query?.branchId;
+          const bodyBranch = req.body?.branch_id !== undefined ? req.body.branch_id : req.body?.branchId;
+          const headerBranch = req.headers?.['x-branch-id'] || req.headers?.['x-branch'];
+
+          const raw = queryBranch !== undefined && queryBranch !== null && queryBranch !== ''
+            ? queryBranch
+            : bodyBranch !== undefined && bodyBranch !== null && bodyBranch !== ''
+            ? bodyBranch
+            : headerBranch;
+
+          branchId = DataScope.parseBranchId(raw);
         }
       } else {
         branchId = null;
       }
     } else {
-      // Non-SuperAdmin (Branch Admin, Teacher, Student, Parent, Staff) is STRICTLY pinned to assigned branch
+      // Non-SuperAdmin (Branch Admin, Teacher, Student, Staff) is STRICTLY pinned to assigned branch (fail closed in multi-branch schools)
+      if (!isParentUser && registrationType === 'multiple' && !userAssignedBranch) {
+        const err = new Error('Access denied: Your account is not assigned to an active campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
       branchId = userAssignedBranch;
     }
 
@@ -73,21 +101,31 @@ class DataScope {
        * Branch-level records must always have a valid branch_id.
        */
       async resolveBranchForCreate(explicitBranchId = null) {
-        if (!isSuperAdmin && userAssignedBranch) {
-          return userAssignedBranch;
+        if (!isSuperAdmin) {
+          if (userAssignedBranch) {
+            return userAssignedBranch;
+          }
+          if (registrationType === 'multiple') {
+            const err = new Error('Access denied: Your account is not assigned to an active campus branch.');
+            err.statusCode = 403;
+            throw err;
+          }
+          return await DataScope.getMainBranchId(schoolId);
         }
 
-        const candidate = explicitBranchId || branchId;
-        if (candidate && candidate !== 'all' && candidate !== '0' && candidate !== 0) {
-          const num = Number(candidate);
+        const candidate = DataScope.parseBranchId(explicitBranchId) || branchId;
+        if (candidate) {
           // Verify candidate belongs to this school
           try {
             const [bRows] = await pool.query(
               'SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1',
-              [num, schoolId]
+              [candidate, schoolId]
             );
-            if (bRows && bRows.length > 0) return num;
+            if (bRows && bRows.length > 0) return candidate;
           } catch (e) {}
+          const err = new Error('Invalid branch selected for this school.');
+          err.statusCode = 400;
+          throw err;
         }
 
         // Fallback to School's main branch
@@ -97,9 +135,9 @@ class DataScope {
       /**
        * Generates a SQL WHERE fragment and parameters for branch filtering
        * @param {string} colName - column name (e.g. 'branch_id' or 'c.branch_id')
-       * @param {boolean} allowLegacyNull - whether to include (col = ? OR col IS NULL)
+       * @param {boolean} allowLegacyNull - whether to include (col = ? OR col IS NULL); default FALSE for strict isolation
        */
-      applyBranchFilter(colName = 'branch_id', allowLegacyNull = true) {
+      applyBranchFilter(colName = 'branch_id', allowLegacyNull = false) {
         if (!branchId) {
           return { sql: '', params: [] };
         }
@@ -167,7 +205,7 @@ class DataScope {
     value,
     excludeId = null,
     extraConditions = [],
-    allowLegacyNull = true,
+    allowLegacyNull = false,
   }) {
     if (!value || !String(value).trim()) return false;
     const cleanVal = String(value).trim();

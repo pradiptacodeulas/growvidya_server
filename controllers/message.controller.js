@@ -1,13 +1,15 @@
 const MessageModel = require('../models/message.model');
 const ApiResponse = require('../utils/api.response');
+const DataScope = require('../utils/dataScope.util');
 const { getIO, getUserRoom, isUserOnline, isCommunicationAllowed } = require('../services/socket.service');
 const PushNotificationService = require('../services/pushNotification.service');
 
 class MessageController {
   /**
-   * Helper to normalize user payload from req.user
+   * Helper to normalize user payload from req.user using verified DataScope (never raw x-branch-id)
    */
   static extractUserInfo(req) {
+    const scope = DataScope.getDataScope(req);
     const user = req.user || {};
     let role = 'admin';
     const rawRole = (user.roleName || user.portalType || '').toLowerCase();
@@ -19,15 +21,19 @@ class MessageController {
     const userId = Number(
       user.userId || user.teacherId || user.parentId || user.studentId || user.id
     );
-    const schoolId = Number(user.schoolId || user.school_id);
-    if (!schoolId) {
-      const err = new Error('School tenant context required');
+    if (!userId) {
+      const err = new Error('User identity required');
       err.statusCode = 401;
       throw err;
     }
-    const branchId = Number(req.branchId || user.branch_id || user.branchId || req.headers['x-branch-id']) || null;
 
-    return { userId, role, schoolId, branchId };
+    return {
+      userId,
+      role,
+      schoolId: scope.schoolId,
+      branchId: scope.branchId,
+      isSuperAdmin: scope.isSuperAdmin,
+    };
   }
 
   /**
@@ -61,7 +67,7 @@ class MessageController {
    */
   static async getConversation(req, res, next) {
     try {
-      const { userId, role, schoolId } = MessageController.extractUserInfo(req);
+      const { userId, role, schoolId, branchId, isSuperAdmin } = MessageController.extractUserInfo(req);
       const contactId = Number(req.params.contactId || req.query.contactId);
       const contactRole = String(req.params.contactRole || req.query.contactRole || '').toLowerCase();
       const limit = Number(req.query.limit) || 100;
@@ -78,6 +84,14 @@ class MessageController {
           null,
           403
         );
+      }
+
+      const contactAllowed = await MessageModel.isUserInSchool(schoolId, contactRole, contactId, {
+        branchId,
+        isSuperAdmin,
+      });
+      if (!contactAllowed) {
+        return ApiResponse.error(res, 'Contact not found in your school/branch.', null, 403);
       }
 
       const { messages, total } = await MessageModel.getConversation({
@@ -144,7 +158,7 @@ class MessageController {
    */
   static async sendMessage(req, res, next) {
     try {
-      const { userId, role, schoolId, branchId } = MessageController.extractUserInfo(req);
+      const { userId, role, schoolId, branchId, isSuperAdmin } = MessageController.extractUserInfo(req);
       const { receiverId, receiverRole, message, file, fileType } = req.body;
 
       if (!receiverId || !receiverRole) {
@@ -167,13 +181,14 @@ class MessageController {
         );
       }
 
-      const recipientBelongsToSchool = await MessageModel.isUserInSchool(
+      const recipientBelongsToScope = await MessageModel.isUserInSchool(
         schoolId,
         normalizedReceiverRole,
-        numericReceiverId
+        numericReceiverId,
+        { branchId, isSuperAdmin }
       );
-      if (!recipientBelongsToSchool) {
-        return ApiResponse.error(res, 'Recipient not found in your school.', null, 404);
+      if (!recipientBelongsToScope) {
+        return ApiResponse.error(res, 'Recipient not found in your school/branch.', null, 404);
       }
 
       let fileUrl = file || null;
@@ -222,6 +237,7 @@ class MessageController {
 
         PushNotificationService.sendToUser({
           school_id: schoolId,
+          branch_id: branchId,
           user_id: Number(receiverId),
           role: normalizedReceiverRole,
           title: savedMessage.sender_name || 'New Message',
@@ -411,7 +427,7 @@ class MessageController {
    */
   static async deleteMessage(req, res, next) {
     try {
-      const { userId, role, schoolId } = MessageController.extractUserInfo(req);
+      const { userId, role, schoolId, branchId, isSuperAdmin } = MessageController.extractUserInfo(req);
       const messageId = Number(req.params.id || req.body.messageId);
 
       if (!messageId) {
@@ -423,6 +439,8 @@ class MessageController {
         messageId,
         userId,
         role,
+        branchId,
+        isSuperAdmin,
       });
 
       if (!result.success) {

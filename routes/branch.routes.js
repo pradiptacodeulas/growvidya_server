@@ -3,6 +3,7 @@ const router = express.Router();
 const authMiddleware = require('../middlewares/auth.middleware');
 const rbacMiddleware = require('../middlewares/rbac.middleware');
 const multiBranchGuard = require('../middlewares/multiBranchGuard.middleware');
+const { otpRequestLimiter } = require('../middlewares/rateLimit.middleware');
 const BranchController = require('../controllers/branch.controller');
 
 // Require authentication for all branch routes
@@ -38,7 +39,7 @@ router.patch('/:id/set-main', rbacMiddleware('settings/branches', 'edit'), multi
 router.patch('/:id/attendance-location', rbacMiddleware('settings/branches', 'edit'), BranchController.updateAttendanceLocation);
 
 // Request 6-digit OTP after password verification for permanent branch deletion (Super Admin only)
-router.post('/:id/request-delete-otp', rbacMiddleware('settings/branches', 'delete'), multiBranchGuard, BranchController.requestDeleteBranchOtp);
+router.post('/:id/request-delete-otp', rbacMiddleware('settings/branches', 'delete'), multiBranchGuard, otpRequestLimiter, BranchController.requestDeleteBranchOtp);
 
 // Delete branch after 6-digit OTP verification (Super Admin only)
 router.delete('/:id', rbacMiddleware('settings/branches', 'delete'), multiBranchGuard, BranchController.deleteBranch);

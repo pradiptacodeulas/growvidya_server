@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const { nowInTz, DEFAULT_TZ } = require('./schoolTime.util');
+const DataScope = require('./dataScope.util');
 
 /**
  * Centralized Notice Audience & Scheduling Utilities
@@ -161,26 +162,37 @@ async function resolveDynamicAnnouncementBranchId(schoolId, requestedBranchId) {
   const parsedSchoolId = Number(schoolId);
   if (!parsedSchoolId) return null;
 
+  const trimmed =
+    requestedBranchId !== null && requestedBranchId !== undefined
+      ? String(requestedBranchId).trim().toLowerCase()
+      : '';
+
   const isExplicitAll =
     requestedBranchId === null ||
     requestedBranchId === undefined ||
-    requestedBranchId === '' ||
-    String(requestedBranchId).toLowerCase() === 'all' ||
+    trimmed === '' ||
+    trimmed === 'all' ||
+    trimmed === '0' ||
     Number(requestedBranchId) === 0;
 
   if (!isExplicitAll) {
-    const candidateId = Number(requestedBranchId);
-    if (candidateId > 0) {
-      const [validRows] = await pool
-        .query(
-          `SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-          [candidateId, parsedSchoolId]
-        )
-        .catch(() => [[]]);
-      if (validRows && validRows.length > 0) {
-        return Number(validRows[0].id);
-      }
+    const candidateId = DataScope.parseBranchId(requestedBranchId);
+    if (!candidateId) {
+      const err = new Error('Invalid branch selected for announcement.');
+      err.statusCode = 400;
+      throw err;
     }
+
+    const [validRows] = await pool.query(
+      `SELECT id FROM branch_master WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
+      [candidateId, parsedSchoolId]
+    );
+    if (!validRows || validRows.length === 0) {
+      const err = new Error('Selected campus branch does not exist in this school.');
+      err.statusCode = 403;
+      throw err;
+    }
+    return Number(validRows[0].id);
   }
 
   // Dynamic check: if the school only has a single active branch, store its real branch_id
@@ -226,27 +238,34 @@ async function getTeacherClassSectionScope(schoolId, branchId, teacherId) {
     return { assignedClassIds, assignedClassSections };
   }
 
+  const cleanBranchId = DataScope.parseBranchId(branchId);
+
   let assignQuery = `
     SELECT DISTINCT class_id, section_id
     FROM teacher_class_assign
     WHERE teacher_id = ? AND school_id = ? AND (status = 1 OR status IS NULL)
   `;
   const assignParams = [parsedTeacherId, parsedSchoolId];
-  if (branchId) {
-    assignQuery += ` AND (branch_id = ? OR branch_id IS NULL)`;
-    assignParams.push(Number(branchId));
+  if (cleanBranchId) {
+    assignQuery += ` AND branch_id = ?`;
+    assignParams.push(cleanBranchId);
   }
+
+  let teacherQuery = `
+    SELECT class AS class_id, section AS section_id
+    FROM teacher_master
+    WHERE id = ? AND school_id = ? AND status != 4
+  `;
+  const teacherParams = [parsedTeacherId, parsedSchoolId];
+  if (cleanBranchId) {
+    teacherQuery += ` AND branch_id = ?`;
+    teacherParams.push(cleanBranchId);
+  }
+  teacherQuery += ` LIMIT 1`;
 
   const [[assignRows], [teacherRows]] = await Promise.all([
     pool.query(assignQuery, assignParams).catch(() => [[]]),
-    pool
-      .query(
-        `SELECT class AS class_id, section AS section_id
-         FROM teacher_master
-         WHERE id = ? AND school_id = ? AND status != 4 LIMIT 1`,
-        [parsedTeacherId, parsedSchoolId]
-      )
-      .catch(() => [[]]),
+    pool.query(teacherQuery, teacherParams).catch(() => [[]]),
   ]);
 
   for (const row of [...(assignRows || []), ...(teacherRows || [])]) {
@@ -264,10 +283,36 @@ async function getTeacherClassSectionScope(schoolId, branchId, teacherId) {
 }
 
 /**
+ * Defense-in-depth branch compatibility check for notices:
+ * - School-wide notices (`branch_id IS NULL`) are visible to all branches.
+ * - Branch-specific notices (`branch_id > 0`) are only visible when matching the actor's branchId / branchIds.
+ */
+function isNoticeBranchCompatible(notice, branchId, branchIds = undefined) {
+  const noticeBranchId = DataScope.parseBranchId(notice?.branch_id);
+  if (noticeBranchId === null) return true;
+
+  if (Array.isArray(branchIds)) {
+    const allowed = new Set(branchIds.map((b) => DataScope.parseBranchId(b)).filter(Boolean));
+    if (branchId !== undefined) {
+      const single = DataScope.parseBranchId(branchId);
+      if (single) allowed.add(single);
+    }
+    return allowed.has(noticeBranchId);
+  }
+
+  if (branchId === undefined) return true;
+  const actorBranchId = DataScope.parseBranchId(branchId);
+  if (actorBranchId === null) return false;
+  return noticeBranchId === actorBranchId;
+}
+
+/**
  * Check whether an Active (status = 1) notice is visible to a specific Teacher.
  */
-function isNoticeVisibleToTeacher(notice, { teacherId, assignedClassIds, assignedClassSections }) {
+function isNoticeVisibleToTeacher(notice, { teacherId, assignedClassIds, assignedClassSections, branchId, branch_id } = {}) {
   if (!notice || Number(notice.status ?? 1) !== 1) return false;
+  const effectiveBranch = branchId !== undefined ? branchId : branch_id;
+  if (!isNoticeBranchCompatible(notice, effectiveBranch)) return false;
 
   const type = notice.target_type || 'all';
 
@@ -316,8 +361,10 @@ function isNoticeVisibleToTeacher(notice, { teacherId, assignedClassIds, assigne
 /**
  * Check whether an Active (status = 1) notice is visible to a specific Student.
  */
-function isNoticeVisibleToStudent(notice, { studentId, classId, sectionId }) {
+function isNoticeVisibleToStudent(notice, { studentId, classId, sectionId, branchId, branch_id } = {}) {
   if (!notice || Number(notice.status ?? 1) !== 1) return false;
+  const effectiveBranch = branchId !== undefined ? branchId : branch_id;
+  if (!isNoticeBranchCompatible(notice, effectiveBranch)) return false;
 
   const type = notice.target_type || 'all';
 
@@ -359,8 +406,10 @@ function isNoticeVisibleToStudent(notice, { studentId, classId, sectionId }) {
  * Check whether an Active (status = 1) notice is visible to a specific Parent.
  * Strictly honors the Parent role selection (Student-only notices do NOT bleed into Parent portal).
  */
-function isNoticeVisibleToParent(notice, { parentId, parentIds, classId, sectionId }) {
+function isNoticeVisibleToParent(notice, { parentId, parentIds, classId, sectionId, branchId, branch_id, branchIds } = {}) {
   if (!notice || Number(notice.status ?? 1) !== 1) return false;
+  const effectiveBranch = branchId !== undefined ? branchId : branch_id;
+  if (!isNoticeBranchCompatible(notice, effectiveBranch, branchIds)) return false;
 
   const type = notice.target_type || 'all';
 

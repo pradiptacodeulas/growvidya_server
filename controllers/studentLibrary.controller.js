@@ -18,16 +18,22 @@ const paginateList = (list, query = {}) => {
 };
 
 class StudentLibraryController {
-  static async getStudentMemberRecord(schoolId, studentId) {
+  static async getStudentMemberRecord(schoolId, studentId, branchId = null) {
     if (!studentId) return null;
+    const params = [Number(schoolId), Number(studentId)];
+    let branchSql = '';
+    if (branchId) {
+      branchSql = ' AND m.branch_id = ?';
+      params.push(Number(branchId));
+    }
     const [rows] = await pool.query(
       `SELECT m.*, p.policy_name, p.max_books_allowed,
               p.loan_duration_days AS max_loan_days,
               p.max_renewals, p.allow_self_renewal, p.max_active_reservations AS max_reservations
        FROM lib_members m
        INNER JOIN lib_member_policies p ON m.policy_id = p.id AND p.status != 4
-       WHERE m.school_id = ? AND m.member_type = 'STUDENT' AND m.student_id = ? AND m.status != 4 LIMIT 1`,
-      [Number(schoolId), Number(studentId)]
+       WHERE m.school_id = ? AND m.member_type = 'STUDENT' AND m.student_id = ?${branchSql} AND m.status != 4 LIMIT 1`,
+      params
     );
     return rows[0] || null;
   }
@@ -37,13 +43,14 @@ class StudentLibraryController {
       const ctx = await resolveStudentSelfContext(req);
       const member = await StudentLibraryController.getStudentMemberRecord(
         ctx.schoolId,
-        ctx.studentId
+        ctx.studentId,
+        ctx.branchId
       );
 
       let circulations = [];
       if (member) {
         circulations = await LibraryCirculationModel.getCirculations(ctx.schoolId, {
-          branchId: null,
+          branchId: ctx.branchId || member.branch_id,
           memberId: member.id,
         });
       }

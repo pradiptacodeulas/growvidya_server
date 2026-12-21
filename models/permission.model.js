@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 const permissionCache = new Map();
 
@@ -15,6 +16,7 @@ class PermissionModel {
   // =========================================================
 
   static async getAllRoles(schoolId, branchId = null) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
     let query = `
       SELECT 
         r.id,
@@ -25,12 +27,12 @@ class PermissionModel {
         r.status,
         COUNT(u.id) AS user_count
       FROM role_master r
-      LEFT JOIN user_master u ON u.role = r.id AND u.status = 1
+      LEFT JOIN user_master u ON u.role = r.id AND u.status = 1 AND u.school_id = ?
     `;
-    const params = [];
-    if (branchId) {
-      query += ` AND (u.branch_id = ? OR u.branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const params = [schoolId];
+    if (cleanBranchId) {
+      query += ` AND u.branch_id = ?`;
+      params.push(cleanBranchId);
     }
     query += `
       WHERE (r.school_id = ? OR r.school_id IS NULL)
@@ -84,11 +86,11 @@ class PermissionModel {
       params.push(status);
     }
 
-    query += ` WHERE id = ?`;
+    query += ` WHERE id = ? AND IFNULL(is_system_role, 0) = 0`;
     params.push(roleId);
 
     if (schoolId) {
-      query += ` AND (school_id = ? OR school_id IS NULL)`;
+      query += ` AND school_id = ?`;
       params.push(schoolId);
     }
 
@@ -102,7 +104,7 @@ class PermissionModel {
       throw new Error('schoolId is required to delete a role');
     }
     // Soft delete role by updating status = 4
-    const query = `UPDATE role_master SET status = 4 WHERE id = ? AND school_id = ?`;
+    const query = `UPDATE role_master SET status = 4 WHERE id = ? AND school_id = ? AND IFNULL(is_system_role, 0) = 0 AND status != 4`;
     const [result] = await pool.query(query, [roleId, schoolId]);
     this.clearPermissionCache(roleId);
     return result.affectedRows > 0;
@@ -263,10 +265,22 @@ class PermissionModel {
     return rows;
   }
 
-  static async saveRolePermissions(roleId, permissionsList) {
+  static async saveRolePermissions(roleId, permissionsList, schoolId = null) {
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
+
+      if (schoolId) {
+        const [roleRows] = await connection.query(
+          `SELECT id FROM role_master WHERE id = ? AND school_id = ? AND IFNULL(is_system_role, 0) = 0 AND status != 4 LIMIT 1`,
+          [roleId, schoolId]
+        );
+        if (!roleRows || roleRows.length === 0) {
+          const err = new Error('Role not found or cannot be modified.');
+          err.statusCode = 404;
+          throw err;
+        }
+      }
 
       // Delete existing permissions for this role
       await connection.query(`DELETE FROM permission WHERE role_id = ?`, [roleId]);

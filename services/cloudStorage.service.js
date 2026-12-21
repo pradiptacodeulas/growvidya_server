@@ -192,10 +192,18 @@ class CloudStorageService {
           ? (req?.body?.school_id ?? req?.query?.school_id ?? null)
           : (user.school_id ?? user.schoolId ?? null);
 
+    const isSuperAdmin = Boolean(
+      req?.isSuperAdmin ||
+      user.isSuperAdmin ||
+      Number(user.adminType ?? user.admin_type) === 1
+    );
+
     const rawBranchId =
       overrides.branchId !== undefined
         ? overrides.branchId
-        : (req?.branchId ?? req?.body?.branch_id ?? req?.query?.branch_id ?? user.branch_id ?? user.branchId ?? null);
+        : (isPlatformAdmin || isSuperAdmin)
+          ? (req?.branchId ?? req?.body?.branch_id ?? req?.query?.branch_id ?? user.branch_id ?? user.branchId ?? null)
+          : (req?.branchId ?? user.branch_id ?? user.branchId ?? null);
 
     const rawUserId =
       overrides.uploadedBy !== undefined
@@ -314,6 +322,11 @@ class CloudStorageService {
         ? 'platform_asset'
         : CloudStorageService.classifyCategory(cleanFolder);
     const isCompanyScoped = Boolean(allowPlatformScope || allowSupportTicketScope);
+    // School-wide branding assets (e.g. school logo, payment QR uploaded under folder='schools')
+    // must never be tagged to an individual branch so branch deletion cannot purge school branding from B2.
+    const isSchoolWideFolder =
+      lowerFolder === 'schools' || lowerFolder.startsWith('schools/');
+    const effectiveBranchId = isCompanyScoped || isSchoolWideFolder ? null : branchId;
 
     // Server-side raster image compression BEFORE storage quota check & B2 upload.
     // Non-image documents (PDF, DOCX, XLSX, CSV, TXT, etc.) pass through untouched.
@@ -350,7 +363,7 @@ class CloudStorageService {
     const { client, bucketName } = CloudStorageService.getS3Client();
     const { b2Key, filePath, savedName } = CloudStorageService.buildObjectKey({
       schoolId: allowPlatformScope && !allowSupportTicketScope ? null : schoolId,
-      branchId: isCompanyScoped ? null : branchId,
+      branchId: effectiveBranchId,
       folder: cleanFolder,
       originalName,
       prefix,
@@ -372,7 +385,7 @@ class CloudStorageService {
     // Company/Platform & Support Ticket assets are tracked with schoolId = NULL so 0 bytes count against school storage
     await FileStorageLedgerModel.recordUpload({
       schoolId: isCompanyScoped ? null : schoolId,
-      branchId: isCompanyScoped ? null : branchId,
+      branchId: effectiveBranchId,
       category,
       filePath,
       b2Key,
@@ -518,6 +531,7 @@ class CloudStorageService {
     }
 
     const callerSchoolId = options?.schoolId && Number(options.schoolId) > 0 ? Number(options.schoolId) : null;
+    const callerBranchId = options?.branchId && Number(options.branchId) > 0 ? Number(options.branchId) : null;
     const existingLedger = await FileStorageLedgerModel.getByFilePath(normalizedPath);
 
     if (callerSchoolId) {
@@ -539,7 +553,20 @@ class CloudStorageService {
       }
     }
 
-    const ledgerRow = await FileStorageLedgerModel.markDeletedByPath(normalizedPath);
+    if (callerBranchId) {
+      if (existingLedger && existingLedger.branch_id && Number(existingLedger.branch_id) !== callerBranchId) {
+        return false;
+      }
+      const branchPathMatch = normalizedPath.match(/^upload\/schools\/\d+\/branches\/(\d+)\//i);
+      if (branchPathMatch && Number(branchPathMatch[1]) !== callerBranchId) {
+        return false;
+      }
+    }
+
+    const ledgerRow = await FileStorageLedgerModel.markDeletedByPath(normalizedPath, {
+      schoolId: callerSchoolId,
+      branchId: callerBranchId,
+    });
     const rawSubKey = normalizedPath.replace(/^upload\/+/, '');
     const b2Key = ledgerRow?.b2_key || (rawSubKey.startsWith('growvidya/') ? rawSubKey : `growvidya/${rawSubKey}`);
 

@@ -1,4 +1,5 @@
 const { pool } = require('../config/db.config');
+const DataScope = require('../utils/dataScope.util');
 
 class SalaryDateModel {
   /**
@@ -8,9 +9,10 @@ class SalaryDateModel {
     let whereClause = 'WHERE sd.school_id = ? AND sd.status != 4';
     const params = [schoolId];
 
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       whereClause += ' AND (sd.branch_id = ? OR sd.branch_id IS NULL)';
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
 
     if (search && search.trim() !== '') {
@@ -41,16 +43,17 @@ class SalaryDateModel {
        LEFT JOIN branch_master bm ON sd.branch_id = bm.id
        WHERE sd.id = ? AND sd.school_id = ? AND sd.status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
       sql += ` AND (sd.branch_id = ? OR sd.branch_id IS NULL)`;
-      params.push(Number(branchId));
+      params.push(cleanBranchId);
     }
     const [rows] = await pool.query(sql, params);
     return rows[0] || null;
   }
 
   static async createSalaryDate(schoolId, { branch_id = null, salary_date, status = 1 }) {
-    const resolvedBranchId = branch_id ? Number(branch_id) : null;
+    const resolvedBranchId = DataScope.parseBranchId(branch_id);
     const [result] = await pool.query(
       `INSERT INTO settings_salary_date (school_id, branch_id, salary_date, status, created_on) VALUES (?, ?, ?, ?, NOW())`,
       [schoolId, resolvedBranchId, salary_date, status]
@@ -59,19 +62,19 @@ class SalaryDateModel {
   }
 
   static async updateSalaryDate(id, schoolId, { branch_id, salary_date, status = 1 }, branchId = null) {
+    const callerBranchId = DataScope.parseBranchId(branchId);
     let sql = `UPDATE settings_salary_date SET salary_date = COALESCE(?, salary_date), status = COALESCE(?, status)`;
     const params = [salary_date, status];
-    if (branch_id !== undefined) {
+    if (branch_id !== undefined && !callerBranchId) {
       sql += `, branch_id = ?`;
-      params.push(branch_id ? Number(branch_id) : null);
+      params.push(DataScope.parseBranchId(branch_id));
     }
-    sql += ` WHERE id = ? AND school_id = ?`;
+    sql += ` WHERE id = ? AND school_id = ? AND status != 4`;
     params.push(id, schoolId);
 
-    const effectiveBranchId = branchId || branch_id;
-    if (effectiveBranchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(effectiveBranchId));
+    if (callerBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(callerBranchId);
     }
 
     const [result] = await pool.query(sql, params);
@@ -127,7 +130,7 @@ class SalaryDateModel {
 
   static async getActiveSalaryDateSetting(schoolId, branchId = null, targetMonth = null) {
     const sId = Number(schoolId);
-    const bId = branchId ? Number(branchId) : null;
+    const bId = DataScope.parseBranchId(branchId);
 
     let rows = [];
     if (bId) {
@@ -141,9 +144,7 @@ class SalaryDateModel {
         [sId, bId, bId]
       );
       rows = branchRows || [];
-    }
-
-    if (!rows.length) {
+    } else {
       const [fallbackRows] = await pool.query(
         `SELECT sd.id, sd.school_id, sd.branch_id, sd.salary_date, sd.status, sd.created_on, bm.branch_name, bm.branch_code
          FROM settings_salary_date sd
@@ -180,11 +181,12 @@ class SalaryDateModel {
   }
 
   static async deleteSalaryDate(id, schoolId, branchId = null) {
-    let sql = `UPDATE settings_salary_date SET status = 4 WHERE id = ? AND school_id = ?`;
+    let sql = `UPDATE settings_salary_date SET status = 4 WHERE id = ? AND school_id = ? AND status != 4`;
     const params = [id, schoolId];
-    if (branchId) {
-      sql += ` AND (branch_id = ? OR branch_id IS NULL)`;
-      params.push(Number(branchId));
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    if (cleanBranchId) {
+      sql += ` AND branch_id = ?`;
+      params.push(cleanBranchId);
     }
     const [result] = await pool.query(sql, params);
     return result.affectedRows > 0;
