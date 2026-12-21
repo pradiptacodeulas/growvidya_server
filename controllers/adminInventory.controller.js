@@ -667,6 +667,23 @@ class AdminInventoryController {
     }
   }
 
+  static async getRequisitionById(req, res, next) {
+    try {
+      const scope = getScopedContext(req);
+      const requisition = await InventoryProcurementModel.getRequisitionById(
+        req.params.id,
+        scope.schoolId,
+        scope.branchId
+      );
+      if (!requisition) {
+        return ApiResponse.notFound(res, 'Requisition not found.');
+      }
+      return ApiResponse.success(res, 'Requisition fetched successfully.', requisition);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async createRequisition(req, res, next) {
     try {
       const scope = getScopedContext(req);
@@ -678,6 +695,21 @@ class AdminInventoryController {
         req.body
       );
       return ApiResponse.success(res, 'Requisition created successfully.', result, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateRequisition(req, res, next) {
+    try {
+      const scope = getScopedContext(req);
+      const result = await InventoryProcurementModel.updateRequisition(
+        req.params.id,
+        scope.schoolId,
+        req.body,
+        scope.branchId
+      );
+      return ApiResponse.success(res, 'Requisition updated successfully.', result);
     } catch (err) {
       next(err);
     }

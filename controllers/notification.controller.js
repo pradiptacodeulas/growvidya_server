@@ -31,6 +31,7 @@ function resolveAuthenticatedActor(req) {
       branchId: null,
       userId: Number(req.saasAdmin.id),
       role: 'saas_admin',
+      parentAccountId: null,
     };
   }
 
@@ -62,6 +63,7 @@ function resolveAuthenticatedActor(req) {
     branchId: scope.branchId,
     userId,
     role,
+    parentAccountId: req.user?.parentAccountId ? Number(req.user.parentAccountId) : null,
   };
 }
 
@@ -249,6 +251,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
         page,
         limit,
         filter,
@@ -289,6 +292,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
       });
 
       return res.status(200).json({
@@ -330,6 +334,7 @@ class NotificationController {
           user_id: actor.userId,
           role: actor.role,
           isSuperAdmin: actor.isSuperAdmin,
+          parentAccountId: actor.parentAccountId,
         }),
         MessageModel.getUnreadSummary({
           school_id: actor.schoolId,
@@ -375,6 +380,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
       });
 
       emitNotificationUnreadUpdated(actor, {
@@ -423,6 +429,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
       });
 
       if (!result.found) {
@@ -480,6 +487,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
       });
 
       if (!result.found) {
@@ -537,6 +545,7 @@ class NotificationController {
         user_id: actor.userId,
         role: actor.role,
         isSuperAdmin: actor.isSuperAdmin,
+        parentAccountId: actor.parentAccountId,
       });
 
       if (!result.found) {

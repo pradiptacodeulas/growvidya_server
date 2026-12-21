@@ -672,7 +672,7 @@ class AdminStudentController {
       }
 
       const firstRow = rows[0];
-      const studentName = `${firstRow.first_name || ''} ${firstRow.last_name || ''}`.trim() || 'Student';
+      const studentName = `${firstRow.first_name || ''} ${firstRow.last_name || ''}`.replace(/\s+/g, ' ').trim() || 'Student';
       const resolvedBranchId = firstRow.branch_id
         ? Number(firstRow.branch_id)
         : cleanBranchId || null;
@@ -759,7 +759,6 @@ class AdminStudentController {
         for (const pid of parentList) {
           const parentRoom = getUserRoom(schoolId, 'parent', pid);
           io.to(parentRoom).emit('student_activity_added', socketPayload);
-          io.to(parentRoom).emit('new_notice', socketPayload);
         }
       }
 

@@ -185,10 +185,114 @@ class InventoryIssueModel {
       }
       const branchId = Number(storeRows[0].branch_id) || parsedResolvedBranch;
 
+      // Resolve recipient(s)
+      let recipientEntries = [];
+      if (recipientType === 'STUDENT') {
+        let targetStudentIds = [];
+        if (Array.isArray(payload.student_ids) && payload.student_ids.length > 0) {
+          targetStudentIds = Array.from(
+            new Set(payload.student_ids.map(Number).filter((sid) => Number.isInteger(sid) && sid > 0))
+          );
+        } else if (
+          payload.student_id !== undefined &&
+          payload.student_id !== null &&
+          String(payload.student_id).trim() !== '' &&
+          String(payload.student_id).trim().toUpperCase() !== 'ALL'
+        ) {
+          const singleSid = Number(payload.student_id);
+          if (Number.isInteger(singleSid) && singleSid > 0) {
+            targetStudentIds = [singleSid];
+          }
+        } else if (payload.class_id) {
+          const [classStuRows] = await conn.query(
+            `SELECT id FROM student_master
+             WHERE school_id = ? AND branch_id = ? AND class = ? AND status = 1
+             ORDER BY id ASC`,
+            [schoolId, branchId, Number(payload.class_id)]
+          );
+          targetStudentIds = (classStuRows || []).map((r) => Number(r.id));
+          if (targetStudentIds.length === 0) {
+            const err = new Error('No active students found in the selected class.');
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+
+        if (targetStudentIds.length === 0) {
+          const err = new Error('Valid student or class with active students is required for student issuance.');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const [validStuRows] = await conn.query(
+          `SELECT id FROM student_master
+           WHERE id IN (?) AND school_id = ? AND branch_id = ? AND status != 4`,
+          [targetStudentIds, schoolId, branchId]
+        );
+        if (validStuRows.length !== targetStudentIds.length) {
+          const err = new Error('One or more selected students were not found or do not belong to this campus branch.');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        recipientEntries = targetStudentIds.map((sid) => ({
+          studentId: sid,
+          teacherId: null,
+          staffId: null,
+          userId: null,
+          hostelRoomId: null,
+          busId: null,
+        }));
+      } else {
+        const teacherId = recipientType === 'TEACHER' && payload.teacher_id ? Number(payload.teacher_id) : null;
+        const staffId = recipientType === 'STAFF' && payload.staff_id ? Number(payload.staff_id) : null;
+        const userId = recipientType === 'ADMIN_USER' && payload.user_id ? Number(payload.user_id) : null;
+        const hostelRoomId = recipientType === 'HOSTEL_ROOM' && payload.hostel_room_id ? Number(payload.hostel_room_id) : null;
+        const busId = recipientType === 'TRANSPORT_BUS' && payload.bus_id ? Number(payload.bus_id) : null;
+
+        const recipientTableMap = {
+          TEACHER: { table: 'teacher_master', id: teacherId, label: 'Teacher' },
+          STAFF: { table: 'user_master', id: staffId, label: 'Staff member' },
+          ADMIN_USER: { table: 'user_master', id: userId, label: 'Admin user' },
+          HOSTEL_ROOM: { table: 'hostel_room_master', id: hostelRoomId, label: 'Hostel room' },
+          TRANSPORT_BUS: { table: 'bus_master', id: busId, label: 'Transport vehicle' },
+        };
+        const recCheck = recipientTableMap[recipientType];
+        if (!recCheck || !recCheck.id) {
+          const err = new Error(`Valid recipient ID is required for recipient type "${recipientType}".`);
+          err.statusCode = 400;
+          throw err;
+        }
+        const [recRows] = await conn.query(
+          `SELECT id FROM \`${recCheck.table}\` WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
+          [recCheck.id, schoolId, branchId]
+        );
+        if (recRows.length === 0) {
+          const err = new Error(`${recCheck.label} not found or does not belong to this campus branch.`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        recipientEntries = [
+          {
+            studentId: null,
+            teacherId,
+            staffId,
+            userId,
+            hostelRoomId,
+            busId,
+          },
+        ];
+      }
+
       if (idempotencyKey) {
+        const checkKey =
+          recipientEntries.length === 1
+            ? String(idempotencyKey).slice(0, 100)
+            : `${String(idempotencyKey).slice(0, 80)}-${recipientEntries[0].studentId}`;
         const [existing] = await conn.query(
           `SELECT id, issue_number, fee_invoice_id FROM inv_issues WHERE school_id = ? AND branch_id = ? AND idempotency_key = ? LIMIT 1`,
-          [schoolId, branchId, idempotencyKey]
+          [schoolId, branchId, checkKey]
         );
         if (existing.length > 0) {
           await conn.rollback();
@@ -196,45 +300,6 @@ class InventoryIssueModel {
         }
       }
       const settings = await InventorySettingModel.getSettings(schoolId, branchId, conn);
-
-      // Resolve recipient exclusive-arc ID
-      const studentId = recipientType === 'STUDENT' && payload.student_id ? Number(payload.student_id) : null;
-      const teacherId = recipientType === 'TEACHER' && payload.teacher_id ? Number(payload.teacher_id) : null;
-      const staffId = recipientType === 'STAFF' && payload.staff_id ? Number(payload.staff_id) : null;
-      const userId = recipientType === 'ADMIN_USER' && payload.user_id ? Number(payload.user_id) : null;
-      const hostelRoomId = recipientType === 'HOSTEL_ROOM' && payload.hostel_room_id ? Number(payload.hostel_room_id) : null;
-      const busId = recipientType === 'TRANSPORT_BUS' && payload.bus_id ? Number(payload.bus_id) : null;
-
-      if (!studentId && !teacherId && !staffId && !userId && !hostelRoomId && !busId) {
-        const err = new Error(`Valid recipient ID is required for recipient type "${recipientType}".`);
-        err.statusCode = 400;
-        throw err;
-      }
-
-      // Strictly verify recipient belongs to (schoolId, branchId)
-      const recipientTableMap = {
-        STUDENT: { table: 'student_master', id: studentId, label: 'Student' },
-        TEACHER: { table: 'teacher_master', id: teacherId, label: 'Teacher' },
-        STAFF: { table: 'user_master', id: staffId, label: 'Staff member' },
-        ADMIN_USER: { table: 'user_master', id: userId, label: 'Admin user' },
-        HOSTEL_ROOM: { table: 'hostel_room_master', id: hostelRoomId, label: 'Hostel room' },
-        TRANSPORT_BUS: { table: 'bus_master', id: busId, label: 'Transport vehicle' },
-      };
-      const recCheck = recipientTableMap[recipientType];
-      if (!recCheck || !recCheck.id) {
-        const err = new Error(`Unsupported recipient type "${recipientType}".`);
-        err.statusCode = 400;
-        throw err;
-      }
-      const [recRows] = await conn.query(
-        `SELECT id FROM \`${recCheck.table}\` WHERE id = ? AND school_id = ? AND branch_id = ? AND status != 4 LIMIT 1`,
-        [recCheck.id, schoolId, branchId]
-      );
-      if (recRows.length === 0) {
-        const err = new Error(`${recCheck.label} not found or does not belong to this campus branch.`);
-        err.statusCode = 400;
-        throw err;
-      }
 
       // Validate optional requisition belongs to (schoolId, branchId)
       if (payload.requisition_id) {
@@ -282,51 +347,61 @@ class InventoryIssueModel {
       // Sort items by item_id ASC to prevent InnoDB deadlocks
       const items = [...rawItems].sort((a, b) => Number(a.item_id) - Number(b.item_id));
 
-      const issueNo = await InventorySettingModel.generateVoucherNumber(
-        schoolId,
-        branchId,
-        'inv_issues',
-        'issue_number',
-        'issue_prefix',
-        'ISS',
-        conn
-      );
-
       const isChargeable =
         recipientType === 'STUDENT' && Number(payload.is_chargeable) === 1;
 
-      const [issIns] = await conn.query(
-        `INSERT INTO inv_issues (
-          school_id, branch_id, issue_number, store_id, requisition_id, kit_bundle_id,
-          academic_year_id, recipient_type, student_id, teacher_id, staff_id, user_id,
-          hostel_room_id, bus_id, issued_at, is_chargeable, total_billable_amount,
-          issue_status, idempotency_key, issued_by, remarks, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, 0.00, 'ISSUED', ?, ?, ?, 1)`,
-        [
+      const createdIssues = [];
+
+      for (const entry of recipientEntries) {
+        const { studentId, teacherId, staffId, userId, hostelRoomId, busId } = entry;
+        const rowIdempotencyKey = idempotencyKey
+          ? recipientEntries.length === 1
+            ? String(idempotencyKey).slice(0, 100)
+            : `${String(idempotencyKey).slice(0, 80)}-${studentId}`
+          : null;
+
+        const issueNo = await InventorySettingModel.generateVoucherNumber(
           schoolId,
           branchId,
-          issueNo,
-          storeId,
-          payload.requisition_id ? Number(payload.requisition_id) : null,
-          kitBundleId,
-          payload.academic_year_id ? Number(payload.academic_year_id) : null,
-          recipientType,
-          studentId,
-          teacherId,
-          staffId,
-          userId,
-          hostelRoomId,
-          busId,
-          isChargeable ? 1 : 0,
-          idempotencyKey,
-          actorUserId || null,
-          payload.remarks || null,
-        ]
-      );
-      const issueId = issIns.insertId;
+          'inv_issues',
+          'issue_number',
+          'issue_prefix',
+          'ISS',
+          conn
+        );
 
-      let totalBillable = 0;
-      const invoiceComponents = [];
+        const [issIns] = await conn.query(
+          `INSERT INTO inv_issues (
+            school_id, branch_id, issue_number, store_id, requisition_id, kit_bundle_id,
+            academic_year_id, recipient_type, student_id, teacher_id, staff_id, user_id,
+            hostel_room_id, bus_id, issued_at, is_chargeable, total_billable_amount,
+            issue_status, idempotency_key, issued_by, remarks, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, 0.00, 'ISSUED', ?, ?, ?, 1)`,
+          [
+            schoolId,
+            branchId,
+            issueNo,
+            storeId,
+            payload.requisition_id ? Number(payload.requisition_id) : null,
+            kitBundleId,
+            payload.academic_year_id ? Number(payload.academic_year_id) : null,
+            recipientType,
+            studentId,
+            teacherId,
+            staffId,
+            userId,
+            hostelRoomId,
+            busId,
+            isChargeable ? 1 : 0,
+            rowIdempotencyKey,
+            actorUserId || null,
+            payload.remarks || null,
+          ]
+        );
+        const issueId = issIns.insertId;
+
+        let totalBillable = 0;
+        const invoiceComponents = [];
 
       for (const it of items) {
         const itemId = Number(it.item_id);
@@ -617,10 +692,19 @@ class InventoryIssueModel {
         }
       }
 
-      await conn.query(
-        `UPDATE inv_issues SET total_billable_amount = ?, fee_invoice_id = ? WHERE id = ?`,
-        [Number(totalBillable.toFixed(2)), feeInvoiceId, issueId]
-      );
+        await conn.query(
+          `UPDATE inv_issues SET total_billable_amount = ?, fee_invoice_id = ? WHERE id = ?`,
+          [Number(totalBillable.toFixed(2)), feeInvoiceId, issueId]
+        );
+
+        createdIssues.push({
+          id: issueId,
+          issue_number: issueNo,
+          student_id: studentId,
+          total_billable_amount: Number(totalBillable.toFixed(2)),
+          fee_invoice_id: feeInvoiceId,
+        });
+      }
 
       if (payload.requisition_id) {
         await conn.query(
@@ -630,11 +714,25 @@ class InventoryIssueModel {
       }
 
       await conn.commit();
+      if (createdIssues.length === 1) {
+        const single = createdIssues[0];
+        return {
+          id: single.id,
+          issue_number: single.issue_number,
+          total_billable_amount: single.total_billable_amount,
+          fee_invoice_id: single.fee_invoice_id,
+        };
+      }
       return {
-        id: issueId,
-        issue_number: issueNo,
-        total_billable_amount: Number(totalBillable.toFixed(2)),
-        fee_invoice_id: feeInvoiceId,
+        id: createdIssues[0].id,
+        issue_number: createdIssues[0].issue_number,
+        issued_count: createdIssues.length,
+        issues: createdIssues,
+        total_billable_amount: Number(
+          createdIssues.reduce((sum, r) => sum + r.total_billable_amount, 0).toFixed(2)
+        ),
+        fee_invoice_id: createdIssues[0].fee_invoice_id || null,
+        fee_invoices_count: createdIssues.filter((r) => Boolean(r.fee_invoice_id)).length,
       };
     } catch (err) {
       await conn.rollback();

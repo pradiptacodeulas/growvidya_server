@@ -186,6 +186,8 @@ function initSocket(server, config = {}) {
       let isSuperAdmin = false;
       let email = decoded.email || decoded.email_address || '';
       let name = `${decoded.firstName || decoded.first_name || ''} ${decoded.lastName || decoded.last_name || ''}`.trim();
+      let siblingUserIds = [];
+      let siblingBranchIds = [];
 
       // Live DB verification for status, branch_id, and SuperAdmin role across ALL portals
       if (role === 'student') {
@@ -253,6 +255,26 @@ function initSocket(server, config = {}) {
         }
         const liveName = `${pRows[0].first_name || ''} ${pRows[0].last_name || ''}`.trim();
         if (liveName) name = liveName;
+
+        const sibUserSet = new Set([userId]);
+        const sibBranchSet = new Set();
+        if (branchId) sibBranchSet.add(branchId);
+
+        const parentAccountId = pRows[0].parent_id ? Number(pRows[0].parent_id) : null;
+        if (parentAccountId && parentAccountId > 0) {
+          const [sibRows] = await pool.query(
+            'SELECT id, branch_id FROM parent_info WHERE parent_id = ? AND school_id = ? AND status = 1',
+            [parentAccountId, schoolId]
+          );
+          for (const sib of sibRows || []) {
+            const sibId = Number(sib.id);
+            if (sibId > 0) sibUserSet.add(sibId);
+            const sibBid = DataScope.parseBranchId(sib.branch_id);
+            if (sibBid) sibBranchSet.add(sibBid);
+          }
+        }
+        siblingUserIds = Array.from(sibUserSet);
+        siblingBranchIds = Array.from(sibBranchSet);
       } else {
         // Admin / Staff (user_master)
         const [uRows] = await pool.query(
@@ -291,6 +313,11 @@ function initSocket(server, config = {}) {
         }
       }
 
+      if (role === 'parent') {
+        if (!siblingUserIds.includes(userId)) siblingUserIds.push(userId);
+        if (branchId && !siblingBranchIds.includes(branchId)) siblingBranchIds.push(branchId);
+      }
+
       socket.user = {
         userId,
         role,
@@ -299,6 +326,8 @@ function initSocket(server, config = {}) {
         isSuperAdmin,
         email,
         name,
+        siblingUserIds,
+        siblingBranchIds,
       };
 
       next();
@@ -324,6 +353,23 @@ function initSocket(server, config = {}) {
     if (branchRoom) socket.join(branchRoom);
     if (branchRoleRoom) socket.join(branchRoleRoom);
     if (isSuperAdmin) socket.join(superAdminRoom);
+
+    for (const sibId of socket.user.siblingUserIds || []) {
+      const parsedSibId = Number(sibId);
+      if (parsedSibId > 0) {
+        socket.join(getUserRoom(schoolId, role, parsedSibId));
+      }
+    }
+
+    if (role === 'parent') {
+      for (const bId of socket.user.siblingBranchIds || []) {
+        const parsedBranchId = Number(bId);
+        if (parsedBranchId > 0) {
+          socket.join(getBranchRoom(schoolId, parsedBranchId));
+          socket.join(getBranchRoleRoom(schoolId, parsedBranchId, 'parent'));
+        }
+      }
+    }
 
     // Track online presence scoped strictly to this school + branch metadata
     const schoolMap = getSchoolOnlineMap(schoolId, true);

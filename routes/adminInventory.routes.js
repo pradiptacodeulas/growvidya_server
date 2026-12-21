@@ -70,7 +70,9 @@ router.get('/serials', rbacMiddleware(['inventory/stock', 'inventory/masters', '
 
 // 6. Procurement (Requisitions -> PO -> GRN)
 router.get('/requisitions', rbacMiddleware(['inventory/requisitions', 'inventory/purchaseOrders', 'inventory/issuance'], 'view'), AdminInventoryController.getRequisitions);
+router.get('/requisitions/:id', rbacMiddleware(['inventory/requisitions', 'inventory/purchaseOrders', 'inventory/issuance'], 'view'), AdminInventoryController.getRequisitionById);
 router.post('/requisitions', rbacMiddleware('inventory/requisitions', 'add'), AdminInventoryController.createRequisition);
+router.put('/requisitions/:id', rbacMiddleware('inventory/requisitions', 'edit'), AdminInventoryController.updateRequisition);
 router.put('/requisitions/:id/review', rbacMiddleware('inventory/requisitions', 'edit'), AdminInventoryController.reviewRequisition);
 
 router.get('/purchase-orders', rbacMiddleware(['inventory/purchaseOrders', 'inventory/grn'], 'view'), AdminInventoryController.getPurchaseOrders);

@@ -13,6 +13,7 @@ class InventoryProcurementModel {
 
     const selectSql = `
       SELECT r.*,
+             DATE_FORMAT(r.required_by_date, '%Y-%m-%d') AS required_by_date,
              s.store_name AS target_store_name,
              bm.branch_name,
              CASE
@@ -101,6 +102,59 @@ class InventoryProcurementModel {
     }
 
     return pg.enabled ? formatPaginatedResult(reqs, total, pg) : reqs;
+  }
+
+  static async getRequisitionById(id, schoolId, branchId = null) {
+    const parsedId = Number(id);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) return null;
+
+    let sql = `
+      SELECT r.*,
+             DATE_FORMAT(r.required_by_date, '%Y-%m-%d') AS required_by_date,
+             s.store_name AS target_store_name,
+             bm.branch_name,
+             CASE
+               WHEN r.requester_role_type = 'TEACHER' THEN CONCAT(IFNULL(tm.first_name,''), ' ', IFNULL(tm.last_name,''))
+               ELSE CONCAT(IFNULL(um.first_name,''), ' ', IFNULL(um.last_name,''))
+             END AS requester_name,
+             CONCAT(IFNULL(rev.first_name,''), ' ', IFNULL(rev.last_name,'')) AS reviewer_name
+      FROM inv_requisitions r
+      LEFT JOIN inv_stores s ON r.target_store_id = s.id
+      LEFT JOIN branch_master bm ON r.branch_id = bm.id
+      LEFT JOIN teacher_master tm ON r.requester_teacher_id = tm.id
+      LEFT JOIN user_master um ON COALESCE(r.requester_user_id, r.requester_staff_id) = um.id
+      LEFT JOIN user_master rev ON r.reviewed_by_user_id = rev.id
+      WHERE r.id = ? AND r.school_id = ? AND r.status != 4
+    `;
+    const params = [parsedId, schoolId];
+    if (branchId) {
+      sql += ` AND r.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    sql += ` LIMIT 1`;
+
+    const [rows] = await pool.query(sql, params);
+    if (rows.length === 0) return null;
+
+    const reqRow = rows[0];
+    const [items] = await pool.query(
+      `SELECT ri.*,
+              i.item_name,
+              i.sku_code,
+              i.category_id,
+              c.category_name,
+              i.standard_purchase_price,
+              u.unit_symbol
+       FROM inv_requisition_items ri
+       INNER JOIN inv_items i ON ri.item_id = i.id
+       LEFT JOIN inv_categories c ON i.category_id = c.id
+       LEFT JOIN inv_units u ON i.base_unit_id = u.id
+       WHERE ri.requisition_id = ? AND ri.school_id = ?
+       ORDER BY ri.id ASC`,
+      [parsedId, schoolId]
+    );
+    reqRow.items = items || [];
+    return reqRow;
   }
 
   static async createRequisition(schoolId, resolvedBranchId, actorContext, payload) {
@@ -200,6 +254,146 @@ class InventoryProcurementModel {
 
       await conn.commit();
       return { id: reqId, requisition_no: reqNo };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async updateRequisition(id, schoolId, payload, scopedBranchId = null) {
+    const parsedId = Number(id);
+    const targetStoreId = Number(payload.target_store_id);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('Invalid requisition ID.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!targetStoreId || items.length === 0) {
+      const err = new Error('Target store and at least one requested item are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const parsedScopedBranchId = scopedBranchId ? Number(scopedBranchId) : null;
+    const branchClauseSql = parsedScopedBranchId ? ' AND branch_id = ?' : '';
+    const branchClauseParams = parsedScopedBranchId ? [parsedScopedBranchId] : [];
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [existingRows] = await conn.query(
+        `SELECT * FROM inv_requisitions WHERE id = ? AND school_id = ? AND status != 4${branchClauseSql} LIMIT 1 FOR UPDATE`,
+        [parsedId, schoolId, ...branchClauseParams]
+      );
+      if (existingRows.length === 0) {
+        const err = new Error('Requisition not found or does not belong to your campus branch.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const existing = existingRows[0];
+      const currentStatus = String(existing.req_status || '').toUpperCase();
+      if (!['PENDING', 'DRAFT'].includes(currentStatus)) {
+        const err = new Error(
+          `Only requisitions pending approval can be edited. This requisition is already ${currentStatus}.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const [storeRows] = await conn.query(
+        `SELECT id, branch_id FROM inv_stores WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1`,
+        [targetStoreId, schoolId]
+      );
+      if (storeRows.length === 0) {
+        const err = new Error('Target store is invalid or inactive.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (parsedScopedBranchId && Number(storeRows[0].branch_id) !== parsedScopedBranchId) {
+        const err = new Error('Target store does not belong to your campus branch.');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (Number(storeRows[0].branch_id) !== Number(existing.branch_id)) {
+        const err = new Error('Target store must belong to the same campus branch as the requisition.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const branchId = Number(existing.branch_id);
+
+      const cleanItems = [];
+      for (const it of items) {
+        const itemId = Number(it.item_id);
+        const qty = parseFloat(it.requested_qty);
+        if (!Number.isInteger(itemId) || itemId <= 0 || !Number.isFinite(qty) || qty <= 0) {
+          const err = new Error('Each requested item must have a valid catalog item and quantity greater than 0.');
+          err.statusCode = 400;
+          throw err;
+        }
+        cleanItems.push({
+          item_id: itemId,
+          requested_qty: qty,
+          remarks: it.remarks ? String(it.remarks).trim() : null,
+        });
+      }
+
+      const reqItemIds = [...new Set(cleanItems.map((it) => it.item_id))];
+      const [activeReqItems] = await conn.query(
+        `SELECT id FROM inv_items WHERE id IN (?) AND school_id = ? AND status = 1 AND branch_id = ?`,
+        [reqItemIds, schoolId, branchId]
+      );
+      if (activeReqItems.length !== reqItemIds.length) {
+        const err = new Error(
+          'One or more requested catalog items are invalid, inactive, or do not belong to this campus.'
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+
+      await conn.query(
+        `UPDATE inv_requisitions
+         SET requisition_type = ?,
+             target_store_id = ?,
+             priority = ?,
+             required_by_date = ?,
+             remarks = ?
+         WHERE id = ? AND school_id = ?${branchClauseSql}`,
+        [
+          payload.requisition_type || existing.requisition_type || 'STORE_ISSUE',
+          targetStoreId,
+          payload.priority || existing.priority || 'NORMAL',
+          payload.required_by_date || null,
+          payload.remarks !== undefined ? String(payload.remarks || '').trim() || null : existing.remarks,
+          parsedId,
+          schoolId,
+          ...branchClauseParams,
+        ]
+      );
+
+      await conn.query(
+        `DELETE FROM inv_requisition_items WHERE requisition_id = ? AND school_id = ?`,
+        [parsedId, schoolId]
+      );
+
+      for (const it of cleanItems) {
+        await conn.query(
+          `INSERT INTO inv_requisition_items (
+            school_id, requisition_id, item_id, requested_qty, approved_qty, fulfilled_qty, remarks
+          ) VALUES (?, ?, ?, ?, ?, 0.00, ?)`,
+          [schoolId, parsedId, it.item_id, it.requested_qty, it.requested_qty, it.remarks]
+        );
+      }
+
+      await conn.commit();
+      return { id: parsedId, requisition_no: existing.requisition_no };
     } catch (err) {
       await conn.rollback();
       throw err;

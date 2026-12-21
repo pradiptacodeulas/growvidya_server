@@ -149,11 +149,67 @@ class AppNotificationModel {
   }
 
   /**
+   * Resolve canonical state user ID and all target user IDs for an actor.
+   * For parents, expands all active sibling `parent_info.id` profiles belonging to the
+   * same `parent_master.id` (`parent_id`) within the same `school_id`, using the lowest
+   * ID as `canonicalUserId` so read/dismiss/watermark state stays unified across profiles.
+   */
+  static async resolveActorUserIds({ school_id, user_id, role, parentAccountId = null }) {
+    const sid = Number(school_id);
+    const uid = Number(user_id);
+    if (!sid || !uid) {
+      throw new Error('Valid school_id and user_id are required');
+    }
+    const normRole = this.normalizeRole(role);
+    if (normRole !== 'parent') {
+      return { canonicalUserId: uid, targetUserIds: [uid] };
+    }
+
+    let accountId = Number(parentAccountId) || null;
+    if (!accountId) {
+      const [rows] = await pool.query(
+        'SELECT parent_id FROM parent_info WHERE id = ? AND school_id = ? LIMIT 1',
+        [uid, sid]
+      );
+      accountId = rows?.[0]?.parent_id ? Number(rows[0].parent_id) : null;
+    }
+
+    const idSet = new Set([uid]);
+    if (accountId && accountId > 0) {
+      const [sibRows] = await pool.query(
+        'SELECT id FROM parent_info WHERE parent_id = ? AND school_id = ? AND status = 1 ORDER BY id ASC',
+        [accountId, sid]
+      );
+      for (const row of sibRows || []) {
+        const pid = Number(row.id);
+        if (pid > 0) {
+          idSet.add(pid);
+        }
+      }
+    }
+
+    const targetUserIds = Array.from(idSet).sort((a, b) => a - b);
+    return {
+      canonicalUserId: targetUserIds[0],
+      targetUserIds,
+    };
+  }
+
+  /**
    * Build reusable FROM/JOIN/WHERE visibility clause & parameters for an actor.
    * Wildcard visibility across all branches (`branch_id IS NULL`) is ONLY granted when `isSuperAdmin === true`.
    * For non-SuperAdmins without a branch, only school-wide (`n.branch_id IS NULL`) role broadcasts are visible.
    */
-  static _buildVisibilityQueryParts({ school_id, branch_id = null, user_id, role, isSuperAdmin = false, is_super_admin = false }) {
+  static _buildVisibilityQueryParts({
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    is_super_admin = false,
+    targetUserIds = null,
+    stateUserId = null,
+  }) {
     const sid = Number(school_id);
     const uid = Number(user_id);
     if (!sid || !uid) {
@@ -162,6 +218,19 @@ class AppNotificationModel {
     const normRole = this.normalizeRole(role);
     const bid = normalizeBranchId(branch_id);
     const isSuper = Boolean(isSuperAdmin || is_super_admin);
+    const effectiveStateUserId = Number(stateUserId || uid);
+    const cleanedTargetIds =
+      Array.isArray(targetUserIds) && targetUserIds.length > 0
+        ? Array.from(
+            new Set(
+              targetUserIds
+                .map((id) => Number(id))
+                .filter((id) => Number.isFinite(id) && id > 0)
+            )
+          )
+        : [uid];
+    const effectiveTargetIds = cleanedTargetIds.length > 0 ? cleanedTargetIds : [uid];
+    const targetPlaceholders = effectiveTargetIds.map(() => '?').join(',');
 
     let roleBranchClause;
     const roleBranchParams = [];
@@ -188,7 +257,7 @@ class AppNotificationModel {
       WHERE n.school_id = ?
         AND COALESCE(r.is_dismissed, 0) = 0
         AND (
-          (n.scope = 'user' AND n.target_user_id = ? AND n.target_role = ?)
+          (n.scope = 'user' AND n.target_user_id IN (${targetPlaceholders}) AND n.target_role = ?)
           OR
           (
             n.scope = 'roles'
@@ -200,19 +269,29 @@ class AppNotificationModel {
 
     const params = [
       sid,
-      uid,
+      effectiveStateUserId,
       normRole,
       sid,
-      uid,
+      effectiveStateUserId,
       normRole,
       sid,
-      uid,
+      ...effectiveTargetIds,
       normRole,
       normRole,
       ...roleBranchParams,
     ];
 
-    return { sid, uid, normRole, bid, isSuperAdmin: isSuper, fromJoinWhere, params };
+    return {
+      sid,
+      uid: effectiveStateUserId,
+      normRole,
+      bid,
+      isSuperAdmin: isSuper,
+      targetUserIds: effectiveTargetIds,
+      stateUserId: effectiveStateUserId,
+      fromJoinWhere,
+      params,
+    };
   }
 
   /**
@@ -307,6 +386,40 @@ class AppNotificationModel {
       return [];
     }
 
+    // Collapse sibling parent_info profiles sharing the same non-null parent_id
+    // so one parent account never receives duplicate inbox rows for a single event.
+    let dedupedRecipients = uniqueRecipients;
+    const parentRecipients = uniqueRecipients.filter((rec) => rec.role === 'parent');
+    if (parentRecipients.length > 1) {
+      const parentProfileIds = parentRecipients.map((rec) => rec.user_id);
+      const placeholders = parentProfileIds.map(() => '?').join(',');
+      const [pRows] = await pool.query(
+        `SELECT id, parent_id FROM parent_info WHERE school_id = ? AND id IN (${placeholders})`,
+        [sid, ...parentProfileIds]
+      );
+      const profileToAccount = new Map();
+      for (const row of pRows || []) {
+        const pid = Number(row.id);
+        const accId = row.parent_id ? Number(row.parent_id) : null;
+        if (pid > 0 && accId && accId > 0) {
+          profileToAccount.set(pid, accId);
+        }
+      }
+
+      const seenParentAccounts = new Set();
+      dedupedRecipients = [];
+      for (const rec of uniqueRecipients) {
+        if (rec.role === 'parent') {
+          const accId = profileToAccount.get(rec.user_id);
+          if (accId) {
+            if (seenParentAccounts.has(accId)) continue;
+            seenParentAccounts.add(accId);
+          }
+        }
+        dedupedRecipients.push(rec);
+      }
+    }
+
     const bid = normalizeBranchId(branch_id);
     const safeTitle = String(title || 'Notification').trim().slice(0, 255);
     const safeBody = body !== null && body !== undefined ? String(body) : '';
@@ -319,8 +432,8 @@ class AppNotificationModel {
     const results = [];
     const CHUNK_SIZE = 500;
 
-    for (let i = 0; i < uniqueRecipients.length; i += CHUNK_SIZE) {
-      const chunk = uniqueRecipients.slice(i, i + CHUNK_SIZE);
+    for (let i = 0; i < dedupedRecipients.length; i += CHUNK_SIZE) {
+      const chunk = dedupedRecipients.slice(i, i + CHUNK_SIZE);
       const values = chunk.map((rec) => [
         sid,
         bid,
@@ -427,13 +540,29 @@ class AppNotificationModel {
   /**
    * Get integer count of visible unread notifications for a user.
    */
-  static async getUnreadCount({ school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
+  static async getUnreadCount({
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    parentAccountId = null,
+  }) {
+    const { canonicalUserId, targetUserIds } = await this.resolveActorUserIds({
+      school_id,
+      user_id,
+      role,
+      parentAccountId,
+    });
+
     const { fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
       branch_id,
       user_id,
       role,
       isSuperAdmin,
+      targetUserIds,
+      stateUserId: canonicalUserId,
     });
 
     const [rows] = await pool.query(
@@ -455,6 +584,7 @@ class AppNotificationModel {
     user_id,
     role,
     isSuperAdmin = false,
+    parentAccountId = null,
     page = 1,
     limit = 20,
     filter = 'all',
@@ -469,12 +599,21 @@ class AppNotificationModel {
         ? String(category).trim()
         : null;
 
+    const { canonicalUserId, targetUserIds } = await this.resolveActorUserIds({
+      school_id,
+      user_id,
+      role,
+      parentAccountId,
+    });
+
     const { fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
       branch_id,
       user_id,
       role,
       isSuperAdmin,
+      targetUserIds,
+      stateUserId: canonicalUserId,
     });
 
     let extraWhere = '';
@@ -518,7 +657,7 @@ class AppNotificationModel {
          LIMIT ? OFFSET ?`,
         [...baseParams, parsedLimit, offset]
       ),
-      this.getUnreadCount({ school_id, branch_id, user_id, role, isSuperAdmin }),
+      this.getUnreadCount({ school_id, branch_id, user_id, role, isSuperAdmin, parentAccountId }),
     ]);
 
     const total = Number(countRes[0][0]?.total || 0);
@@ -546,9 +685,17 @@ class AppNotificationModel {
     user_id,
     role,
     isSuperAdmin = false,
+    parentAccountId = null,
   }) {
     const nid = Number(notification_id);
     if (!nid || !Number.isFinite(nid)) return false;
+
+    const { canonicalUserId, targetUserIds } = await this.resolveActorUserIds({
+      school_id,
+      user_id,
+      role,
+      parentAccountId,
+    });
 
     const { fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
@@ -556,6 +703,8 @@ class AppNotificationModel {
       user_id,
       role,
       isSuperAdmin,
+      targetUserIds,
+      stateUserId: canonicalUserId,
     });
 
     const [rows] = await pool.query(
@@ -569,11 +718,26 @@ class AppNotificationModel {
   /**
    * Mark a single visible notification as read for the actor.
    */
-  static async markAsRead({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
+  static async markAsRead({
+    notification_id,
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    parentAccountId = null,
+  }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
     const normRole = this.normalizeRole(role);
+
+    const { canonicalUserId } = await this.resolveActorUserIds({
+      school_id: sid,
+      user_id: uid,
+      role: normRole,
+      parentAccountId,
+    });
 
     const visible = await this.isNotificationVisibleToUser({
       notification_id: nid,
@@ -582,6 +746,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     if (!visible) {
@@ -593,7 +758,7 @@ class AppNotificationModel {
         notification_id, school_id, user_id, role, is_read, is_dismissed, read_at
       ) VALUES (?, ?, ?, ?, 1, 0, NOW())
       ON DUPLICATE KEY UPDATE is_read = 1, read_at = NOW()`,
-      [nid, sid, uid, normRole]
+      [nid, sid, canonicalUserId, normRole]
     );
 
     const unreadCount = await this.getUnreadCount({
@@ -602,6 +767,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     return { found: true, unreadCount };
@@ -610,11 +776,26 @@ class AppNotificationModel {
   /**
    * Mark a single visible notification as unread for the actor (cleanly overrides last_read_all_id).
    */
-  static async markAsUnread({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
+  static async markAsUnread({
+    notification_id,
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    parentAccountId = null,
+  }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
     const normRole = this.normalizeRole(role);
+
+    const { canonicalUserId } = await this.resolveActorUserIds({
+      school_id: sid,
+      user_id: uid,
+      role: normRole,
+      parentAccountId,
+    });
 
     const visible = await this.isNotificationVisibleToUser({
       notification_id: nid,
@@ -623,6 +804,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     if (!visible) {
@@ -634,7 +816,7 @@ class AppNotificationModel {
         notification_id, school_id, user_id, role, is_read, is_dismissed, read_at
       ) VALUES (?, ?, ?, ?, 0, 0, NULL)
       ON DUPLICATE KEY UPDATE is_read = 0, read_at = NULL`,
-      [nid, sid, uid, normRole]
+      [nid, sid, canonicalUserId, normRole]
     );
 
     const unreadCount = await this.getUnreadCount({
@@ -643,6 +825,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     return { found: true, unreadCount };
@@ -651,13 +834,29 @@ class AppNotificationModel {
   /**
    * Mark all currently visible notifications as read for the actor.
    */
-  static async markAllAsRead({ school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
-    const { sid, uid, normRole, fromJoinWhere, params } = this._buildVisibilityQueryParts({
+  static async markAllAsRead({
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    parentAccountId = null,
+  }) {
+    const { canonicalUserId, targetUserIds } = await this.resolveActorUserIds({
+      school_id,
+      user_id,
+      role,
+      parentAccountId,
+    });
+
+    const { sid, normRole, fromJoinWhere, params } = this._buildVisibilityQueryParts({
       school_id,
       branch_id,
       user_id,
       role,
       isSuperAdmin,
+      targetUserIds,
+      stateUserId: canonicalUserId,
     });
 
     const [maxRows] = await pool.query(
@@ -670,14 +869,14 @@ class AppNotificationModel {
       `INSERT INTO app_notification_user_state (school_id, user_id, role, last_read_all_id)
        VALUES (?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE last_read_all_id = GREATEST(last_read_all_id, VALUES(last_read_all_id))`,
-      [sid, uid, normRole, maxId]
+      [sid, canonicalUserId, normRole, maxId]
     );
 
     // Remove explicit unread overrides (preserve dismissed rows)
     await pool.execute(
       `DELETE FROM app_notification_reads
        WHERE school_id = ? AND user_id = ? AND role = ? AND is_read = 0 AND is_dismissed = 0`,
-      [sid, uid, normRole]
+      [sid, canonicalUserId, normRole]
     );
 
     return { unreadCount: 0 };
@@ -686,11 +885,26 @@ class AppNotificationModel {
   /**
    * Dismiss (hide) a visible notification for the actor.
    */
-  static async dismissNotification({ notification_id, school_id, branch_id = null, user_id, role, isSuperAdmin = false }) {
+  static async dismissNotification({
+    notification_id,
+    school_id,
+    branch_id = null,
+    user_id,
+    role,
+    isSuperAdmin = false,
+    parentAccountId = null,
+  }) {
     const nid = Number(notification_id);
     const sid = Number(school_id);
     const uid = Number(user_id);
     const normRole = this.normalizeRole(role);
+
+    const { canonicalUserId } = await this.resolveActorUserIds({
+      school_id: sid,
+      user_id: uid,
+      role: normRole,
+      parentAccountId,
+    });
 
     const visible = await this.isNotificationVisibleToUser({
       notification_id: nid,
@@ -699,6 +913,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     if (!visible) {
@@ -710,7 +925,7 @@ class AppNotificationModel {
         notification_id, school_id, user_id, role, is_read, is_dismissed, read_at
       ) VALUES (?, ?, ?, ?, 1, 1, NOW())
       ON DUPLICATE KEY UPDATE is_dismissed = 1, is_read = 1, read_at = COALESCE(read_at, NOW())`,
-      [nid, sid, uid, normRole]
+      [nid, sid, canonicalUserId, normRole]
     );
 
     const unreadCount = await this.getUnreadCount({
@@ -719,6 +934,7 @@ class AppNotificationModel {
       user_id: uid,
       role: normRole,
       isSuperAdmin,
+      parentAccountId,
     });
 
     return { found: true, unreadCount };
