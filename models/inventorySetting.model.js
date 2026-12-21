@@ -160,8 +160,6 @@ class InventorySettingModel {
           is_batch_tracked TINYINT(1) NOT NULL DEFAULT 0,
           standard_purchase_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
           student_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-          tax_rate_pct DECIMAL(5,2) NOT NULL DEFAULT 0.00,
-          fee_component_id INT(11) DEFAULT NULL,
           min_reorder_level DECIMAL(12,2) NOT NULL DEFAULT 0.00,
           image_path VARCHAR(255) DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
@@ -176,7 +174,6 @@ class InventorySettingModel {
           CONSTRAINT fk_inv_item_type FOREIGN KEY (item_type_id) REFERENCES inv_item_types(id) ON DELETE RESTRICT,
           CONSTRAINT fk_inv_item_base_unit FOREIGN KEY (base_unit_id) REFERENCES inv_units(id),
           CONSTRAINT fk_inv_item_purch_unit FOREIGN KEY (purchase_unit_id) REFERENCES inv_units(id) ON DELETE SET NULL,
-          CONSTRAINT fk_inv_item_fee_comp FOREIGN KEY (fee_component_id) REFERENCES fee_components(id) ON DELETE SET NULL,
           CONSTRAINT chk_inv_item_uom CHECK (uom_conversion_factor > 0),
           CONSTRAINT chk_inv_item_tracking CHECK (NOT (is_serialized = 1 AND is_batch_tracked = 1))
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -816,6 +813,31 @@ class InventorySettingModel {
           CONSTRAINT chk_inv_led_delta CHECK (qty_delta != 0)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
+
+      // Idempotent migration: remove deprecated tax_rate_pct and fee_component_id from inv_items
+      const [itemFeeFkRows] = await conn.query(
+        `SELECT CONSTRAINT_NAME
+         FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'inv_items'
+           AND CONSTRAINT_NAME = 'fk_inv_item_fee_comp'
+           AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+         LIMIT 1`
+      );
+      if (itemFeeFkRows && itemFeeFkRows.length > 0) {
+        await conn.query(`ALTER TABLE inv_items DROP FOREIGN KEY fk_inv_item_fee_comp`);
+      }
+
+      const [deprecatedItemCols] = await conn.query(
+        `SELECT COLUMN_NAME
+         FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'inv_items'
+           AND COLUMN_NAME IN ('tax_rate_pct', 'fee_component_id')`
+      );
+      for (const col of deprecatedItemCols || []) {
+        await conn.query(`ALTER TABLE inv_items DROP COLUMN \`${col.COLUMN_NAME}\``);
+      }
 
       // Ensure 1:1 inv_tenant_settings exists for every active school branch
       const [settingsBranchCol] = await conn.query(

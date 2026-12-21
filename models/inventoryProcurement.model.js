@@ -82,7 +82,6 @@ class InventoryProcurementModel {
                 i.category_id,
                 c.category_name,
                 i.standard_purchase_price,
-                i.tax_rate_pct,
                 u.unit_symbol
          FROM inv_requisition_items ri
          INNER JOIN inv_items i ON ri.item_id = i.id

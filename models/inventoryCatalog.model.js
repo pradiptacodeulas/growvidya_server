@@ -1289,7 +1289,6 @@ class InventoryCatalogModel {
              bu.unit_symbol AS base_unit_symbol,
              pu.unit_name AS purchase_unit_name,
              pu.unit_symbol AS purchase_unit_symbol,
-             fc.name AS fee_component_name,
              bm.branch_name,
              COALESCE((
                SELECT SUM(sb.on_hand_qty)
@@ -1308,7 +1307,6 @@ class InventoryCatalogModel {
       LEFT JOIN inv_item_types it ON i.item_type_id = it.id
       LEFT JOIN inv_units bu ON i.base_unit_id = bu.id
       LEFT JOIN inv_units pu ON i.purchase_unit_id = pu.id
-      LEFT JOIN fee_components fc ON i.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON i.branch_id = bm.id
     `;
     let whereSql = ` WHERE i.school_id = ?`;
@@ -1383,7 +1381,6 @@ class InventoryCatalogModel {
              bu.unit_symbol AS base_unit_symbol,
              pu.unit_name AS purchase_unit_name,
              pu.unit_symbol AS purchase_unit_symbol,
-             fc.name AS fee_component_name,
              bm.branch_name,
              COALESCE((
                SELECT SUM(sb.on_hand_qty)
@@ -1402,7 +1399,6 @@ class InventoryCatalogModel {
       LEFT JOIN inv_item_types it ON i.item_type_id = it.id
       LEFT JOIN inv_units bu ON i.base_unit_id = bu.id
       LEFT JOIN inv_units pu ON i.purchase_unit_id = pu.id
-      LEFT JOIN fee_components fc ON i.fee_component_id = fc.id
       LEFT JOIN branch_master bm ON i.branch_id = bm.id
       WHERE i.id = ? AND i.school_id = ? AND i.status != 4
     `;
@@ -1474,9 +1470,9 @@ class InventoryCatalogModel {
       `INSERT INTO inv_items (
         school_id, branch_id, category_id, base_unit_id, purchase_unit_id, uom_conversion_factor,
         sku_code, item_name, description, item_type_id, item_type, is_serialized, is_batch_tracked,
-        standard_purchase_price, student_selling_price, tax_rate_pct, fee_component_id,
+        standard_purchase_price, student_selling_price,
         min_reorder_level, image_path, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         schoolId,
         resolvedBranchId,
@@ -1493,8 +1489,6 @@ class InventoryCatalogModel {
         isBatchTracked,
         Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
         Math.max(0, parseFloat(payload.student_selling_price) || 0),
-        Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
-        payload.fee_component_id ? Number(payload.fee_component_id) : null,
         Math.max(0, parseFloat(payload.min_reorder_level) || 0),
         payload.image_path ? String(payload.image_path).trim() : null,
         safeStatus,
@@ -1586,7 +1580,7 @@ class InventoryCatalogModel {
       `UPDATE inv_items
        SET category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
            sku_code = ?, item_name = ?, description = ?, item_type_id = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
-           standard_purchase_price = ?, student_selling_price = ?, tax_rate_pct = ?, fee_component_id = ?,
+           standard_purchase_price = ?, student_selling_price = ?,
            min_reorder_level = ?, ${imageUpdateSql}, status = ?
        WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
       [
@@ -1603,8 +1597,6 @@ class InventoryCatalogModel {
         isBatchTracked,
         Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
         Math.max(0, parseFloat(payload.student_selling_price) || 0),
-        Math.max(0, parseFloat(payload.tax_rate_pct) || 0),
-        payload.fee_component_id ? Number(payload.fee_component_id) : null,
         Math.max(0, parseFloat(payload.min_reorder_level) || 0),
         ...imageParams,
         safeStatus,

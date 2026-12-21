@@ -548,7 +548,7 @@ class InventoryIssueModel {
 
         if (isChargeable) {
           invoiceComponents.push({
-            feeComponentId: item.fee_component_id || kitBundle?.fee_component_id || null,
+            feeComponentId: kitBundle?.fee_component_id || null,
             componentName: `${item.item_name} (Qty: ${requestedQty})`,
             amount: Number((requestedQty * unitSellingPrice).toFixed(2)),
           });
@@ -737,7 +737,7 @@ class InventoryIssueModel {
 
       let iiSql = `
         SELECT ii.*, iss.store_id, iss.branch_id, iss.issue_number, iss.recipient_type, iss.student_id, iss.academic_year_id,
-               i.item_name, i.fee_component_id
+               i.item_name
         FROM inv_issue_items ii
         INNER JOIN inv_issues iss ON ii.issue_id = iss.id
         INNER JOIN inv_items i ON ii.item_id = i.id
@@ -838,7 +838,7 @@ class InventoryIssueModel {
             [
               stu.branch_id || branchId,
               damageInvoiceId,
-              ii.fee_component_id || 0,
+              0,
               invTitle,
               penaltyAmount,
             ]
