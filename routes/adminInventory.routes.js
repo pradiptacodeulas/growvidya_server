@@ -14,7 +14,7 @@ router.get('/settings', rbacMiddleware('inventory/settings', 'view'), AdminInven
 router.put('/settings', rbacMiddleware('inventory/settings', 'edit'), AdminInventoryController.updateSettings);
 
 // 2. Masters: Categories, Units, Stores, Items
-router.get('/categories', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance'], 'view'), AdminInventoryController.getCategories);
+router.get('/categories', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/requisitions', 'inventory/purchaseOrders'], 'view'), AdminInventoryController.getCategories);
 router.post('/categories', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createCategory);
 router.put('/categories/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateCategory);
 router.delete('/categories/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteCategory);
@@ -36,12 +36,12 @@ router.delete('/item-types/:id', rbacMiddleware('inventory/masters', 'delete'), 
 
 router.get('/store-keepers', rbacMiddleware(['inventory/masters', 'inventory/stock'], 'view'), AdminInventoryController.getStoreKeepers);
 
-router.get('/stores', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/transfers', 'inventory/audits', 'inventory/grn'], 'view'), AdminInventoryController.getStores);
+router.get('/stores', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/requisitions', 'inventory/transfers', 'inventory/audits', 'inventory/grn'], 'view'), AdminInventoryController.getStores);
 router.post('/stores', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createStore);
 router.put('/stores/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateStore);
 router.delete('/stores/:id', rbacMiddleware('inventory/masters', 'delete'), AdminInventoryController.deleteStore);
 
-router.get('/items', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits'], 'view'), AdminInventoryController.getItems);
+router.get('/items', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/requisitions', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits'], 'view'), AdminInventoryController.getItems);
 router.get('/items/:id', rbacMiddleware(['inventory/masters', 'inventory/stock', 'inventory/issuance', 'inventory/purchaseOrders', 'inventory/grn', 'inventory/kits'], 'view'), AdminInventoryController.getItemById);
 router.post('/items', rbacMiddleware('inventory/masters', 'add'), AdminInventoryController.createItem);
 router.put('/items/:id', rbacMiddleware('inventory/masters', 'edit'), AdminInventoryController.updateItem);
