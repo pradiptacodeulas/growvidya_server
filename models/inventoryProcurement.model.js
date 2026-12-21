@@ -470,6 +470,8 @@ class InventoryProcurementModel {
 
     const selectSql = `
       SELECT po.*,
+             DATE_FORMAT(po.order_date, '%Y-%m-%d') AS order_date,
+             DATE_FORMAT(po.expected_delivery_date, '%Y-%m-%d') AS expected_delivery_date,
              sup.company_name AS supplier_name,
              sup.supplier_code,
              sup.email AS supplier_email,
@@ -533,9 +535,10 @@ class InventoryProcurementModel {
     if (pos.length > 0) {
       const poIds = pos.map((p) => p.id);
       const [items] = await pool.query(
-        `SELECT poi.*, i.item_name, i.sku_code, i.is_serialized, i.is_batch_tracked, u.unit_symbol
+        `SELECT poi.*, i.item_name, i.sku_code, i.category_id, c.category_name, i.is_serialized, i.is_batch_tracked, u.unit_symbol
          FROM inv_po_items poi
          INNER JOIN inv_items i ON poi.item_id = i.id
+         LEFT JOIN inv_categories c ON i.category_id = c.id
          LEFT JOIN inv_units u ON i.base_unit_id = u.id
          WHERE poi.po_id IN (?)`,
         [poIds]
@@ -551,6 +554,64 @@ class InventoryProcurementModel {
     }
 
     return pg.enabled ? formatPaginatedResult(pos, total, pg) : pos;
+  }
+
+  static async getPurchaseOrderById(id, schoolId, branchId = null) {
+    const parsedId = Number(id);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) return null;
+
+    let sql = `
+      SELECT po.*,
+             DATE_FORMAT(po.order_date, '%Y-%m-%d') AS order_date,
+             DATE_FORMAT(po.expected_delivery_date, '%Y-%m-%d') AS expected_delivery_date,
+             sup.company_name AS supplier_name,
+             sup.supplier_code,
+             sup.email AS supplier_email,
+             sup.phone AS supplier_phone,
+             s.store_name AS receiving_store_name,
+             bm.branch_name,
+             req.requisition_no,
+             CONCAT(IFNULL(uc.first_name,''), ' ', IFNULL(uc.last_name,'')) AS created_by_name,
+             CONCAT(IFNULL(ua.first_name,''), ' ', IFNULL(ua.last_name,'')) AS approved_by_name
+      FROM inv_purchase_orders po
+      LEFT JOIN inv_suppliers sup ON po.supplier_id = sup.id
+      LEFT JOIN inv_stores s ON po.receiving_store_id = s.id
+      LEFT JOIN branch_master bm ON po.branch_id = bm.id
+      LEFT JOIN inv_requisitions req ON po.requisition_id = req.id
+      LEFT JOIN user_master uc ON po.created_by = uc.id
+      LEFT JOIN user_master ua ON po.approved_by = ua.id
+      WHERE po.id = ? AND po.school_id = ? AND po.status != 4
+    `;
+    const params = [parsedId, schoolId];
+    if (branchId) {
+      sql += ` AND po.branch_id = ?`;
+      params.push(Number(branchId));
+    }
+    sql += ` LIMIT 1`;
+
+    const [rows] = await pool.query(sql, params);
+    if (rows.length === 0) return null;
+
+    const poRow = rows[0];
+    const [items] = await pool.query(
+      `SELECT poi.*,
+              i.item_name,
+              i.sku_code,
+              i.category_id,
+              c.category_name,
+              i.is_serialized,
+              i.is_batch_tracked,
+              u.unit_symbol
+       FROM inv_po_items poi
+       INNER JOIN inv_items i ON poi.item_id = i.id
+       LEFT JOIN inv_categories c ON i.category_id = c.id
+       LEFT JOIN inv_units u ON i.base_unit_id = u.id
+       WHERE poi.po_id = ? AND poi.school_id = ?
+       ORDER BY poi.id ASC`,
+      [parsedId, schoolId]
+    );
+    poRow.items = items || [];
+    return poRow;
   }
 
   static async createPurchaseOrder(schoolId, resolvedBranchId, creatorUserId, payload) {

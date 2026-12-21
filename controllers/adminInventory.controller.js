@@ -741,6 +741,23 @@ class AdminInventoryController {
     }
   }
 
+  static async getPurchaseOrderById(req, res, next) {
+    try {
+      const scope = getScopedContext(req);
+      const po = await InventoryProcurementModel.getPurchaseOrderById(
+        req.params.id,
+        scope.schoolId,
+        scope.branchId
+      );
+      if (!po) {
+        return ApiResponse.notFound(res, 'Purchase order not found.');
+      }
+      return ApiResponse.success(res, 'Purchase order fetched successfully.', po);
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async createPurchaseOrder(req, res, next) {
     try {
       const scope = getScopedContext(req);

@@ -76,6 +76,7 @@ router.put('/requisitions/:id', rbacMiddleware('inventory/requisitions', 'edit')
 router.put('/requisitions/:id/review', rbacMiddleware('inventory/requisitions', 'edit'), AdminInventoryController.reviewRequisition);
 
 router.get('/purchase-orders', rbacMiddleware(['inventory/purchaseOrders', 'inventory/grn'], 'view'), AdminInventoryController.getPurchaseOrders);
+router.get('/purchase-orders/:id', rbacMiddleware(['inventory/purchaseOrders', 'inventory/grn'], 'view'), AdminInventoryController.getPurchaseOrderById);
 router.post('/purchase-orders', rbacMiddleware('inventory/purchaseOrders', 'add'), AdminInventoryController.createPurchaseOrder);
 router.put('/purchase-orders/:id/status', rbacMiddleware('inventory/purchaseOrders', 'edit'), AdminInventoryController.updatePurchaseOrderStatus);
 
