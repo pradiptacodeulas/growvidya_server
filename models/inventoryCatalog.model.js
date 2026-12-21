@@ -1485,7 +1485,6 @@ class InventoryCatalogModel {
       isBatchTracked,
       quantity,
       unitCost,
-      manufacturedDate,
       expiryDate,
       warrantyExpiryDate,
       actorUserId,
@@ -1507,20 +1506,24 @@ class InventoryCatalogModel {
     const generatedAssetTags = [];
 
     if (isBatchTracked === 1) {
+      if (!expiryDate) {
+        const err = new Error('Expiry Date is required when Batch / Expiry Tracked is enabled.');
+        err.statusCode = 400;
+        throw err;
+      }
       generatedBatchNo = await InventoryCatalogModel.generateUniqueBatchNo(conn, schoolId, skuCode);
       const [bIns] = await conn.query(
         `INSERT INTO inv_stock_batches (
-          school_id, branch_id, store_id, item_id, batch_no, manufactured_date, expiry_date,
+          school_id, branch_id, store_id, item_id, batch_no, expiry_date,
           initial_qty, remaining_qty, batch_unit_cost, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         [
           schoolId,
           branchId,
           storeId,
           itemId,
           generatedBatchNo,
-          manufacturedDate || null,
-          expiryDate || null,
+          expiryDate,
           quantity,
           quantity,
           unitCost,
@@ -1628,22 +1631,18 @@ class InventoryCatalogModel {
       throw err;
     }
 
-    const manufacturedDate = isBatchTracked
-      ? InventoryCatalogModel.normalizeDateField(payload.manufactured_date, 'Manufactured Date')
-      : null;
     const expiryDate = isBatchTracked
       ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
       : null;
+    if (isBatchTracked === 1 && !expiryDate) {
+      const err = new Error('Expiry Date is required when Batch / Expiry Tracked is enabled.');
+      err.statusCode = 400;
+      throw err;
+    }
     const warrantyExpiryDate = InventoryCatalogModel.normalizeDateField(
       payload.warranty_expiry_date,
       'Warranty Expiry Date'
     );
-
-    if (manufacturedDate && expiryDate && expiryDate < manufacturedDate) {
-      const err = new Error('Expiry Date cannot be earlier than Manufactured Date.');
-      err.statusCode = 400;
-      throw err;
-    }
 
     const resolvedBranchId = InventoryCatalogModel.requireConcreteBranchId(payload.branch_id);
 
@@ -1724,7 +1723,6 @@ class InventoryCatalogModel {
         isBatchTracked,
         quantity: rawQty,
         unitCost: standardPurchasePrice,
-        manufacturedDate,
         expiryDate,
         warrantyExpiryDate,
         actorUserId,
@@ -1815,14 +1813,11 @@ class InventoryCatalogModel {
       }
     }
 
-    const manufacturedDate = isBatchTracked
-      ? InventoryCatalogModel.normalizeDateField(payload.manufactured_date, 'Manufactured Date')
-      : null;
     const expiryDate = isBatchTracked
       ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
       : null;
-    if (manufacturedDate && expiryDate && expiryDate < manufacturedDate) {
-      const err = new Error('Expiry Date cannot be earlier than Manufactured Date.');
+    if (isBatchTracked === 1 && hasOptionalStore && hasOptionalQty && !expiryDate) {
+      const err = new Error('Expiry Date is required when Batch / Expiry Tracked is enabled.');
       err.statusCode = 400;
       throw err;
     }
@@ -1920,7 +1915,6 @@ class InventoryCatalogModel {
           isBatchTracked,
           quantity: addQty,
           unitCost: standardPurchasePrice,
-          manufacturedDate,
           expiryDate,
           warrantyExpiryDate,
           actorUserId,
