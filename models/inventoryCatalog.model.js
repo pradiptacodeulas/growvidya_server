@@ -1,5 +1,7 @@
+const crypto = require('crypto');
 const { pool } = require('../config/db.config');
 const DataScope = require('../utils/dataScope.util');
+const InventoryStockModel = require('./inventoryStock.model');
 const { parseOptInPagination, formatPaginatedResult } = require('../utils/inventoryPagination.util');
 
 class InventoryCatalogModel {
@@ -1415,11 +1417,182 @@ class InventoryCatalogModel {
     return rows[0] || null;
   }
 
-  static async createItem(schoolId, payload) {
+  static async generateUniqueBatchNo(conn, schoolId, skuCode) {
+    const cleanSku = String(skuCode || 'ITEM')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 12) || 'ITEM';
+    const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const candidate = `BATCH-${cleanSku}-${ymd}-${suffix}`;
+      const [existing] = await conn.query(
+        `SELECT id FROM inv_stock_batches WHERE school_id = ? AND batch_no = ? LIMIT 1`,
+        [schoolId, candidate]
+      );
+      if (!existing || existing.length === 0) {
+        return candidate;
+      }
+    }
+    return `BATCH-${cleanSku}-${ymd}-${Date.now().toString(36).toUpperCase()}`;
+  }
+
+  static async generateUniqueAssetTagCode(conn, schoolId, branchId, skuCode, seqIndex) {
+    const cleanSku = String(skuCode || 'AST')
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .slice(0, 20) || 'AST';
+    const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const seqStr = String(seqIndex).padStart(3, '0');
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const candidate = `${cleanSku}-${ymd}-${suffix}-${seqStr}`;
+      const [existing] = await conn.query(
+        `SELECT id FROM inv_asset_serials WHERE school_id = ? AND branch_id = ? AND asset_tag_code = ? LIMIT 1`,
+        [schoolId, branchId, candidate]
+      );
+      if (!existing || existing.length === 0) {
+        return candidate;
+      }
+    }
+    return `${cleanSku}-${Date.now().toString(36).toUpperCase()}-${seqStr}`;
+  }
+
+  static normalizeDateField(rawVal, fieldLabel) {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+      return null;
+    }
+    const str = String(rawVal).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+      const err = new Error(`${fieldLabel} must be a valid YYYY-MM-DD date.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    return str;
+  }
+
+  static async postInitialItemStock(
+    conn,
+    {
+      schoolId,
+      branchId,
+      storeId,
+      itemId,
+      skuCode,
+      isSerialized,
+      isBatchTracked,
+      quantity,
+      unitCost,
+      manufacturedDate,
+      expiryDate,
+      warrantyExpiryDate,
+      actorUserId,
+      remarks,
+    }
+  ) {
+    const [storeRows] = await conn.query(
+      `SELECT id, branch_id, store_code FROM inv_stores WHERE id = ? AND school_id = ? AND branch_id = ? AND status = 1 LIMIT 1`,
+      [storeId, schoolId, branchId]
+    );
+    if (!storeRows || storeRows.length === 0) {
+      const err = new Error('Selected Target Store is invalid, inactive, or does not belong to this campus.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let batchId = null;
+    let generatedBatchNo = null;
+    const generatedAssetTags = [];
+
+    if (isBatchTracked === 1) {
+      generatedBatchNo = await InventoryCatalogModel.generateUniqueBatchNo(conn, schoolId, skuCode);
+      const [bIns] = await conn.query(
+        `INSERT INTO inv_stock_batches (
+          school_id, branch_id, store_id, item_id, batch_no, manufactured_date, expiry_date,
+          initial_qty, remaining_qty, batch_unit_cost, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [
+          schoolId,
+          branchId,
+          storeId,
+          itemId,
+          generatedBatchNo,
+          manufacturedDate || null,
+          expiryDate || null,
+          quantity,
+          quantity,
+          unitCost,
+        ]
+      );
+      batchId = bIns.insertId;
+    } else if (isSerialized === 1) {
+      const intQty = Math.round(quantity);
+      const acquisitionDate = new Date().toISOString().slice(0, 10);
+      for (let i = 0; i < intQty; i++) {
+        const tagCode = await InventoryCatalogModel.generateUniqueAssetTagCode(
+          conn,
+          schoolId,
+          branchId,
+          skuCode,
+          i + 1
+        );
+        await conn.query(
+          `INSERT INTO inv_asset_serials (
+            school_id, branch_id, store_id, item_id, asset_tag_code, oem_serial_no,
+            acquisition_date, acquisition_cost, depreciation_rate_pct, warranty_expiry_date,
+            condition_status, lifecycle_state, status
+          ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 0.00, ?, 'NEW', 'IN_STORE', 1)`,
+          [
+            schoolId,
+            branchId,
+            storeId,
+            itemId,
+            tagCode,
+            acquisitionDate,
+            unitCost,
+            warrantyExpiryDate || null,
+          ]
+        );
+        generatedAssetTags.push(tagCode);
+      }
+    }
+
+    const voucherNo = `ITEM-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${storeId}-${itemId}`;
+    const movement = await InventoryStockModel.applyMovement(conn, {
+      schoolId,
+      branchId,
+      storeId,
+      itemId,
+      batchId,
+      txnType: 'OPENING_STOCK',
+      refTable: 'inv_items',
+      refId: itemId,
+      refVoucherNo: voucherNo,
+      qtyDelta: quantity,
+      unitCost,
+      actorUserId,
+      remarks: remarks || 'Initial stock recorded on catalog item creation',
+    });
+
+    return {
+      batch_id: batchId,
+      batch_no: generatedBatchNo,
+      asset_tags: generatedAssetTags,
+      balance_id: movement.balanceId,
+    };
+  }
+
+  static async createItem(schoolId, payload, actorUserId = null) {
     const itemName = String(payload.item_name || '').trim();
     const skuCode = String(payload.sku_code || '').trim().toUpperCase();
     const categoryId = Number(payload.category_id);
     const baseUnitId = Number(payload.base_unit_id);
+    const storeId = Number(payload.store_id);
+    const rawQty = payload.quantity !== undefined && payload.quantity !== null && String(payload.quantity).trim() !== ''
+      ? Number(payload.quantity)
+      : NaN;
 
     if (!itemName || !skuCode || !categoryId || !baseUnitId) {
       const err = new Error('Item name, SKU code, category, and base UOM are required.');
@@ -1427,10 +1600,47 @@ class InventoryCatalogModel {
       throw err;
     }
 
-    const isSerialized = Number(payload.is_serialized) ? 1 : 0;
-    const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
-    if (isSerialized && isBatchTracked) {
+    if (!Number.isInteger(storeId) || storeId <= 0) {
+      const err = new Error('A valid Target Store is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (!Number.isFinite(rawQty) || rawQty <= 0) {
+      const err = new Error('A valid positive Quantity (>= 1) is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const explicitSerialized = Number(payload.is_serialized) === 1 ? 1 : 0;
+    const isBatchTracked = Number(payload.is_batch_tracked) === 1 ? 1 : 0;
+    if (explicitSerialized && isBatchTracked) {
       const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
+      err.statusCode = 400;
+      throw err;
+    }
+    // Default Asset Type: Serialized Fixed Asset whenever Batch / Expiry Tracked is not selected
+    const isSerialized = isBatchTracked ? 0 : 1;
+
+    if (isSerialized === 1 && !Number.isInteger(rawQty)) {
+      const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const manufacturedDate = isBatchTracked
+      ? InventoryCatalogModel.normalizeDateField(payload.manufactured_date, 'Manufactured Date')
+      : null;
+    const expiryDate = isBatchTracked
+      ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
+      : null;
+    const warrantyExpiryDate = InventoryCatalogModel.normalizeDateField(
+      payload.warranty_expiry_date,
+      'Warranty Expiry Date'
+    );
+
+    if (manufacturedDate && expiryDate && expiryDate < manufacturedDate) {
+      const err = new Error('Expiry Date cannot be earlier than Manufactured Date.');
       err.statusCode = 400;
       throw err;
     }
@@ -1465,39 +1675,77 @@ class InventoryCatalogModel {
     );
 
     const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
+    const standardPurchasePrice = Math.max(0, parseFloat(payload.standard_purchase_price) || 0);
+    const studentSellingPrice = Math.max(0, parseFloat(payload.student_selling_price) || 0);
+    const minReorderLevel = Math.max(0, parseFloat(payload.min_reorder_level) || 0);
 
-    const [res] = await pool.query(
-      `INSERT INTO inv_items (
-        school_id, branch_id, category_id, base_unit_id, purchase_unit_id, uom_conversion_factor,
-        sku_code, item_name, description, item_type_id, item_type, is_serialized, is_batch_tracked,
-        standard_purchase_price, student_selling_price,
-        min_reorder_level, image_path, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [res] = await conn.query(
+        `INSERT INTO inv_items (
+          school_id, branch_id, category_id, base_unit_id, purchase_unit_id, uom_conversion_factor,
+          sku_code, item_name, description, item_type_id, item_type, is_serialized, is_batch_tracked,
+          standard_purchase_price, student_selling_price,
+          min_reorder_level, warranty_expiry_date, image_path, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          schoolId,
+          resolvedBranchId,
+          categoryId,
+          baseUnitId,
+          purchaseUnitId,
+          uomFactor,
+          skuCode,
+          itemName,
+          payload.description || null,
+          validatedItemType.id,
+          validatedItemType.type_code,
+          isSerialized,
+          isBatchTracked,
+          standardPurchasePrice,
+          studentSellingPrice,
+          minReorderLevel,
+          warrantyExpiryDate,
+          payload.image_path ? String(payload.image_path).trim() : null,
+          safeStatus,
+        ]
+      );
+      const itemId = res.insertId;
+
+      const stockResult = await InventoryCatalogModel.postInitialItemStock(conn, {
         schoolId,
-        resolvedBranchId,
-        categoryId,
-        baseUnitId,
-        purchaseUnitId,
-        uomFactor,
+        branchId: resolvedBranchId,
+        storeId,
+        itemId,
         skuCode,
-        itemName,
-        payload.description || null,
-        validatedItemType.id,
-        validatedItemType.type_code,
         isSerialized,
         isBatchTracked,
-        Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
-        Math.max(0, parseFloat(payload.student_selling_price) || 0),
-        Math.max(0, parseFloat(payload.min_reorder_level) || 0),
-        payload.image_path ? String(payload.image_path).trim() : null,
-        safeStatus,
-      ]
-    );
-    return res.insertId;
+        quantity: rawQty,
+        unitCost: standardPurchasePrice,
+        manufacturedDate,
+        expiryDate,
+        warrantyExpiryDate,
+        actorUserId,
+        remarks: payload.remarks || 'Initial stock recorded on catalog item creation',
+      });
+
+      await conn.commit();
+      return {
+        id: itemId,
+        batch_no: stockResult.batch_no,
+        asset_tags_count: stockResult.asset_tags.length,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
-  static async updateItem(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false) {
+  static async updateItem(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false, actorUserId = null) {
     const itemName = String(payload.item_name || '').trim();
     const skuCode = String(payload.sku_code || '').trim().toUpperCase();
     const categoryId = Number(payload.category_id);
@@ -1525,10 +1773,56 @@ class InventoryCatalogModel {
     const existing = existingRows[0];
     const resolvedBranchId = DataScope.parseBranchId(existing.branch_id) || DataScope.parseBranchId(scopedBranchId);
 
-    const isSerialized = Number(payload.is_serialized) ? 1 : 0;
-    const isBatchTracked = Number(payload.is_batch_tracked) ? 1 : 0;
-    if (isSerialized && isBatchTracked) {
+    const explicitSerialized = Number(payload.is_serialized) === 1 ? 1 : 0;
+    const isBatchTracked = Number(payload.is_batch_tracked) === 1 ? 1 : 0;
+    if (explicitSerialized && isBatchTracked) {
       const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const isSerialized = isBatchTracked ? 0 : 1;
+
+    const warrantyExpiryDate = InventoryCatalogModel.normalizeDateField(
+      payload.warranty_expiry_date,
+      'Warranty Expiry Date'
+    );
+
+    const hasOptionalStore = payload.store_id !== undefined && payload.store_id !== null && String(payload.store_id).trim() !== '';
+    const hasOptionalQty = payload.quantity !== undefined && payload.quantity !== null && String(payload.quantity).trim() !== '';
+    const addStoreId = hasOptionalStore ? Number(payload.store_id) : null;
+    const addQty = hasOptionalQty ? Number(payload.quantity) : null;
+
+    if ((hasOptionalStore && !hasOptionalQty) || (!hasOptionalStore && hasOptionalQty)) {
+      const err = new Error('Both Target Store and Quantity are required when adding additional stock.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (hasOptionalStore && hasOptionalQty) {
+      if (!Number.isInteger(addStoreId) || addStoreId <= 0) {
+        const err = new Error('A valid Target Store is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!Number.isFinite(addQty) || addQty <= 0) {
+        const err = new Error('A valid positive Quantity (>= 1) is required.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (isSerialized === 1 && !Number.isInteger(addQty)) {
+        const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    const manufacturedDate = isBatchTracked
+      ? InventoryCatalogModel.normalizeDateField(payload.manufactured_date, 'Manufactured Date')
+      : null;
+    const expiryDate = isBatchTracked
+      ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
+      : null;
+    if (manufacturedDate && expiryDate && expiryDate < manufacturedDate) {
+      const err = new Error('Expiry Date cannot be earlier than Manufactured Date.');
       err.statusCode = 400;
       throw err;
     }
@@ -1570,42 +1864,79 @@ class InventoryCatalogModel {
     );
 
     const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
+    const standardPurchasePrice = Math.max(0, parseFloat(payload.standard_purchase_price) || 0);
+    const studentSellingPrice = Math.max(0, parseFloat(payload.student_selling_price) || 0);
+    const minReorderLevel = Math.max(0, parseFloat(payload.min_reorder_level) || 0);
     const hasImageField = Object.prototype.hasOwnProperty.call(payload, 'image_path');
     const imageUpdateSql = hasImageField ? 'image_path = ?' : 'image_path = image_path';
     const imageParams = hasImageField
       ? [payload.image_path ? String(payload.image_path).trim() : null]
       : [];
 
-    const [res] = await pool.query(
-      `UPDATE inv_items
-       SET category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
-           sku_code = ?, item_name = ?, description = ?, item_type_id = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
-           standard_purchase_price = ?, student_selling_price = ?,
-           min_reorder_level = ?, ${imageUpdateSql}, status = ?
-       WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
-      [
-        categoryId,
-        baseUnitId,
-        purchaseUnitId,
-        uomFactor,
-        skuCode,
-        itemName,
-        payload.description || null,
-        validatedItemType.id,
-        validatedItemType.type_code,
-        isSerialized,
-        isBatchTracked,
-        Math.max(0, parseFloat(payload.standard_purchase_price) || 0),
-        Math.max(0, parseFloat(payload.student_selling_price) || 0),
-        Math.max(0, parseFloat(payload.min_reorder_level) || 0),
-        ...imageParams,
-        safeStatus,
-        id,
-        schoolId,
-        ...branchGuard.params,
-      ]
-    );
-    return res.affectedRows > 0;
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [res] = await conn.query(
+        `UPDATE inv_items
+         SET category_id = ?, base_unit_id = ?, purchase_unit_id = ?, uom_conversion_factor = ?,
+             sku_code = ?, item_name = ?, description = ?, item_type_id = ?, item_type = ?, is_serialized = ?, is_batch_tracked = ?,
+             standard_purchase_price = ?, student_selling_price = ?,
+             min_reorder_level = ?, warranty_expiry_date = ?, ${imageUpdateSql}, status = ?
+         WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+        [
+          categoryId,
+          baseUnitId,
+          purchaseUnitId,
+          uomFactor,
+          skuCode,
+          itemName,
+          payload.description || null,
+          validatedItemType.id,
+          validatedItemType.type_code,
+          isSerialized,
+          isBatchTracked,
+          standardPurchasePrice,
+          studentSellingPrice,
+          minReorderLevel,
+          warrantyExpiryDate,
+          ...imageParams,
+          safeStatus,
+          id,
+          schoolId,
+          ...branchGuard.params,
+        ]
+      );
+
+      let batchNo = null;
+      if (hasOptionalStore && hasOptionalQty) {
+        const stockResult = await InventoryCatalogModel.postInitialItemStock(conn, {
+          schoolId,
+          branchId: resolvedBranchId,
+          storeId: addStoreId,
+          itemId: Number(id),
+          skuCode,
+          isSerialized,
+          isBatchTracked,
+          quantity: addQty,
+          unitCost: standardPurchasePrice,
+          manufacturedDate,
+          expiryDate,
+          warrantyExpiryDate,
+          actorUserId,
+          remarks: payload.remarks || 'Stock added via catalog item update',
+        });
+        batchNo = stockResult.batch_no;
+      }
+
+      await conn.commit();
+      return { updated: res.affectedRows > 0, batch_no: batchNo };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async deleteItem(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {

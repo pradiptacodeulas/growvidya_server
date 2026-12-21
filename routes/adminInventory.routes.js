@@ -64,11 +64,9 @@ router.post('/kits', rbacMiddleware('inventory/kits', 'add'), AdminInventoryCont
 router.put('/kits/:id', rbacMiddleware('inventory/kits', 'edit'), AdminInventoryController.updateKitBundle);
 router.delete('/kits/:id', rbacMiddleware('inventory/kits', 'delete'), AdminInventoryController.deleteKitBundle);
 
-// 5. Stock Balances, Batches, Serialized Assets & Opening Stock
-router.get('/stock', rbacMiddleware(['inventory/stock', 'inventory/issuance', 'inventory/transfers', 'inventory/audits'], 'view'), AdminInventoryController.getStockBalances);
-router.post('/stock/opening', rbacMiddleware('inventory/stock', 'add'), AdminInventoryController.postOpeningStock);
-router.get('/batches', rbacMiddleware(['inventory/stock', 'inventory/issuance'], 'view'), AdminInventoryController.getStockBatches);
-router.get('/serials', rbacMiddleware(['inventory/stock', 'inventory/issuance'], 'view'), AdminInventoryController.getAssetSerials);
+// 5. Batches & Serialized Assets
+router.get('/batches', rbacMiddleware(['inventory/stock', 'inventory/masters', 'inventory/issuance'], 'view'), AdminInventoryController.getStockBatches);
+router.get('/serials', rbacMiddleware(['inventory/stock', 'inventory/masters', 'inventory/issuance'], 'view'), AdminInventoryController.getAssetSerials);
 
 // 6. Procurement (Requisitions -> PO -> GRN)
 router.get('/requisitions', rbacMiddleware(['inventory/requisitions', 'inventory/purchaseOrders', 'inventory/issuance'], 'view'), AdminInventoryController.getRequisitions);

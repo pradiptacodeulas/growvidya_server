@@ -413,11 +413,16 @@ class AdminInventoryController {
     try {
       const scope = getScopedContext(req);
       const branchId = await requireBranchForWrite(scope, req.body?.branch_id);
-      const id = await InventoryCatalogModel.createItem(scope.schoolId, {
-        ...req.body,
-        branch_id: branchId,
-      });
-      return ApiResponse.success(res, 'Catalog item created successfully.', { id }, 201);
+      const actorUserId = getActorUserId(req);
+      const result = await InventoryCatalogModel.createItem(
+        scope.schoolId,
+        {
+          ...req.body,
+          branch_id: branchId,
+        },
+        actorUserId
+      );
+      return ApiResponse.success(res, 'Catalog item created successfully.', result, 201);
     } catch (err) {
       next(err);
     }
@@ -426,14 +431,16 @@ class AdminInventoryController {
   static async updateItem(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      await InventoryCatalogModel.updateItem(
+      const actorUserId = getActorUserId(req);
+      const result = await InventoryCatalogModel.updateItem(
         req.params.id,
         scope.schoolId,
         req.body,
         scope.branchId,
-        scope.isSuperAdmin
+        scope.isSuperAdmin,
+        actorUserId
       );
-      return ApiResponse.success(res, 'Catalog item updated successfully.');
+      return ApiResponse.success(res, 'Catalog item updated successfully.', result);
     } catch (err) {
       next(err);
     }
@@ -615,18 +622,8 @@ class AdminInventoryController {
   }
 
   // =========================================================
-  // 5. STOCK BALANCES, BATCHES, SERIALS & OPENING STOCK
+  // 5. BATCHES & SERIALIZED ASSETS
   // =========================================================
-  static async getStockBalances(req, res, next) {
-    try {
-      const scope = getScopedContext(req);
-      const list = await InventoryStockModel.getStockBalances(scope.schoolId, scope.branchId, req.query);
-      return ApiResponse.success(res, 'Live stock balances fetched successfully.', list);
-    } catch (err) {
-      next(err);
-    }
-  }
-
   static async getStockBatches(req, res, next) {
     try {
       const scope = getScopedContext(req);
@@ -642,22 +639,6 @@ class AdminInventoryController {
       const scope = getScopedContext(req);
       const list = await InventoryStockModel.getAssetSerials(scope.schoolId, scope.branchId, req.query);
       return ApiResponse.success(res, 'Serialized assets fetched successfully.', list);
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async postOpeningStock(req, res, next) {
-    try {
-      const scope = getScopedContext(req);
-      const actorUserId = getActorUserId(req);
-      const result = await InventoryStockModel.postOpeningStock(
-        scope.schoolId,
-        actorUserId,
-        req.body,
-        scope.branchId
-      );
-      return ApiResponse.success(res, 'Opening stock posted successfully.', result, 201);
     } catch (err) {
       next(err);
     }

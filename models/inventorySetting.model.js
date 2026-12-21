@@ -161,6 +161,7 @@ class InventorySettingModel {
           standard_purchase_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
           student_selling_price DECIMAL(12,2) NOT NULL DEFAULT 0.00,
           min_reorder_level DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          warranty_expiry_date DATE DEFAULT NULL,
           image_path VARCHAR(255) DEFAULT NULL,
           status INT(11) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -837,6 +838,21 @@ class InventorySettingModel {
       );
       for (const col of deprecatedItemCols || []) {
         await conn.query(`ALTER TABLE inv_items DROP COLUMN \`${col.COLUMN_NAME}\``);
+      }
+
+      // Idempotent migration: ensure warranty_expiry_date exists on inv_items
+      const [warrantyColRows] = await conn.query(
+        `SELECT COLUMN_NAME
+         FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'inv_items'
+           AND COLUMN_NAME = 'warranty_expiry_date'
+         LIMIT 1`
+      );
+      if (!warrantyColRows || warrantyColRows.length === 0) {
+        await conn.query(
+          `ALTER TABLE inv_items ADD COLUMN warranty_expiry_date DATE DEFAULT NULL AFTER min_reorder_level`
+        );
       }
 
       // Ensure 1:1 inv_tenant_settings exists for every active school branch
