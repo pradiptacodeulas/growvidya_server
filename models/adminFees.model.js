@@ -2,6 +2,147 @@ const { pool } = require('../config/db.config');
 const DataScope = require('../utils/dataScope.util');
 
 class AdminFeesModel {
+  static _academicKitsTableReady = false;
+
+  static async ensureAcademicKitsTable(conn = pool) {
+    if (this._academicKitsTableReady) return;
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS fee_structure_academic_kits (
+        id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        school_id INT(11) NOT NULL,
+        branch_id INT(11) DEFAULT NULL,
+        fee_structure_id INT(11) NOT NULL,
+        kit_bundle_id INT(11) NOT NULL,
+        amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_fs_kit (fee_structure_id, kit_bundle_id),
+        KEY idx_fs_kit_school (school_id, fee_structure_id),
+        KEY idx_fs_kit_bundle (kit_bundle_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    this._academicKitsTableReady = true;
+  }
+
+  static async _fetchAcademicKitsForStructures(structureIds, schoolId, conn = pool) {
+    if (!Array.isArray(structureIds) || structureIds.length === 0) return {};
+    await this.ensureAcademicKitsTable(conn);
+
+    const [kitRows] = await conn.query(
+      `SELECT
+         fsak.id,
+         fsak.fee_structure_id,
+         fsak.kit_bundle_id,
+         fsak.amount,
+         kb.bundle_code,
+         kb.bundle_name,
+         kb.academic_year_id,
+         kb.class_id,
+         kb.applicable_gender_id,
+         kb.branch_id,
+         kb.description,
+         kb.status,
+         cm.class_name,
+         ay.academic_year,
+         gm.gender AS applicable_gender_name
+       FROM fee_structure_academic_kits fsak
+       INNER JOIN inv_kit_bundles kb
+         ON kb.id = fsak.kit_bundle_id
+        AND kb.school_id = fsak.school_id
+        AND kb.status != 4
+       LEFT JOIN class_master cm ON kb.class_id = cm.id
+       LEFT JOIN academic_year_master ay ON kb.academic_year_id = ay.id
+       LEFT JOIN gender_master gm ON kb.applicable_gender_id = gm.id
+       WHERE fsak.school_id = ? AND fsak.fee_structure_id IN (?)
+       ORDER BY fsak.id ASC`,
+      [schoolId, structureIds]
+    );
+
+    if (!kitRows || kitRows.length === 0) return {};
+
+    const bundleIds = [...new Set(kitRows.map((r) => Number(r.kit_bundle_id)).filter(Boolean))];
+    const [[items], [bundleClasses]] = await Promise.all([
+      conn.query(
+        `SELECT kbi.*, i.item_name, i.sku_code, i.standard_purchase_price, i.student_selling_price, u.unit_symbol
+         FROM inv_kit_bundle_items kbi
+         INNER JOIN inv_items i ON kbi.item_id = i.id
+         LEFT JOIN inv_units u ON i.base_unit_id = u.id
+         WHERE kbi.bundle_id IN (?)
+         ORDER BY kbi.id ASC`,
+        [bundleIds]
+      ),
+      conn.query(
+        `SELECT kbc.bundle_id, kbc.class_id, cm.class_name
+         FROM inv_kit_bundle_classes kbc
+         INNER JOIN class_master cm ON kbc.class_id = cm.id
+         WHERE kbc.bundle_id IN (?)
+         ORDER BY cm.id ASC`,
+        [bundleIds]
+      ),
+    ]);
+
+    const itemMap = {};
+    for (const it of items || []) {
+      if (!itemMap[it.bundle_id]) itemMap[it.bundle_id] = [];
+      itemMap[it.bundle_id].push(it);
+    }
+
+    const classMap = {};
+    for (const bc of bundleClasses || []) {
+      if (!classMap[bc.bundle_id]) classMap[bc.bundle_id] = [];
+      classMap[bc.bundle_id].push({
+        id: Number(bc.class_id),
+        class_name: bc.class_name,
+      });
+    }
+
+    const resultMap = {};
+    for (const row of kitRows) {
+      const bId = Number(row.kit_bundle_id);
+      const bItems = itemMap[bId] || [];
+      const mappedClasses =
+        classMap[bId] || (row.class_id ? [{ id: Number(row.class_id), class_name: row.class_name || '' }] : []);
+      const computedAllocatedTotal = Number(
+        bItems
+          .reduce(
+            (sum, it) => sum + (parseFloat(it.quantity) || 0) * (parseFloat(it.unit_price_allocated) || 0),
+            0
+          )
+          .toFixed(2)
+      );
+      const effectiveAmount =
+        bItems.length > 0 ? computedAllocatedTotal : Number((parseFloat(row.amount) || 0).toFixed(2));
+
+      const formatted = {
+        id: bId,
+        mapping_id: Number(row.id),
+        fee_structure_id: Number(row.fee_structure_id),
+        kit_bundle_id: bId,
+        kit_id: bId,
+        bundle_code: row.bundle_code,
+        bundle_name: row.bundle_name,
+        academic_year_id: row.academic_year_id ? Number(row.academic_year_id) : null,
+        academic_year: row.academic_year || null,
+        class_id: row.class_id ? Number(row.class_id) : null,
+        class_name: row.class_name || null,
+        applicable_gender_id: row.applicable_gender_id ? Number(row.applicable_gender_id) : null,
+        applicable_gender_name: row.applicable_gender_name || null,
+        branch_id: row.branch_id ? Number(row.branch_id) : null,
+        description: row.description || '',
+        status: Number(row.status),
+        items: bItems,
+        classes: mappedClasses,
+        class_ids: mappedClasses.map((c) => c.id),
+        class_names: mappedClasses.map((c) => c.class_name).filter(Boolean),
+        allocated_total: effectiveAmount,
+        amount: effectiveAmount,
+      };
+
+      if (!resultMap[row.fee_structure_id]) resultMap[row.fee_structure_id] = [];
+      resultMap[row.fee_structure_id].push(formatted);
+    }
+
+    return resultMap;
+  }
   static isPartialPaymentAllowed(val) {
     return Number(val) === 1 ? 1 : 0;
   }
@@ -224,22 +365,25 @@ class AdminFeesModel {
       classMap[c.id] = c.class_name;
     });
 
-    // Fetch structure components
+    // Fetch structure components & academic kits
     if (structures.length > 0) {
       const structIds = structures.map((s) => s.id);
-      const [compRows] = await pool.query(
-        `SELECT 
-           fsc.id,
-           fsc.fee_structure_id,
-           fsc.fee_component_id,
-           fsc.amount,
-           fc.name AS component_name,
-           fc.code AS component_code
-         FROM fee_structure_components fsc
-         LEFT JOIN fee_components fc ON fc.id = fsc.fee_component_id
-         WHERE fsc.fee_structure_id IN (?)`,
-        [structIds]
-      );
+      const [[compRows], kitsMap] = await Promise.all([
+        pool.query(
+          `SELECT 
+             fsc.id,
+             fsc.fee_structure_id,
+             fsc.fee_component_id,
+             fsc.amount,
+             fc.name AS component_name,
+             fc.code AS component_code
+           FROM fee_structure_components fsc
+           LEFT JOIN fee_components fc ON fc.id = fsc.fee_component_id
+           WHERE fsc.fee_structure_id IN (?)`,
+          [structIds]
+        ),
+        this._fetchAcademicKitsForStructures(structIds, schoolId),
+      ]);
 
       const compMap = {};
       compRows.forEach((c) => {
@@ -251,7 +395,15 @@ class AdminFeesModel {
 
       structures.forEach((s) => {
         s.components = compMap[s.id] || [];
-        s.total_amount = s.components.reduce((sum, c) => sum + (parseFloat(c.amount) || 0), 0);
+        s.academic_kits = kitsMap[s.id] || [];
+        const componentsTotal = s.components.reduce((sum, c) => sum + (parseFloat(c.amount) || 0), 0);
+        const academicKitsTotal = s.academic_kits.reduce(
+          (sum, k) => sum + (parseFloat(k.allocated_total ?? k.amount) || 0),
+          0
+        );
+        s.components_total = Number(componentsTotal.toFixed(2));
+        s.academic_kits_total = Number(academicKitsTotal.toFixed(2));
+        s.total_amount = Number((componentsTotal + academicKitsTotal).toFixed(2));
 
         // Map class names from comma-separated string
         if (s.class_id) {
@@ -293,23 +445,34 @@ class AdminFeesModel {
 
     const structure = rows[0];
 
-    // Get components
-    const [components] = await pool.query(
-      `SELECT 
-         fsc.id,
-         fsc.fee_structure_id,
-         fsc.fee_component_id,
-         fsc.amount,
-         fc.name AS component_name,
-         fc.code AS component_code
-       FROM fee_structure_components fsc
-       LEFT JOIN fee_components fc ON fc.id = fsc.fee_component_id
-       WHERE fsc.fee_structure_id = ?`,
-      [structure.id]
-    );
+    // Get components & academic kits
+    const [[components], kitsMap] = await Promise.all([
+      pool.query(
+        `SELECT 
+           fsc.id,
+           fsc.fee_structure_id,
+           fsc.fee_component_id,
+           fsc.amount,
+           fc.name AS component_name,
+           fc.code AS component_code
+         FROM fee_structure_components fsc
+         LEFT JOIN fee_components fc ON fc.id = fsc.fee_component_id
+         WHERE fsc.fee_structure_id = ?`,
+        [structure.id]
+      ),
+      this._fetchAcademicKitsForStructures([structure.id], schoolId),
+    ]);
 
     structure.components = components;
-    structure.total_amount = components.reduce((sum, c) => sum + (parseFloat(c.amount) || 0), 0);
+    structure.academic_kits = kitsMap[structure.id] || [];
+    const componentsTotal = components.reduce((sum, c) => sum + (parseFloat(c.amount) || 0), 0);
+    const academicKitsTotal = structure.academic_kits.reduce(
+      (sum, k) => sum + (parseFloat(k.allocated_total ?? k.amount) || 0),
+      0
+    );
+    structure.components_total = Number(componentsTotal.toFixed(2));
+    structure.academic_kits_total = Number(academicKitsTotal.toFixed(2));
+    structure.total_amount = Number((componentsTotal + academicKitsTotal).toFixed(2));
 
     const classIds = structure.class_id
       ? String(structure.class_id).split(',').map((cid) => cid.trim()).filter(Boolean)
@@ -356,8 +519,10 @@ class AdminFeesModel {
     description,
     status,
     components,
+    academicKits = [],
     autoAllocate = true,
   }) {
+    await this.ensureAcademicKitsTable();
     const connection = await pool.getConnection();
     try {
       await connection.beginTransaction();
@@ -465,8 +630,12 @@ class AdminFeesModel {
         }
         await connection.query(invUpdateSql, invUpdateParams);
 
-        // Delete existing components to re-insert (only after ownership verified)
+        // Delete existing components & academic kits to re-insert (only after ownership verified)
         await connection.query(`DELETE FROM fee_structure_components WHERE fee_structure_id = ?`, [id]);
+        await connection.query(
+          `DELETE FROM fee_structure_academic_kits WHERE fee_structure_id = ? AND school_id = ?`,
+          [id, schoolId]
+        );
       } else {
         // Insert
         const insertQuery = `
@@ -509,6 +678,58 @@ class AdminFeesModel {
                VALUES (?, ?, ?, ?, NOW())`,
               [resolvedStructureBranchId, structureId, compId, amount]
             );
+          }
+        }
+      }
+
+      // Insert selected Academic Kits (validated against school/branch inventory kit bundles)
+      if (Array.isArray(academicKits) && academicKits.length > 0) {
+        const kitIdSet = new Set();
+        for (const k of academicKits) {
+          const rawKitId =
+            typeof k === 'object' && k !== null
+              ? k.kit_bundle_id ?? k.kit_id ?? k.bundle_id ?? k.id
+              : k;
+          const parsedKitId = Number(rawKitId);
+          if (Number.isInteger(parsedKitId) && parsedKitId > 0) {
+            kitIdSet.add(parsedKitId);
+          }
+        }
+        const uniqueKitIds = Array.from(kitIdSet);
+        if (uniqueKitIds.length > 0) {
+          let kitCheckSql = `SELECT id FROM inv_kit_bundles WHERE id IN (?) AND school_id = ? AND status != 4`;
+          const kitCheckParams = [uniqueKitIds, schoolId];
+          if (resolvedStructureBranchId) {
+            kitCheckSql += ` AND (branch_id = ? OR branch_id IS NULL)`;
+            kitCheckParams.push(resolvedStructureBranchId);
+          }
+          const [validBundles] = await connection.query(kitCheckSql, kitCheckParams);
+          const validBundleIds = validBundles.map((b) => Number(b.id));
+
+          if (validBundleIds.length > 0) {
+            const [kitItemTotals] = await connection.query(
+              `SELECT bundle_id, COALESCE(SUM(quantity * unit_price_allocated), 0) AS total_amount
+               FROM inv_kit_bundle_items
+               WHERE bundle_id IN (?)
+               GROUP BY bundle_id`,
+              [validBundleIds]
+            );
+            const totalByBundleId = new Map(
+              (kitItemTotals || []).map((r) => [
+                Number(r.bundle_id),
+                Number((parseFloat(r.total_amount) || 0).toFixed(2)),
+              ])
+            );
+
+            for (const kitBundleId of validBundleIds) {
+              const kitAmount = totalByBundleId.get(kitBundleId) || 0;
+              await connection.query(
+                `INSERT INTO fee_structure_academic_kits (
+                  school_id, branch_id, fee_structure_id, kit_bundle_id, amount
+                ) VALUES (?, ?, ?, ?, ?)`,
+                [schoolId, resolvedStructureBranchId || null, structureId, kitBundleId, kitAmount]
+              );
+            }
           }
         }
       }

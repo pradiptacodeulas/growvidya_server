@@ -239,6 +239,8 @@ class AdminFeesController {
         description,
         status,
         components,
+        academic_kits,
+        academicKits,
         auto_allocate,
         autoAllocate,
       } = req.body;
@@ -302,6 +304,7 @@ class AdminFeesController {
         description,
         status,
         components,
+        academicKits: academic_kits !== undefined ? academic_kits : (academicKits !== undefined ? academicKits : []),
         autoAllocate: shouldAutoAllocate,
       });
 
