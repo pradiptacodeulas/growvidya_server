@@ -6,6 +6,40 @@ const DataScope = require('../utils/dataScope.util');
 
 class StaffModel {
   /**
+   * Synchronize branch_id across all branch-scoped staff child tables using the provided executor (pool or transaction conn).
+   */
+  static async syncStaffBranchRecords(executor, schoolId, userId, targetBranchId) {
+    const db = executor || pool;
+    const parsedSchoolId = Number(schoolId);
+    const parsedUserId = Number(userId);
+    const parsedBranchId = DataScope.parseBranchId(targetBranchId);
+    if (!parsedSchoolId || !parsedUserId || !parsedBranchId) {
+      return;
+    }
+
+    await db.query(
+      `UPDATE user_document SET branch_id = ? WHERE user_id = ? AND school_id = ? AND status != 4`,
+      [parsedBranchId, parsedUserId, parsedSchoolId]
+    );
+    await db.query(
+      `UPDATE user_bank SET branch_id = ? WHERE user_id = ? AND school_id = ?`,
+      [parsedBranchId, parsedUserId, parsedSchoolId]
+    );
+    await db.query(
+      `UPDATE beneficiary_master SET branch_id = ? WHERE school_id = ? AND user_type = 1 AND employee_id = ?`,
+      [parsedBranchId, parsedSchoolId, parsedUserId]
+    );
+    await db.query(
+      `UPDATE user_transport SET branch_id = ? WHERE user_id = ? AND school_id = ?`,
+      [parsedBranchId, parsedUserId, parsedSchoolId]
+    );
+    await db.query(
+      `UPDATE user_hostel SET branch_id = ? WHERE user_id = ? AND school_id = ?`,
+      [parsedBranchId, parsedUserId, parsedSchoolId]
+    );
+  }
+
+  /**
    * Validate gender against gender_master so invalid/missing values return clean 400 errors.
    */
   static async resolveValidGender(genderInput, { required = false } = {}) {
@@ -617,24 +651,20 @@ class StaffModel {
       await hardDeleteFile(existing.picture, { schoolId, branchId: oldBranchForDelete });
     }
 
-    // If Super Admin reassigned the staff member to a different branch, keep existing child records in sync
+    // If Super Admin reassigned the staff member to a different branch, clear any ghost head_user_id on the previous branch and sync child records
     if (targetBranchId && oldBranchForDelete && Number(targetBranchId) !== Number(oldBranchForDelete)) {
-      try {
-        await pool.query(
-          `UPDATE user_document SET branch_id = ? WHERE user_id = ? AND school_id = ? AND status != 4`,
-          [targetBranchId, id, schoolId]
-        );
-        await pool.query(
-          `UPDATE user_bank SET branch_id = ? WHERE user_id = ? AND school_id = ?`,
-          [targetBranchId, id, schoolId]
-        );
-        await pool.query(
-          `UPDATE beneficiary_master SET branch_id = ? WHERE school_id = ? AND user_type = 1 AND employee_id = ?`,
-          [targetBranchId, schoolId, id]
-        );
-      } catch (err) {
-        console.error('Error syncing reassigned staff child records branch_id:', err);
-      }
+      const existingFullName = `${existing.first_name || ''} ${existing.last_name || ''}`.trim();
+      await pool.query(
+        `UPDATE branch_master
+         SET head_user_id = NULL,
+             principal_name = CASE
+               WHEN ? != '' AND LOWER(TRIM(IFNULL(principal_name, ''))) = LOWER(TRIM(?)) THEN NULL
+               ELSE principal_name
+             END
+         WHERE id = ? AND school_id = ? AND head_user_id = ?`,
+        [existingFullName, existingFullName, oldBranchForDelete, schoolId, id]
+      );
+      await StaffModel.syncStaffBranchRecords(pool, schoolId, id, targetBranchId);
     }
 
     // 1. Bank & Beneficiary Master (user_type = 1)
@@ -859,6 +889,14 @@ class StaffModel {
     if (!result || result.affectedRows === 0) {
       return false;
     }
+
+    // Clear branch leadership if the deleted user was assigned as head_user_id on any branch in this school
+    await pool.query(
+      `UPDATE branch_master
+       SET head_user_id = NULL, principal_name = NULL
+       WHERE school_id = ? AND head_user_id = ?`,
+      [schoolId, id]
+    );
 
     // Also soft-delete user documents
     try {

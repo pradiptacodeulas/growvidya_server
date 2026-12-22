@@ -1414,7 +1414,358 @@ class InventoryCatalogModel {
 
     sql += ` LIMIT 1`;
     const [rows] = await pool.query(sql, params);
-    return rows[0] || null;
+    const item = rows[0] || null;
+    if (!item) return null;
+
+    const lifecycle = await InventoryCatalogModel.getItemLifecycleState(pool, schoolId, item.id);
+    return {
+      ...item,
+      tracking_locked: lifecycle.tracking_locked,
+      tracking_lock_reason: lifecycle.tracking_lock_reason,
+      is_untouched_mistake: lifecycle.is_untouched_mistake,
+      can_delete: lifecycle.can_delete,
+      delete_mode: lifecycle.delete_mode,
+      delete_block_reason: lifecycle.delete_block_reason,
+    };
+  }
+
+  static formatTrackingMethodLabel(isSerialized, isBatchTracked) {
+    if (Number(isSerialized) === 1) return 'Serialized Fixed Asset';
+    if (Number(isBatchTracked) === 1) return 'Batch / Expiry Tracked';
+    return 'Standard (Untracked)';
+  }
+
+  static buildArchivedSkuCode(skuCode, itemId) {
+    const suffix = `__DEL_${Number(itemId)}`;
+    const maxBaseLen = Math.max(1, 80 - suffix.length);
+    const cleanBase = String(skuCode || 'ITEM').trim().toUpperCase().slice(0, maxBaseLen);
+    return `${cleanBase}${suffix}`;
+  }
+
+  /**
+   * Centralized, reusable lifecycle evaluator for Catalog Items.
+   * Determines:
+   *  - tracking_locked & tracking_lock_reason (strict immutability once any stock/serial/batch/ledger/doc exists)
+   *  - is_untouched_mistake (eligible for clean hard delete)
+   *  - delete_mode ('HARD_DELETE_UNTOUCHED' | 'SOFT_DELETE' | 'BLOCKED') & delete_block_reason
+   */
+  static async getItemLifecycleState(connOrPool, schoolId, itemId, { lockStockRows = false } = {}) {
+    const db = connOrPool || pool;
+    const parsedSchoolId = Number(schoolId);
+    const parsedItemId = Number(itemId);
+
+    if (lockStockRows) {
+      await db.query(
+        `SELECT id FROM inv_stock_balances WHERE school_id = ? AND item_id = ? FOR UPDATE`,
+        [parsedSchoolId, parsedItemId]
+      );
+      await db.query(
+        `SELECT id FROM inv_asset_serials WHERE school_id = ? AND item_id = ? FOR UPDATE`,
+        [parsedSchoolId, parsedItemId]
+      );
+      await db.query(
+        `SELECT id FROM inv_stock_batches WHERE school_id = ? AND item_id = ? FOR UPDATE`,
+        [parsedSchoolId, parsedItemId]
+      );
+    }
+
+    const [
+      [balanceRows],
+      [serialRows],
+      [custodyRows],
+      [batchRows],
+      [ledgerRows],
+      [reqRows],
+      [poRows],
+      [grnRows],
+      [issueRows],
+      [returnRows],
+      [transferRows],
+      [auditRows],
+      [kitRows],
+      [rateCardRows],
+    ] = await Promise.all([
+      db.query(
+        `SELECT COUNT(*) AS total_rows,
+                COALESCE(SUM(on_hand_qty), 0) AS on_hand_qty,
+                COALESCE(SUM(reserved_qty), 0) AS reserved_qty,
+                COALESCE(SUM(in_transit_qty), 0) AS in_transit_qty
+         FROM inv_stock_balances
+         WHERE school_id = ? AND item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS all_rows_count,
+                SUM(CASE WHEN status != 4 THEN 1 ELSE 0 END) AS total_count,
+                SUM(CASE WHEN status = 4 THEN 1 ELSE 0 END) AS deleted_count,
+                SUM(CASE WHEN status != 4 AND lifecycle_state = 'IN_STORE' THEN 1 ELSE 0 END) AS in_store_count,
+                SUM(CASE WHEN status != 4 AND lifecycle_state IN ('IN_STORE', 'ISSUED', 'IN_TRANSIT', 'UNDER_MAINTENANCE') THEN 1 ELSE 0 END) AS active_count,
+                SUM(CASE WHEN status != 4 AND (lifecycle_state != 'IN_STORE' OR grn_item_id IS NOT NULL) THEN 1 ELSE 0 END) AS used_or_modified_count
+         FROM inv_asset_serials
+         WHERE school_id = ? AND item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS active_custody_count
+         FROM inv_asset_custody ac
+         INNER JOIN inv_asset_serials a ON ac.asset_serial_id = a.id
+         WHERE ac.school_id = ? AND a.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS all_rows_count,
+                SUM(CASE WHEN status != 4 THEN 1 ELSE 0 END) AS total_count,
+                SUM(CASE WHEN status = 4 THEN 1 ELSE 0 END) AS deleted_count,
+                SUM(CASE WHEN status != 4 AND remaining_qty > 0 THEN 1 ELSE 0 END) AS active_qty_count,
+                SUM(CASE WHEN status != 4 AND ABS(remaining_qty - initial_qty) > 0.00001 THEN 1 ELSE 0 END) AS modified_count,
+                COALESCE(SUM(CASE WHEN status != 4 THEN initial_qty ELSE 0 END), 0) AS initial_qty_sum
+         FROM inv_stock_batches
+         WHERE school_id = ? AND item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN NOT (txn_type = 'OPENING_STOCK' AND ref_table = 'inv_items' AND ref_id = ?) THEN 1 ELSE 0 END) AS non_initial_count
+         FROM inv_stock_ledger
+         WHERE school_id = ? AND item_id = ?`,
+        [parsedItemId, parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN r.status != 4 AND r.req_status IN ('DRAFT', 'PENDING', 'APPROVED', 'PARTIALLY_FULFILLED') THEN 1 ELSE 0 END) AS open_count
+         FROM inv_requisition_items ri
+         INNER JOIN inv_requisitions r ON ri.requisition_id = r.id
+         WHERE ri.school_id = ? AND ri.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN po.status != 4 AND po.po_status IN ('DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'SENT_TO_VENDOR', 'PARTIALLY_RECEIVED') THEN 1 ELSE 0 END) AS open_count
+         FROM inv_po_items poi
+         INNER JOIN inv_purchase_orders po ON poi.po_id = po.id
+         WHERE poi.school_id = ? AND poi.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN g.status != 4 AND g.grn_status = 'DRAFT' THEN 1 ELSE 0 END) AS open_count
+         FROM inv_grn_items gi
+         INNER JOIN inv_grn g ON gi.grn_id = g.id
+         WHERE gi.school_id = ? AND gi.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN iss.status != 4 AND iss.issue_status != 'CANCELLED' AND ii.is_returnable = 1 AND (ii.issued_qty - ii.returned_qty - ii.written_off_qty) > 0.0001 THEN 1 ELSE 0 END) AS unreturned_count
+         FROM inv_issue_items ii
+         INNER JOIN inv_issues iss ON ii.issue_id = iss.id
+         WHERE ii.school_id = ? AND ii.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count
+         FROM inv_returns r
+         INNER JOIN inv_issue_items ii ON r.issue_item_id = ii.id
+         WHERE r.school_id = ? AND ii.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN t.status != 4 AND t.transfer_status IN ('REQUESTED', 'APPROVED', 'IN_TRANSIT') THEN 1 ELSE 0 END) AS open_count
+         FROM inv_transfer_items ti
+         INNER JOIN inv_transfers t ON ti.transfer_id = t.id
+         WHERE ti.school_id = ? AND ti.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN a.status != 4 AND a.audit_status IN ('COUNTING', 'PENDING_APPROVAL') THEN 1 ELSE 0 END) AS open_count
+         FROM inv_stock_audit_items ai
+         INNER JOIN inv_stock_audits a ON ai.audit_id = a.id
+         WHERE ai.school_id = ? AND ai.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN kb.status != 4 THEN 1 ELSE 0 END) AS active_count
+         FROM inv_kit_bundle_items kbi
+         INNER JOIN inv_kit_bundles kb ON kbi.bundle_id = kb.id
+         WHERE kbi.school_id = ? AND kbi.item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+      db.query(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN status != 4 THEN 1 ELSE 0 END) AS active_count
+         FROM inv_item_suppliers
+         WHERE school_id = ? AND item_id = ?`,
+        [parsedSchoolId, parsedItemId]
+      ),
+    ]);
+
+    const onHandQty = Number(parseFloat(balanceRows[0]?.on_hand_qty || 0).toFixed(4));
+    const reservedQty = Number(parseFloat(balanceRows[0]?.reserved_qty || 0).toFixed(4));
+    const inTransitQty = Number(parseFloat(balanceRows[0]?.in_transit_qty || 0).toFixed(4));
+
+    const serialsAllRows = Number(serialRows[0]?.all_rows_count || 0);
+    const serialsTotal = Number(serialRows[0]?.total_count || 0);
+    const serialsDeleted = Number(serialRows[0]?.deleted_count || 0);
+    const serialsInStore = Number(serialRows[0]?.in_store_count || 0);
+    const serialsActive = Number(serialRows[0]?.active_count || 0);
+    const serialsUsedOrModified = Number(serialRows[0]?.used_or_modified_count || 0);
+
+    const activeCustodyCount = Number(custodyRows[0]?.active_custody_count || 0);
+
+    const batchesAllRows = Number(batchRows[0]?.all_rows_count || 0);
+    const batchesTotal = Number(batchRows[0]?.total_count || 0);
+    const batchesDeleted = Number(batchRows[0]?.deleted_count || 0);
+    const batchesActiveQty = Number(batchRows[0]?.active_qty_count || 0);
+    const batchesModified = Number(batchRows[0]?.modified_count || 0);
+    const batchesInitialQtySum = Number(parseFloat(batchRows[0]?.initial_qty_sum || 0).toFixed(4));
+
+    const ledgerTotal = Number(ledgerRows[0]?.total_count || 0);
+    const ledgerNonInitial = Number(ledgerRows[0]?.non_initial_count || 0);
+
+    const reqTotal = Number(reqRows[0]?.total_count || 0);
+    const reqOpen = Number(reqRows[0]?.open_count || 0);
+    const poTotal = Number(poRows[0]?.total_count || 0);
+    const poOpen = Number(poRows[0]?.open_count || 0);
+    const grnTotal = Number(grnRows[0]?.total_count || 0);
+    const grnOpen = Number(grnRows[0]?.open_count || 0);
+    const issueTotal = Number(issueRows[0]?.total_count || 0);
+    const unreturnedIssues = Number(issueRows[0]?.unreturned_count || 0);
+    const returnTotal = Number(returnRows[0]?.total_count || 0);
+    const transferTotal = Number(transferRows[0]?.total_count || 0);
+    const transferOpen = Number(transferRows[0]?.open_count || 0);
+    const auditTotal = Number(auditRows[0]?.total_count || 0);
+    const auditOpen = Number(auditRows[0]?.open_count || 0);
+    const kitTotal = Number(kitRows[0]?.total_count || 0);
+    const kitActive = Number(kitRows[0]?.active_count || 0);
+    const rateCardTotal = Number(rateCardRows[0]?.total_count || 0);
+    const rateCardActive = Number(rateCardRows[0]?.active_count || 0);
+
+    // 1. Strict Tracking Immutability Check
+    const trackingLockReasons = [];
+    if (onHandQty > 0) trackingLockReasons.push(`on-hand stock (${onHandQty})`);
+    if (reservedQty > 0) trackingLockReasons.push(`reserved stock (${reservedQty})`);
+    if (inTransitQty > 0) trackingLockReasons.push(`in-transit stock (${inTransitQty})`);
+    if (serialsAllRows > 0) trackingLockReasons.push(`serialized asset records (${serialsAllRows})`);
+    if (batchesAllRows > 0) trackingLockReasons.push(`batch records (${batchesAllRows})`);
+    if (ledgerTotal > 0) trackingLockReasons.push(`stock ledger history (${ledgerTotal})`);
+    const operationalDocReasons = [];
+    if (reqTotal > 0) operationalDocReasons.push(`requisitions (${reqTotal})`);
+    if (poTotal > 0) operationalDocReasons.push(`purchase orders (${poTotal})`);
+    if (grnTotal > 0) operationalDocReasons.push(`GRNs (${grnTotal})`);
+    if (issueTotal > 0) operationalDocReasons.push(`issuances (${issueTotal})`);
+    if (returnTotal > 0) operationalDocReasons.push(`returns (${returnTotal})`);
+    if (transferTotal > 0) operationalDocReasons.push(`transfers (${transferTotal})`);
+    if (auditTotal > 0) operationalDocReasons.push(`stock audits (${auditTotal})`);
+    if (operationalDocReasons.length > 0) {
+      trackingLockReasons.push(`linked operational documents (${operationalDocReasons.join(', ')})`);
+    }
+
+    const trackingLocked = trackingLockReasons.length > 0;
+    const trackingLockReason = trackingLocked
+      ? `${trackingLockReasons.join(', ')} already exist for this item`
+      : null;
+
+    // 2. Clean Hard Delete Eligibility (Untouched Mistaken Item Only)
+    const hasConsistentOpeningSerials =
+      serialsTotal === 0 || Math.abs(onHandQty - serialsInStore) <= 0.0001;
+    const hasConsistentOpeningBatches =
+      batchesTotal === 0 || Math.abs(onHandQty - batchesInitialQtySum) <= 0.0001;
+
+    const isUntouchedMistake =
+      reqTotal === 0 &&
+      poTotal === 0 &&
+      grnTotal === 0 &&
+      issueTotal === 0 &&
+      returnTotal === 0 &&
+      transferTotal === 0 &&
+      auditTotal === 0 &&
+      kitTotal === 0 &&
+      rateCardTotal === 0 &&
+      ledgerNonInitial === 0 &&
+      ledgerTotal <= 1 &&
+      serialsUsedOrModified === 0 &&
+      serialsDeleted === 0 &&
+      batchesModified === 0 &&
+      batchesDeleted === 0 &&
+      reservedQty === 0 &&
+      inTransitQty === 0 &&
+      activeCustodyCount === 0 &&
+      unreturnedIssues === 0 &&
+      hasConsistentOpeningSerials &&
+      hasConsistentOpeningBatches;
+
+    // 3. Delete Mode & Blockers
+    let deleteMode = 'HARD_DELETE_UNTOUCHED';
+    let canDelete = true;
+    let deleteBlockReason = null;
+
+    if (!isUntouchedMistake) {
+      const blockers = [];
+      if (onHandQty > 0) blockers.push(`on-hand stock (${onHandQty})`);
+      if (reservedQty > 0) blockers.push(`reserved stock (${reservedQty})`);
+      if (inTransitQty > 0) blockers.push(`in-transit stock (${inTransitQty})`);
+      if (serialsActive > 0) blockers.push(`active serialized assets (${serialsActive})`);
+      if (activeCustodyCount > 0) blockers.push(`active asset custody (${activeCustodyCount})`);
+      if (batchesActiveQty > 0) blockers.push(`active batch lots with remaining stock (${batchesActiveQty})`);
+      if (unreturnedIssues > 0) blockers.push(`unreturned returnable issuances (${unreturnedIssues})`);
+      if (reqOpen > 0) blockers.push(`open requisitions (${reqOpen})`);
+      if (poOpen > 0) blockers.push(`open purchase orders (${poOpen})`);
+      if (grnOpen > 0) blockers.push(`draft GRNs (${grnOpen})`);
+      if (transferOpen > 0) blockers.push(`open transfers (${transferOpen})`);
+      if (auditOpen > 0) blockers.push(`unposted stock audits (${auditOpen})`);
+      if (kitActive > 0) blockers.push(`active academic kit bundle dependencies (${kitActive})`);
+      if (rateCardActive > 0) blockers.push(`active vendor rate card dependencies (${rateCardActive})`);
+
+      if (blockers.length > 0) {
+        deleteMode = 'BLOCKED';
+        canDelete = false;
+        deleteBlockReason = `Cannot delete this catalog item because it has ${blockers.join(', ')}. Please resolve these dependencies first, or set the item status to Inactive instead.`;
+      } else {
+        deleteMode = 'SOFT_DELETE';
+        canDelete = true;
+      }
+    }
+
+    return {
+      tracking_locked: trackingLocked,
+      tracking_lock_reason: trackingLockReason,
+      is_untouched_mistake: isUntouchedMistake,
+      can_delete: canDelete,
+      delete_mode: deleteMode,
+      delete_block_reason: deleteBlockReason,
+      counts: {
+        on_hand_qty: onHandQty,
+        reserved_qty: reservedQty,
+        in_transit_qty: inTransitQty,
+        serials_total: serialsTotal,
+        serials_active: serialsActive,
+        active_custody: activeCustodyCount,
+        batches_total: batchesTotal,
+        batches_active_qty: batchesActiveQty,
+        ledger_total: ledgerTotal,
+        ledger_non_initial: ledgerNonInitial,
+        requisitions_total: reqTotal,
+        requisitions_open: reqOpen,
+        pos_total: poTotal,
+        pos_open: poOpen,
+        grns_total: grnTotal,
+        grns_open: grnOpen,
+        issues_total: issueTotal,
+        unreturned_issues: unreturnedIssues,
+        returns_total: returnTotal,
+        transfers_total: transferTotal,
+        transfers_open: transferOpen,
+        audits_total: auditTotal,
+        audits_open: auditOpen,
+        kits_total: kitTotal,
+        kits_active: kitActive,
+        rate_cards_total: rateCardTotal,
+        rate_cards_active: rateCardActive,
+      },
+    };
   }
 
   static async generateUniqueBatchNo(conn, schoolId, skuCode) {
@@ -1592,10 +1943,6 @@ class InventoryCatalogModel {
     const skuCode = String(payload.sku_code || '').trim().toUpperCase();
     const categoryId = Number(payload.category_id);
     const baseUnitId = Number(payload.base_unit_id);
-    const storeId = Number(payload.store_id);
-    const rawQty = payload.quantity !== undefined && payload.quantity !== null && String(payload.quantity).trim() !== ''
-      ? Number(payload.quantity)
-      : NaN;
 
     if (!itemName || !skuCode || !categoryId || !baseUnitId) {
       const err = new Error('Item name, SKU code, category, and base UOM are required.');
@@ -1603,39 +1950,81 @@ class InventoryCatalogModel {
       throw err;
     }
 
-    if (!Number.isInteger(storeId) || storeId <= 0) {
-      const err = new Error('A valid Target Store is required.');
+    const hasStore =
+      payload.store_id !== undefined &&
+      payload.store_id !== null &&
+      String(payload.store_id).trim() !== '';
+    const hasQty =
+      payload.quantity !== undefined &&
+      payload.quantity !== null &&
+      String(payload.quantity).trim() !== '';
+    const hasInitialStock = hasStore && hasQty;
+
+    if (hasStore !== hasQty) {
+      const err = new Error('Both Target Store and Quantity are required when recording initial opening stock.');
       err.statusCode = 400;
       throw err;
     }
 
-    if (!Number.isFinite(rawQty) || rawQty <= 0) {
-      const err = new Error('A valid positive Quantity (>= 1) is required.');
-      err.statusCode = 400;
-      throw err;
-    }
+    const storeId = hasStore ? Number(payload.store_id) : null;
+    const rawQty = hasQty ? Number(payload.quantity) : null;
 
-    const explicitSerialized = Number(payload.is_serialized) === 1 ? 1 : 0;
-    const isBatchTracked = Number(payload.is_batch_tracked) === 1 ? 1 : 0;
+    const hasSerializedProp =
+      Object.prototype.hasOwnProperty.call(payload, 'is_serialized') &&
+      payload.is_serialized !== undefined &&
+      payload.is_serialized !== null &&
+      payload.is_serialized !== '';
+    const hasBatchProp =
+      Object.prototype.hasOwnProperty.call(payload, 'is_batch_tracked') &&
+      payload.is_batch_tracked !== undefined &&
+      payload.is_batch_tracked !== null &&
+      payload.is_batch_tracked !== '';
+
+    const explicitSerialized = hasSerializedProp && Number(payload.is_serialized) === 1 ? 1 : 0;
+    const isBatchTracked = hasBatchProp && Number(payload.is_batch_tracked) === 1 ? 1 : 0;
     if (explicitSerialized && isBatchTracked) {
       const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
       err.statusCode = 400;
       throw err;
     }
-    // Default Asset Type: Serialized Fixed Asset whenever Batch / Expiry Tracked is not selected
-    const isSerialized = isBatchTracked ? 0 : 1;
 
-    if (isSerialized === 1 && !Number.isInteger(rawQty)) {
-      const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
-      err.statusCode = 400;
-      throw err;
+    // Support all 3 modes:
+    // - Batch / Expiry Tracked: (0, 1)
+    // - Legacy Standard: (0, 0) when both flags are explicitly sent as 0
+    // - Serialized Fixed Asset: (1, 0) default when batch is not enabled
+    let isSerialized;
+    if (isBatchTracked === 1) {
+      isSerialized = 0;
+    } else if (hasSerializedProp && Number(payload.is_serialized) === 0 && hasBatchProp && Number(payload.is_batch_tracked) === 0) {
+      isSerialized = 0;
+    } else {
+      isSerialized = 1;
     }
 
-    const expiryDate = isBatchTracked
-      ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
-      : null;
-    if (isBatchTracked === 1 && !expiryDate) {
-      const err = new Error('Expiry Date is required when Batch / Expiry Tracked is enabled.');
+    if (hasInitialStock) {
+      if (!Number.isInteger(storeId) || storeId <= 0) {
+        const err = new Error('A valid Target Store is required when recording initial opening stock.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        const err = new Error('A valid positive Quantity (>= 1) is required when recording initial opening stock.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (isSerialized === 1 && !Number.isInteger(rawQty)) {
+        const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    const expiryDate =
+      isBatchTracked === 1 && hasInitialStock
+        ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
+        : null;
+    if (isBatchTracked === 1 && hasInitialStock && !expiryDate) {
+      const err = new Error('Expiry Date is required when recording opening stock for a Batch / Expiry Tracked item.');
       err.statusCode = 400;
       throw err;
     }
@@ -1713,27 +2102,34 @@ class InventoryCatalogModel {
       );
       const itemId = res.insertId;
 
-      const stockResult = await InventoryCatalogModel.postInitialItemStock(conn, {
-        schoolId,
-        branchId: resolvedBranchId,
-        storeId,
-        itemId,
-        skuCode,
-        isSerialized,
-        isBatchTracked,
-        quantity: rawQty,
-        unitCost: standardPurchasePrice,
-        expiryDate,
-        warrantyExpiryDate,
-        actorUserId,
-        remarks: payload.remarks || 'Initial stock recorded on catalog item creation',
-      });
+      let batchNo = null;
+      let assetTagsCount = 0;
+
+      if (hasInitialStock) {
+        const stockResult = await InventoryCatalogModel.postInitialItemStock(conn, {
+          schoolId,
+          branchId: resolvedBranchId,
+          storeId,
+          itemId,
+          skuCode,
+          isSerialized,
+          isBatchTracked,
+          quantity: rawQty,
+          unitCost: standardPurchasePrice,
+          expiryDate,
+          warrantyExpiryDate,
+          actorUserId,
+          remarks: payload.remarks || 'Initial stock recorded on catalog item creation',
+        });
+        batchNo = stockResult.batch_no;
+        assetTagsCount = stockResult.asset_tags.length;
+      }
 
       await conn.commit();
       return {
         id: itemId,
-        batch_no: stockResult.batch_no,
-        asset_tags_count: stockResult.asset_tags.length,
+        batch_no: batchNo,
+        asset_tags_count: assetTagsCount,
       };
     } catch (err) {
       await conn.rollback();
@@ -1744,6 +2140,13 @@ class InventoryCatalogModel {
   }
 
   static async updateItem(id, schoolId, payload, scopedBranchId = null, isSuperAdmin = false, actorUserId = null) {
+    const itemId = Number(id);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      const err = new Error('Invalid catalog item ID.');
+      err.statusCode = 400;
+      throw err;
+    }
+
     const itemName = String(payload.item_name || '').trim();
     const skuCode = String(payload.sku_code || '').trim().toUpperCase();
     const categoryId = Number(payload.category_id);
@@ -1757,28 +2160,6 @@ class InventoryCatalogModel {
 
     const safeStatus = InventoryCatalogModel.normalizeMasterStatus(payload.status);
     const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId);
-
-    const [existingRows] = await pool.query(
-      `SELECT id, branch_id, category_id, base_unit_id, purchase_unit_id, item_type_id
-       FROM inv_items WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
-      [id, schoolId, ...branchGuard.params]
-    );
-    if (existingRows.length === 0) {
-      const err = new Error('Catalog item not found or you do not have permission to modify it.');
-      err.statusCode = 404;
-      throw err;
-    }
-    const existing = existingRows[0];
-    const resolvedBranchId = DataScope.parseBranchId(existing.branch_id) || DataScope.parseBranchId(scopedBranchId);
-
-    const explicitSerialized = Number(payload.is_serialized) === 1 ? 1 : 0;
-    const isBatchTracked = Number(payload.is_batch_tracked) === 1 ? 1 : 0;
-    if (explicitSerialized && isBatchTracked) {
-      const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
-      err.statusCode = 400;
-      throw err;
-    }
-    const isSerialized = isBatchTracked ? 0 : 1;
 
     const warrantyExpiryDate = InventoryCatalogModel.normalizeDateField(
       payload.warranty_expiry_date,
@@ -1806,57 +2187,7 @@ class InventoryCatalogModel {
         err.statusCode = 400;
         throw err;
       }
-      if (isSerialized === 1 && !Number.isInteger(addQty)) {
-        const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
-        err.statusCode = 400;
-        throw err;
-      }
     }
-
-    const expiryDate = isBatchTracked
-      ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
-      : null;
-    if (isBatchTracked === 1 && hasOptionalStore && hasOptionalQty && !expiryDate) {
-      const err = new Error('Expiry Date is required when Batch / Expiry Tracked is enabled.');
-      err.statusCode = 400;
-      throw err;
-    }
-
-    const isDup = await DataScope.checkDuplicate({
-      table: 'inv_items',
-      schoolId,
-      branchId: resolvedBranchId,
-      field: 'sku_code',
-      value: skuCode,
-      excludeId: id,
-      allowLegacyNull: false,
-    });
-    if (isDup) {
-      const err = new Error(`SKU code "${skuCode}" already exists in this campus.`);
-      err.statusCode = 409;
-      throw err;
-    }
-
-    await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId, {
-      allowInactive: safeStatus === 2 && Number(existing.category_id) === categoryId,
-    });
-    await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, baseUnitId, 'Base UOM', {
-      allowInactive: safeStatus === 2 && Number(existing.base_unit_id) === baseUnitId,
-    });
-    const purchaseUnitId = payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId;
-    if (purchaseUnitId !== baseUnitId) {
-      await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, purchaseUnitId, 'Purchase UOM', {
-        allowInactive: safeStatus === 2 && Number(existing.purchase_unit_id) === purchaseUnitId,
-      });
-    }
-    const validatedItemType = await InventoryCatalogModel.validateItemTypeReference(
-      schoolId,
-      resolvedBranchId,
-      payload.item_type_id,
-      {
-        allowInactive: safeStatus === 2 && Number(existing.item_type_id) === Number(payload.item_type_id),
-      }
-    );
 
     const uomFactor = Math.max(0.0001, parseFloat(payload.uom_conversion_factor) || 1);
     const standardPurchasePrice = Math.max(0, parseFloat(payload.standard_purchase_price) || 0);
@@ -1871,6 +2202,151 @@ class InventoryCatalogModel {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+
+      // Lock the catalog item row inside the transaction to prevent concurrent race conditions
+      const [existingRows] = await conn.query(
+        `SELECT id, branch_id, category_id, base_unit_id, purchase_unit_id, item_type_id,
+                is_serialized, is_batch_tracked
+         FROM inv_items
+         WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}
+         LIMIT 1 FOR UPDATE`,
+        [itemId, schoolId, ...branchGuard.params]
+      );
+      if (existingRows.length === 0) {
+        const err = new Error('Catalog item not found or you do not have permission to modify it.');
+        err.statusCode = 404;
+        throw err;
+      }
+      const existing = existingRows[0];
+      const resolvedBranchId = DataScope.parseBranchId(existing.branch_id) || DataScope.parseBranchId(scopedBranchId);
+
+      const existingSerialized = Number(existing.is_serialized) === 1 ? 1 : 0;
+      const existingBatchTracked = Number(existing.is_batch_tracked) === 1 ? 1 : 0;
+
+      // Resolve requested tracking flags safely while preserving legacy (0, 0) items on unrelated edits
+      const hasSerializedProp =
+        Object.prototype.hasOwnProperty.call(payload, 'is_serialized') &&
+        payload.is_serialized !== undefined &&
+        payload.is_serialized !== null &&
+        payload.is_serialized !== '';
+      const hasBatchProp =
+        Object.prototype.hasOwnProperty.call(payload, 'is_batch_tracked') &&
+        payload.is_batch_tracked !== undefined &&
+        payload.is_batch_tracked !== null &&
+        payload.is_batch_tracked !== '';
+
+      let isSerialized = existingSerialized;
+      let isBatchTracked = existingBatchTracked;
+
+      if (hasSerializedProp || hasBatchProp) {
+        const reqSerialized = hasSerializedProp ? (Number(payload.is_serialized) === 1 ? 1 : 0) : null;
+        const reqBatch = hasBatchProp ? (Number(payload.is_batch_tracked) === 1 ? 1 : 0) : null;
+
+        if (reqSerialized === 1 && reqBatch === 1) {
+          const err = new Error('An item cannot be both serialized and batch-tracked at the same time.');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        if (hasSerializedProp && hasBatchProp) {
+          isSerialized = reqSerialized;
+          isBatchTracked = reqBatch;
+        } else if (hasBatchProp) {
+          isBatchTracked = reqBatch;
+          if (reqBatch === 1) {
+            isSerialized = 0;
+          } else if (existingSerialized === 0 && existingBatchTracked === 0) {
+            isSerialized = 0;
+          } else {
+            isSerialized = 1;
+          }
+        } else if (hasSerializedProp) {
+          isSerialized = reqSerialized;
+          if (reqSerialized === 1) {
+            isBatchTracked = 0;
+          } else if (existingSerialized === 0 && existingBatchTracked === 0) {
+            isBatchTracked = 0;
+          } else {
+            isBatchTracked = 1;
+          }
+        }
+      }
+
+      const trackingChanged =
+        isSerialized !== existingSerialized || isBatchTracked !== existingBatchTracked;
+
+      if (trackingChanged) {
+        const lifecycle = await InventoryCatalogModel.getItemLifecycleState(conn, schoolId, itemId, {
+          lockStockRows: true,
+        });
+        if (lifecycle.tracking_locked) {
+          const fromLabel = InventoryCatalogModel.formatTrackingMethodLabel(
+            existingSerialized,
+            existingBatchTracked
+          );
+          const toLabel = InventoryCatalogModel.formatTrackingMethodLabel(
+            isSerialized,
+            isBatchTracked
+          );
+          const err = new Error(
+            `Cannot change tracking method from "${fromLabel}" to "${toLabel}" because ${lifecycle.tracking_lock_reason}. To use a different tracking method, deactivate this item (set Status to Inactive) and create a new Catalog Item.`
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+
+      if (hasOptionalStore && hasOptionalQty && isSerialized === 1 && !Number.isInteger(addQty)) {
+        const err = new Error('Quantity must be a whole number (>= 1) for Serialized Fixed Assets.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const expiryDate =
+        isBatchTracked === 1 && hasOptionalStore && hasOptionalQty
+          ? InventoryCatalogModel.normalizeDateField(payload.expiry_date, 'Expiry Date')
+          : null;
+      if (isBatchTracked === 1 && hasOptionalStore && hasOptionalQty && !expiryDate) {
+        const err = new Error('Expiry Date is required when adding stock for a Batch / Expiry Tracked item.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const isDup = await DataScope.checkDuplicate({
+        table: 'inv_items',
+        schoolId,
+        branchId: resolvedBranchId,
+        field: 'sku_code',
+        value: skuCode,
+        excludeId: itemId,
+        allowLegacyNull: false,
+      });
+      if (isDup) {
+        const err = new Error(`SKU code "${skuCode}" already exists in this campus.`);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      await InventoryCatalogModel.validateCategoryReference(schoolId, resolvedBranchId, categoryId, {
+        allowInactive: safeStatus === 2 && Number(existing.category_id) === categoryId,
+      });
+      await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, baseUnitId, 'Base UOM', {
+        allowInactive: safeStatus === 2 && Number(existing.base_unit_id) === baseUnitId,
+      });
+      const purchaseUnitId = payload.purchase_unit_id ? Number(payload.purchase_unit_id) : baseUnitId;
+      if (purchaseUnitId !== baseUnitId) {
+        await InventoryCatalogModel.validateUnitReference(schoolId, resolvedBranchId, purchaseUnitId, 'Purchase UOM', {
+          allowInactive: safeStatus === 2 && Number(existing.purchase_unit_id) === purchaseUnitId,
+        });
+      }
+      const validatedItemType = await InventoryCatalogModel.validateItemTypeReference(
+        schoolId,
+        resolvedBranchId,
+        payload.item_type_id,
+        {
+          allowInactive: safeStatus === 2 && Number(existing.item_type_id) === Number(payload.item_type_id),
+        }
+      );
 
       const [res] = await conn.query(
         `UPDATE inv_items
@@ -1897,7 +2373,7 @@ class InventoryCatalogModel {
           warrantyExpiryDate,
           ...imageParams,
           safeStatus,
-          id,
+          itemId,
           schoolId,
           ...branchGuard.params,
         ]
@@ -1909,7 +2385,7 @@ class InventoryCatalogModel {
           schoolId,
           branchId: resolvedBranchId,
           storeId: addStoreId,
-          itemId: Number(id),
+          itemId,
           skuCode,
           isSerialized,
           isBatchTracked,
@@ -1934,31 +2410,122 @@ class InventoryCatalogModel {
   }
 
   static async deleteItem(id, schoolId, scopedBranchId = null, isSuperAdmin = false) {
-    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
-    const [existingRows] = await pool.query(
-      `SELECT id FROM inv_items WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql} LIMIT 1`,
-      [id, schoolId, ...branchGuard.params]
-    );
-    if (existingRows.length === 0) {
-      const err = new Error('Catalog item not found or you do not have permission to delete it.');
-      err.statusCode = 404;
-      throw err;
-    }
-
-    const [stock] = await pool.query(
-      `SELECT COALESCE(SUM(on_hand_qty), 0) AS total_qty FROM inv_stock_balances WHERE item_id = ? AND school_id = ?`,
-      [id, schoolId]
-    );
-    if (Number(stock[0]?.total_qty || 0) > 0) {
-      const err = new Error('Cannot delete item while on-hand stock exists.');
+    const itemId = Number(id);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      const err = new Error('Invalid catalog item ID.');
       err.statusCode = 400;
       throw err;
     }
-    const [res] = await pool.query(
-      `UPDATE inv_items SET status = 4 WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
-      [id, schoolId, ...branchGuard.params]
-    );
-    return res.affectedRows > 0;
+
+    const branchGuard = InventoryCatalogModel.buildMutationBranchClause('branch_id', scopedBranchId, isSuperAdmin);
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // Lock the item row before evaluating deletion eligibility
+      const [existingRows] = await conn.query(
+        `SELECT id, branch_id, sku_code, item_name
+         FROM inv_items
+         WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}
+         LIMIT 1 FOR UPDATE`,
+        [itemId, schoolId, ...branchGuard.params]
+      );
+      if (existingRows.length === 0) {
+        const err = new Error('Catalog item not found or you do not have permission to delete it.');
+        err.statusCode = 404;
+        throw err;
+      }
+      const existing = existingRows[0];
+
+      // Lock relevant stock/serial/batch records and revalidate all eligibility conditions inside the transaction
+      const lifecycle = await InventoryCatalogModel.getItemLifecycleState(conn, schoolId, itemId, {
+        lockStockRows: true,
+      });
+
+      if (lifecycle.delete_mode === 'BLOCKED') {
+        const err = new Error(lifecycle.delete_block_reason);
+        err.statusCode = 409;
+        throw err;
+      }
+
+      if (lifecycle.delete_mode === 'HARD_DELETE_UNTOUCHED') {
+        // 1. Delete initial OPENING_STOCK ledger entry referencing inv_items
+        await conn.query(
+          `DELETE FROM inv_stock_ledger
+           WHERE school_id = ? AND item_id = ?
+             AND txn_type = 'OPENING_STOCK' AND ref_table = 'inv_items' AND ref_id = ?`,
+          [schoolId, itemId, itemId]
+        );
+        // 2. Delete untouched IN_STORE serial records
+        await conn.query(
+          `DELETE FROM inv_asset_serials
+           WHERE school_id = ? AND item_id = ? AND lifecycle_state = 'IN_STORE' AND grn_item_id IS NULL`,
+          [schoolId, itemId]
+        );
+        // 3. Delete untouched batch records
+        await conn.query(
+          `DELETE FROM inv_stock_batches
+           WHERE school_id = ? AND item_id = ? AND ABS(remaining_qty - initial_qty) <= 0.00001`,
+          [schoolId, itemId]
+        );
+        // 4. Delete associated stock balance records
+        await conn.query(
+          `DELETE FROM inv_stock_balances
+           WHERE school_id = ? AND item_id = ? AND reserved_qty = 0 AND in_transit_qty = 0`,
+          [schoolId, itemId]
+        );
+        // 5. Hard-delete the inv_items record (ON DELETE RESTRICT on operational tables acts as secondary DB guard)
+        const [delRes] = await conn.query(
+          `DELETE FROM inv_items
+           WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+          [itemId, schoolId, ...branchGuard.params]
+        );
+
+        await conn.commit();
+        return {
+          deleted: delRes.affectedRows > 0,
+          delete_mode: 'HARD_DELETE_UNTOUCHED',
+          sku_released: true,
+          original_sku: existing.sku_code,
+        };
+      }
+
+      // Historically used item with zero stock and all operational obligations closed -> Soft Delete only
+      const archivedSku = InventoryCatalogModel.buildArchivedSkuCode(existing.sku_code, itemId);
+
+      await conn.query(
+        `UPDATE inv_stock_balances
+         SET status = 4
+         WHERE school_id = ? AND item_id = ? AND on_hand_qty = 0 AND reserved_qty = 0 AND in_transit_qty = 0`,
+        [schoolId, itemId]
+      );
+      await conn.query(
+        `UPDATE inv_stock_batches
+         SET status = 4
+         WHERE school_id = ? AND item_id = ? AND remaining_qty = 0 AND status != 4`,
+        [schoolId, itemId]
+      );
+      const [res] = await conn.query(
+        `UPDATE inv_items
+         SET status = 4, sku_code = ?
+         WHERE id = ? AND school_id = ? AND status != 4${branchGuard.sql}`,
+        [archivedSku, itemId, schoolId, ...branchGuard.params]
+      );
+
+      await conn.commit();
+      return {
+        deleted: res.affectedRows > 0,
+        delete_mode: 'SOFT_DELETE',
+        sku_released: true,
+        original_sku: existing.sku_code,
+        archived_sku: archivedSku,
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   // =========================================================

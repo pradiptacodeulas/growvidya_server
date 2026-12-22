@@ -57,10 +57,10 @@ class AdminStaffController {
     try {
       const scope = DataScope.getDataScope(req);
       const schoolId = scope.schoolId;
-      const branchId = scope.branchId;
+      const lookupBranchId = scope.isSuperAdmin ? null : scope.branchId;
       const staffId = req.params.id;
 
-      const staffMember = await StaffModel.getById(staffId, schoolId, branchId, {
+      const staffMember = await StaffModel.getById(staffId, schoolId, lookupBranchId, {
         isSuperAdmin: scope.isSuperAdmin,
         excludeSuperAdmin: true,
       });
@@ -264,9 +264,9 @@ class AdminStaffController {
       const scope = DataScope.getDataScope(req);
       const schoolId = scope.schoolId;
       const staffId = req.params.id;
-      const branchId = scope.branchId;
+      const lookupBranchId = scope.isSuperAdmin ? null : scope.branchId;
 
-      const success = await StaffModel.delete(staffId, schoolId, branchId, {
+      const success = await StaffModel.delete(staffId, schoolId, lookupBranchId, {
         isSuperAdmin: scope.isSuperAdmin,
       });
 

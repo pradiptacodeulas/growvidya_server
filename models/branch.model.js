@@ -1,5 +1,6 @@
 const { pool } = require('../config/db.config');
 const DataScope = require('../utils/dataScope.util');
+const StaffModel = require('./staff.model');
 
 class BranchModel {
   /**
@@ -371,6 +372,120 @@ class BranchModel {
   }
 
   /**
+   * Verify that a candidate branch head user belongs to this school, is active,
+   * and (for non-SuperAdmin staff) is not already heading another active branch.
+   * Must be called inside an active InnoDB transaction.
+   */
+  static async _assertHeadUserAvailable(conn, schoolId, headUserId, excludeBranchId = null) {
+    const parsedSchoolId = Number(schoolId);
+    const parsedHeadUserId = Number(headUserId);
+    const parsedExcludeBranchId = excludeBranchId ? Number(excludeBranchId) : null;
+
+    const [uRows] = await conn.query(
+      `SELECT id, admin_type, first_name, last_name, phone, email, branch_id
+       FROM user_master
+       WHERE id = ? AND school_id = ? AND status = 1
+       LIMIT 1 FOR UPDATE`,
+      [parsedHeadUserId, parsedSchoolId]
+    );
+    if (!uRows || uRows.length === 0) {
+      const err = new Error('Selected branch head user does not belong to this school or is inactive.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const user = uRows[0];
+    const fullName = `${user.first_name || ''} ${user.last_name || ''}`.trim() || `User #${user.id}`;
+
+    if (Number(user.admin_type) !== 1) {
+      let conflictSql = `
+        SELECT id, branch_name
+        FROM branch_master
+        WHERE school_id = ? AND head_user_id = ? AND status IN (1, 2)
+      `;
+      const conflictParams = [parsedSchoolId, parsedHeadUserId];
+      if (parsedExcludeBranchId) {
+        conflictSql += ` AND id != ?`;
+        conflictParams.push(parsedExcludeBranchId);
+      }
+      conflictSql += ` LIMIT 1 FOR UPDATE`;
+
+      const [conflictRows] = await conn.query(conflictSql, conflictParams);
+      if (conflictRows && conflictRows.length > 0) {
+        const err = new Error(
+          `${fullName} is already assigned as Campus Head of ${conflictRows[0].branch_name}. Unassign them from that campus first.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    return {
+      id: Number(user.id),
+      admin_type: user.admin_type,
+      full_name: fullName,
+      phone: user.phone || null,
+      email: user.email || null,
+      branch_id: user.branch_id ? Number(user.branch_id) : null,
+    };
+  }
+
+  /**
+   * When a non-SuperAdmin branch head is unassigned or replaced and is not heading
+   * any other active branch, move them (and their child records) back to the school's Main Campus.
+   * Must be called inside an active InnoDB transaction after branch_master is updated.
+   */
+  static async _releaseHeadUserToMainCampus(conn, schoolId, previousHeadId, excludeBranchId = null) {
+    const parsedSchoolId = Number(schoolId);
+    const parsedPrevHeadId = Number(previousHeadId);
+    const parsedExcludeBranchId = excludeBranchId ? Number(excludeBranchId) : null;
+    if (!parsedSchoolId || !parsedPrevHeadId) return;
+
+    const [prevUserRows] = await conn.query(
+      `SELECT id, admin_type
+       FROM user_master
+       WHERE id = ? AND school_id = ? AND status != 4
+       LIMIT 1 FOR UPDATE`,
+      [parsedPrevHeadId, parsedSchoolId]
+    );
+    if (!prevUserRows || prevUserRows.length === 0) return;
+    if (Number(prevUserRows[0].admin_type) === 1) return;
+
+    let otherHeadSql = `
+      SELECT id
+      FROM branch_master
+      WHERE school_id = ? AND head_user_id = ? AND status IN (1, 2)
+    `;
+    const otherHeadParams = [parsedSchoolId, parsedPrevHeadId];
+    if (parsedExcludeBranchId) {
+      otherHeadSql += ` AND id != ?`;
+      otherHeadParams.push(parsedExcludeBranchId);
+    }
+    otherHeadSql += ` LIMIT 1 FOR UPDATE`;
+
+    const [otherHeadRows] = await conn.query(otherHeadSql, otherHeadParams);
+    if (otherHeadRows && otherHeadRows.length > 0) return;
+
+    const [mainRows] = await conn.query(
+      `SELECT id
+       FROM branch_master
+       WHERE school_id = ? AND is_main_branch = 1 AND status IN (1, 2)
+       LIMIT 1`,
+      [parsedSchoolId]
+    );
+    const mainBranchId = mainRows && mainRows[0]?.id ? Number(mainRows[0].id) : null;
+    if (!mainBranchId) return;
+
+    await conn.query(
+      `UPDATE user_master
+       SET branch_id = ?
+       WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)`,
+      [mainBranchId, parsedPrevHeadId, parsedSchoolId]
+    );
+    await StaffModel.syncStaffBranchRecords(conn, parsedSchoolId, parsedPrevHeadId, mainBranchId);
+  }
+
+  /**
    * Create a new branch
    */
   static async createBranch({
@@ -395,72 +510,90 @@ class BranchModel {
     }
 
     const resolvedHeadUserId = head_user_id ? Number(head_user_id) : null;
-    let resolvedPrincipalName = principal_name;
-    let resolvedPhone = phone;
-    let resolvedEmail = email;
-    if (resolvedHeadUserId) {
-      const [uRows] = await pool.query(
-        'SELECT id, CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name, phone, email FROM user_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1',
-        [resolvedHeadUserId, parsedSchoolId]
-      );
-      if (!uRows || uRows.length === 0) {
-        const err = new Error('Selected branch head user does not belong to this school or is inactive.');
-        err.statusCode = 400;
-        throw err;
-      }
-      if (!resolvedPrincipalName && uRows[0].name?.trim()) resolvedPrincipalName = uRows[0].name.trim();
-      if (!resolvedPhone && uRows[0].phone) resolvedPhone = uRows[0].phone;
-      if (!resolvedEmail && uRows[0].email) resolvedEmail = uRows[0].email;
-    }
+    let resolvedPrincipalName = principal_name && String(principal_name).trim() ? String(principal_name).trim() : null;
+    let resolvedPhone = phone || null;
+    let resolvedEmail = email || null;
 
-    // If setting as main branch, reset other branches
-    if (Number(is_main_branch) === 1) {
-      await pool.execute(
-        `UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ?`,
-        [parsedSchoolId]
-      );
-    }
+    const conn = await pool.getConnection();
+    let insertedBranchId = null;
+    try {
+      await conn.beginTransaction();
 
-    const sql = `
-      INSERT INTO branch_master (
-        school_id, branch_name, branch_code, head_user_id, address, country_id, state_id, city_id,
-        pincode, phone, email, principal_name, is_main_branch, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `;
-
-    const [result] = await pool.execute(sql, [
-      parsedSchoolId,
-      String(branch_name).trim(),
-      String(branch_code).trim().toUpperCase(),
-      resolvedHeadUserId,
-      address || null,
-      country_id !== undefined && country_id !== null && country_id !== '' ? Number(country_id) : null,
-      state_id !== undefined && state_id !== null && state_id !== '' ? Number(state_id) : null,
-      city_id !== undefined && city_id !== null && city_id !== '' ? Number(city_id) : null,
-      pincode || null,
-      resolvedPhone || null,
-      resolvedEmail || null,
-      resolvedPrincipalName || null,
-      Number(is_main_branch) === 1 ? 1 : 0,
-      status !== undefined ? Number(status) : 1,
-    ]);
-
-    // Link head user to this branch while preserving their assigned role (never demote Super Admin admin_type = 1)
-    if (resolvedHeadUserId) {
-      try {
-        await pool.query(
-          'UPDATE user_master SET branch_id = ? WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
-          [result.insertId, resolvedHeadUserId, parsedSchoolId]
+      let validatedHeadUser = null;
+      if (resolvedHeadUserId) {
+        validatedHeadUser = await BranchModel._assertHeadUserAvailable(
+          conn,
+          parsedSchoolId,
+          resolvedHeadUserId,
+          null
         );
-      } catch (headErr) {
-        console.error('[BranchModel] Error linking branch head user to branch:', headErr.message);
+        if (!resolvedPrincipalName && validatedHeadUser.full_name) {
+          resolvedPrincipalName = validatedHeadUser.full_name;
+        }
+        if (!resolvedPhone && validatedHeadUser.phone) {
+          resolvedPhone = validatedHeadUser.phone;
+        }
+        if (!resolvedEmail && validatedHeadUser.email) {
+          resolvedEmail = validatedHeadUser.email;
+        }
       }
+
+      // If setting as main branch, reset other branches
+      if (Number(is_main_branch) === 1) {
+        await conn.execute(
+          `UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ?`,
+          [parsedSchoolId]
+        );
+      }
+
+      const sql = `
+        INSERT INTO branch_master (
+          school_id, branch_name, branch_code, head_user_id, address, country_id, state_id, city_id,
+          pincode, phone, email, principal_name, is_main_branch, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `;
+
+      const [result] = await conn.execute(sql, [
+        parsedSchoolId,
+        String(branch_name).trim(),
+        String(branch_code).trim().toUpperCase(),
+        resolvedHeadUserId,
+        address || null,
+        country_id !== undefined && country_id !== null && country_id !== '' ? Number(country_id) : null,
+        state_id !== undefined && state_id !== null && state_id !== '' ? Number(state_id) : null,
+        city_id !== undefined && city_id !== null && city_id !== '' ? Number(city_id) : null,
+        pincode || null,
+        resolvedPhone,
+        resolvedEmail,
+        resolvedPrincipalName,
+        Number(is_main_branch) === 1 ? 1 : 0,
+        status !== undefined ? Number(status) : 1,
+      ]);
+      insertedBranchId = result.insertId;
+
+      // Link non-SuperAdmin head user and their child records to this branch atomically
+      if (resolvedHeadUserId && validatedHeadUser && Number(validatedHeadUser.admin_type) !== 1) {
+        await conn.query(
+          `UPDATE user_master
+           SET branch_id = ?
+           WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)`,
+          [insertedBranchId, resolvedHeadUserId, parsedSchoolId]
+        );
+        await StaffModel.syncStaffBranchRecords(conn, parsedSchoolId, resolvedHeadUserId, insertedBranchId);
+      }
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
     }
 
     // Seed default per-branch Inventory governance settings for the newly created branch
     try {
       const InventorySettingModel = require('./inventorySetting.model');
-      await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, result.insertId);
+      await InventorySettingModel.ensureTenantDefaults(parsedSchoolId, insertedBranchId);
     } catch (invSeedErr) {
       console.error('[BranchModel] Error seeding branch inventory settings:', invSeedErr.message);
     }
@@ -468,7 +601,7 @@ class BranchModel {
     DataScope.invalidateMainBranchCache(parsedSchoolId);
 
     return {
-      id: result.insertId,
+      id: insertedBranchId,
       school_id: parsedSchoolId,
       branch_name,
       branch_code: String(branch_code).trim().toUpperCase(),
@@ -486,8 +619,9 @@ class BranchModel {
    */
   static async updateBranch(id, school_id, data = {}) {
     const parsedSchoolId = Number(school_id);
-    if (!parsedSchoolId) {
-      throw new Error('Valid school_id is required.');
+    const parsedBranchId = Number(id);
+    if (!parsedSchoolId || !parsedBranchId) {
+      throw new Error('Valid school_id and branch id are required.');
     }
 
     const {
@@ -506,107 +640,192 @@ class BranchModel {
       status,
     } = data;
 
-    // If setting as main branch, demote all others for this school
-    if (Number(is_main_branch) === 1) {
-      await pool.execute(
-        `UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ? AND id != ?`,
-        [parsedSchoolId, Number(id)]
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [existingRows] = await conn.query(
+        `SELECT id, school_id, head_user_id, principal_name, is_main_branch, status
+         FROM branch_master
+         WHERE id = ? AND school_id = ?
+         LIMIT 1 FOR UPDATE`,
+        [parsedBranchId, parsedSchoolId]
       );
-    }
+      if (!existingRows || existingRows.length === 0) {
+        await conn.rollback();
+        return false;
+      }
+      const existing = existingRows[0];
+      const previousHeadId = existing.head_user_id ? Number(existing.head_user_id) : null;
+      const previousStatus = Number(existing.status);
 
-    const updates = [];
-    const params = [];
-
-    if (branch_name !== undefined) {
-      updates.push('branch_name = ?');
-      params.push(String(branch_name).trim());
-    }
-    if (branch_code !== undefined) {
-      updates.push('branch_code = ?');
-      params.push(String(branch_code).trim().toUpperCase());
-    }
-    let validatedHeadUser = null;
-    if (head_user_id !== undefined) {
-      const resolvedHead = head_user_id ? Number(head_user_id) : null;
-      if (resolvedHead) {
-        const [uRows] = await pool.query(
-          'SELECT id, CONCAT(IFNULL(first_name, ""), " ", IFNULL(last_name, "")) AS name FROM user_master WHERE id = ? AND school_id = ? AND status = 1 LIMIT 1',
-          [resolvedHead, parsedSchoolId]
+      // If setting as main branch, demote all others for this school
+      if (Number(is_main_branch) === 1) {
+        await conn.execute(
+          `UPDATE branch_master SET is_main_branch = 0 WHERE school_id = ? AND id != ?`,
+          [parsedSchoolId, parsedBranchId]
         );
-        if (!uRows || uRows.length === 0) {
-          const err = new Error('Selected branch head user does not belong to this school or is inactive.');
-          err.statusCode = 400;
-          throw err;
-        }
-        validatedHeadUser = uRows[0];
       }
-      updates.push('head_user_id = ?');
-      params.push(resolvedHead);
 
-      // Link selected head user to this branch while preserving their assigned role (never demote Super Admin admin_type = 1)
-      if (resolvedHead) {
-        try {
-          await pool.query(
-            'UPDATE user_master SET branch_id = ? WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)',
-            [Number(id), resolvedHead, parsedSchoolId]
+      const updates = [];
+      const params = [];
+
+      if (branch_name !== undefined) {
+        updates.push('branch_name = ?');
+        params.push(String(branch_name).trim());
+      }
+      if (branch_code !== undefined) {
+        updates.push('branch_code = ?');
+        params.push(String(branch_code).trim().toUpperCase());
+      }
+
+      let validatedHeadUser = null;
+      let resolvedHead = undefined;
+      let clearedStaleHeadOnRestore = false;
+
+      if (head_user_id !== undefined) {
+        resolvedHead = head_user_id ? Number(head_user_id) : null;
+        if (resolvedHead) {
+          validatedHeadUser = await BranchModel._assertHeadUserAvailable(
+            conn,
+            parsedSchoolId,
+            resolvedHead,
+            parsedBranchId
           );
-        } catch (headErr) {
-          console.error('[BranchModel] Error linking branch head user to branch:', headErr.message);
+        }
+        updates.push('head_user_id = ?');
+        params.push(resolvedHead);
+      } else if (
+        previousStatus === 4 &&
+        status !== undefined &&
+        [1, 2].includes(Number(status)) &&
+        previousHeadId
+      ) {
+        // On branch restore without an explicit new head_user_id: prevent duplicate leadership
+        // if existing.head_user_id is inactive/deleted or now heading another active branch
+        const [prevUserRows] = await conn.query(
+          `SELECT id, admin_type, status
+           FROM user_master
+           WHERE id = ? AND school_id = ?
+           LIMIT 1 FOR UPDATE`,
+          [previousHeadId, parsedSchoolId]
+        );
+        const prevUser = prevUserRows?.[0] || null;
+        let mustClearHead = !prevUser || Number(prevUser.status) !== 1;
+        if (!mustClearHead && Number(prevUser.admin_type) !== 1) {
+          const [conflictRows] = await conn.query(
+            `SELECT id
+             FROM branch_master
+             WHERE school_id = ? AND head_user_id = ? AND id != ? AND status IN (1, 2)
+             LIMIT 1 FOR UPDATE`,
+            [parsedSchoolId, previousHeadId, parsedBranchId]
+          );
+          if (conflictRows && conflictRows.length > 0) {
+            mustClearHead = true;
+          }
+        }
+        if (mustClearHead) {
+          updates.push('head_user_id = NULL');
+          clearedStaleHeadOnRestore = true;
         }
       }
-    }
-    if (address !== undefined) {
-      updates.push('address = ?');
-      params.push(address || null);
-    }
-    if (country_id !== undefined) {
-      updates.push('country_id = ?');
-      params.push(country_id ? Number(country_id) : null);
-    }
-    if (state_id !== undefined) {
-      updates.push('state_id = ?');
-      params.push(state_id ? Number(state_id) : null);
-    }
-    if (city_id !== undefined) {
-      updates.push('city_id = ?');
-      params.push(city_id ? Number(city_id) : null);
-    }
-    if (pincode !== undefined) {
-      updates.push('pincode = ?');
-      params.push(pincode || null);
-    }
-    if (phone !== undefined) {
-      updates.push('phone = ?');
-      params.push(phone || null);
-    }
-    if (email !== undefined) {
-      updates.push('email = ?');
-      params.push(email || null);
-    }
-    if (principal_name !== undefined) {
-      updates.push('principal_name = ?');
-      params.push(principal_name || null);
-    } else if (validatedHeadUser?.name?.trim()) {
-      updates.push('principal_name = ?');
-      params.push(validatedHeadUser.name.trim());
-    }
-    if (is_main_branch !== undefined) {
-      updates.push('is_main_branch = ?');
-      params.push(Number(is_main_branch) === 1 ? 1 : 0);
-    }
-    if (status !== undefined) {
-      updates.push('status = ?');
-      params.push(Number(status));
-    }
 
-    if (updates.length === 0) return true;
+      if (address !== undefined) {
+        updates.push('address = ?');
+        params.push(address || null);
+      }
+      if (country_id !== undefined) {
+        updates.push('country_id = ?');
+        params.push(country_id ? Number(country_id) : null);
+      }
+      if (state_id !== undefined) {
+        updates.push('state_id = ?');
+        params.push(state_id ? Number(state_id) : null);
+      }
+      if (city_id !== undefined) {
+        updates.push('city_id = ?');
+        params.push(city_id ? Number(city_id) : null);
+      }
+      if (pincode !== undefined) {
+        updates.push('pincode = ?');
+        params.push(pincode || null);
+      }
+      if (phone !== undefined) {
+        updates.push('phone = ?');
+        params.push(phone || null);
+      }
+      if (email !== undefined) {
+        updates.push('email = ?');
+        params.push(email || null);
+      }
 
-    const sql = `UPDATE branch_master SET ${updates.join(', ')} WHERE id = ? AND school_id = ?`;
-    params.push(Number(id), parsedSchoolId);
+      if (principal_name !== undefined) {
+        const trimmedPrincipal =
+          principal_name && String(principal_name).trim() ? String(principal_name).trim() : null;
+        if (resolvedHead && !trimmedPrincipal && validatedHeadUser?.full_name) {
+          updates.push('principal_name = ?');
+          params.push(validatedHeadUser.full_name);
+        } else {
+          updates.push('principal_name = ?');
+          params.push(trimmedPrincipal);
+        }
+      } else if (resolvedHead && validatedHeadUser?.full_name) {
+        updates.push('principal_name = ?');
+        params.push(validatedHeadUser.full_name);
+      } else if ((head_user_id !== undefined && resolvedHead === null) || clearedStaleHeadOnRestore) {
+        updates.push('principal_name = NULL');
+      }
 
-    const [result] = await pool.execute(sql, params);
-    DataScope.invalidateMainBranchCache(parsedSchoolId);
-    return result.affectedRows > 0;
+      if (is_main_branch !== undefined) {
+        updates.push('is_main_branch = ?');
+        params.push(Number(is_main_branch) === 1 ? 1 : 0);
+      }
+      if (status !== undefined) {
+        updates.push('status = ?');
+        params.push(Number(status));
+      }
+
+      if (updates.length === 0) {
+        await conn.commit();
+        return true;
+      }
+
+      const sql = `UPDATE branch_master SET ${updates.join(', ')} WHERE id = ? AND school_id = ?`;
+      params.push(parsedBranchId, parsedSchoolId);
+
+      const [result] = await conn.execute(sql, params);
+
+      // Atomically sync user branch assignments inside the same transaction
+      if (head_user_id !== undefined) {
+        if (resolvedHead && validatedHeadUser && Number(validatedHeadUser.admin_type) !== 1) {
+          await conn.query(
+            `UPDATE user_master
+             SET branch_id = ?
+             WHERE id = ? AND school_id = ? AND (admin_type IS NULL OR admin_type != 1)`,
+            [parsedBranchId, resolvedHead, parsedSchoolId]
+          );
+          await StaffModel.syncStaffBranchRecords(conn, parsedSchoolId, resolvedHead, parsedBranchId);
+        }
+
+        if (previousHeadId && previousHeadId !== resolvedHead) {
+          await BranchModel._releaseHeadUserToMainCampus(
+            conn,
+            parsedSchoolId,
+            previousHeadId,
+            parsedBranchId
+          );
+        }
+      }
+
+      await conn.commit();
+      DataScope.invalidateMainBranchCache(parsedSchoolId);
+      return result.affectedRows > 0;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   /**
@@ -655,6 +874,8 @@ class BranchModel {
         u.school_id,
         u.branch_id,
         bm.branch_name,
+        hb.id AS heading_branch_id,
+        hb.branch_name AS heading_branch_name,
         u.first_name,
         u.last_name,
         CONCAT(IFNULL(u.first_name, ''), ' ', IFNULL(u.last_name, '')) AS full_name,
@@ -667,13 +888,20 @@ class BranchModel {
         r.role_name
       FROM user_master u
       LEFT JOIN branch_master bm ON u.branch_id = bm.id
+      LEFT JOIN (
+        SELECT head_user_id, MIN(id) AS heading_branch_id
+        FROM branch_master
+        WHERE school_id = ? AND status IN (1, 2) AND head_user_id IS NOT NULL
+        GROUP BY head_user_id
+      ) hbm ON hbm.head_user_id = u.id
+      LEFT JOIN branch_master hb ON hb.id = hbm.heading_branch_id AND hb.school_id = u.school_id AND hb.status IN (1, 2)
       LEFT JOIN role_master r ON u.role = r.id
       WHERE u.school_id = ? 
         AND u.status = 1 
         AND (u.admin_type IS NULL OR u.admin_type != 1)
       ORDER BY u.first_name ASC, u.last_name ASC
     `;
-    const [rows] = await pool.query(sql, [parsedSchoolId]);
+    const [rows] = await pool.query(sql, [parsedSchoolId, parsedSchoolId]);
     return rows;
   }
 

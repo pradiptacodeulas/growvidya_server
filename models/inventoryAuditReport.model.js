@@ -443,18 +443,19 @@ class InventoryAuditReportModel {
       poParams.push(parsedBranchId);
     }
 
-    // 4. Serialized Fixed Assets & Active Custody Count
+    // 4. Serialized Fixed Assets & Active Custody Count (exclude soft-deleted catalog items)
     let assetSql = `
       SELECT COUNT(*) AS total_assets,
-             SUM(CASE WHEN lifecycle_state = 'ISSUED' THEN 1 ELSE 0 END) AS issued_assets,
-             SUM(CASE WHEN lifecycle_state = 'IN_STORE' THEN 1 ELSE 0 END) AS in_store_assets,
-             SUM(CASE WHEN lifecycle_state = 'UNDER_MAINTENANCE' THEN 1 ELSE 0 END) AS maintenance_assets
-      FROM inv_asset_serials
-      WHERE school_id = ? AND status = 1
+             SUM(CASE WHEN a.lifecycle_state = 'ISSUED' THEN 1 ELSE 0 END) AS issued_assets,
+             SUM(CASE WHEN a.lifecycle_state = 'IN_STORE' THEN 1 ELSE 0 END) AS in_store_assets,
+             SUM(CASE WHEN a.lifecycle_state = 'UNDER_MAINTENANCE' THEN 1 ELSE 0 END) AS maintenance_assets
+      FROM inv_asset_serials a
+      INNER JOIN inv_items i ON a.item_id = i.id AND i.status != 4
+      WHERE a.school_id = ? AND a.status = 1
     `;
     const assetParams = [parsedSchoolId];
     if (parsedBranchId) {
-      assetSql += ` AND branch_id = ?`;
+      assetSql += ` AND a.branch_id = ?`;
       assetParams.push(parsedBranchId);
     }
 

@@ -255,7 +255,7 @@ class InventoryStockModel {
       LEFT JOIN inv_units u ON i.base_unit_id = u.id
       LEFT JOIN branch_master bm ON b.branch_id = bm.id
     `;
-    let whereSql = ` WHERE b.school_id = ? AND b.status != 4`;
+    let whereSql = ` WHERE b.school_id = ? AND b.status != 4 AND i.status != 4`;
     const params = [schoolId];
 
     if (branchId) {
@@ -341,7 +341,7 @@ class InventoryStockModel {
       LEFT JOIN hostel_room_master hr ON iss.hostel_room_id = hr.id
       LEFT JOIN bus_master bus ON iss.bus_id = bus.id
     `;
-    let whereSql = ` WHERE a.school_id = ? AND a.status != 4`;
+    let whereSql = ` WHERE a.school_id = ? AND a.status != 4 AND i.status != 4`;
     const params = [schoolId];
 
     if (branchId) {

@@ -459,8 +459,17 @@ class AdminInventoryController {
   static async deleteItem(req, res, next) {
     try {
       const scope = getScopedContext(req);
-      await InventoryCatalogModel.deleteItem(req.params.id, scope.schoolId, scope.branchId, scope.isSuperAdmin);
-      return ApiResponse.success(res, 'Catalog item deleted successfully.');
+      const result = await InventoryCatalogModel.deleteItem(
+        req.params.id,
+        scope.schoolId,
+        scope.branchId,
+        scope.isSuperAdmin
+      );
+      const msg =
+        result?.delete_mode === 'HARD_DELETE_UNTOUCHED'
+          ? `Catalog item permanently deleted and SKU "${result.original_sku}" released for reuse.`
+          : `Catalog item soft-deleted (archived) while preserving historical records, and SKU "${result.original_sku}" released for reuse.`;
+      return ApiResponse.success(res, msg, result);
     } catch (err) {
       next(err);
     }
