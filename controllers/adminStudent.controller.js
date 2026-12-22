@@ -773,11 +773,239 @@ class AdminStudentController {
     }
   }
 
+  static _resolveTeacherScopeId(req) {
+    const isTeacher =
+      req.user?.portalType === 'TeacherPortal' ||
+      String(req.user?.roleName || '').toLowerCase() === 'teacher';
+    return isTeacher
+      ? (req.user?.teacherId || req.user?.userId || req.user?.id || null)
+      : null;
+  }
+
+  static _parseActivityDate(rawDate) {
+    const cleanDate = String(rawDate || '').split('T')[0].trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+      return '';
+    }
+    const [y, m, d] = cleanDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (
+      Number.isNaN(dt.getTime()) ||
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() !== m - 1 ||
+      dt.getUTCDate() !== d
+    ) {
+      return '';
+    }
+    return cleanDate;
+  }
+
+  static async _safeDeleteUnreferencedActivityImage(imagePath, { schoolId, branchId = null } = {}) {
+    if (!imagePath || !schoolId) return false;
+    try {
+      const remainingRefs = await StudentModel.countActiveActivityImageRefs(schoolId, imagePath);
+      if (remainingRefs > 0) {
+        return false;
+      }
+      await CloudStorageService.deleteFile(imagePath, { schoolId, branchId });
+      return true;
+    } catch (cleanupErr) {
+      console.error('[Activity Image Cleanup Error]:', cleanupErr.message);
+      return false;
+    }
+  }
+
+  static async _notifyParentsOnBulkActivitiesAdded(schoolId, branchId = null, activities = []) {
+    try {
+      if (!Array.isArray(activities) || activities.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const PushNotificationService = require('../services/pushNotification.service');
+      const { getIO, getUserRoom } = require('../services/socket.service');
+
+      const activityByStudentId = new Map();
+      for (const act of activities) {
+        const sid = Number(act?.student_id);
+        if (sid > 0 && !activityByStudentId.has(sid)) {
+          activityByStudentId.set(sid, act);
+        }
+      }
+
+      const studentIds = Array.from(activityByStudentId.keys());
+      if (studentIds.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const cleanBranchId = DataScope.parseBranchId(branchId);
+      const placeholders = studentIds.map(() => '?').join(', ');
+      let notifySql = `
+        SELECT
+          s.id AS student_id,
+          s.first_name,
+          s.last_name,
+          s.branch_id,
+          sp.father_id,
+          sp.mother_id,
+          sp.guardian_id
+        FROM student_master s
+        LEFT JOIN student_to_parent sp
+          ON sp.student_id = s.id AND sp.school_id = s.school_id AND sp.status = 1
+        WHERE s.school_id = ? AND s.status = 1 AND s.id IN (${placeholders})
+      `;
+      const notifyParams = [Number(schoolId), ...studentIds];
+      if (cleanBranchId) {
+        notifySql += ` AND s.branch_id = ?`;
+        notifyParams.push(cleanBranchId);
+      }
+
+      const [rows] = await pool.query(notifySql, notifyParams);
+      if (!rows || rows.length === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const parentMap = new Map();
+      for (const row of rows) {
+        const sid = Number(row.student_id);
+        const act = activityByStudentId.get(sid);
+        if (!act) continue;
+
+        const studentName = `${row.first_name || ''} ${row.last_name || ''}`.replace(/\s+/g, ' ').trim();
+        const resolvedBranchId = DataScope.parseBranchId(row.branch_id) || cleanBranchId || null;
+        const parentIds = [row.father_id, row.mother_id, row.guardian_id]
+          .map((pid) => Number(pid))
+          .filter((pid) => Number.isInteger(pid) && pid > 0);
+
+        for (const pid of parentIds) {
+          if (!parentMap.has(pid)) {
+            parentMap.set(pid, {
+              parentId: pid,
+              branchId: resolvedBranchId,
+              students: new Map(),
+            });
+          }
+          const entry = parentMap.get(pid);
+          if (!entry.students.has(sid)) {
+            entry.students.set(sid, {
+              studentId: sid,
+              studentName: studentName || `Student #${sid}`,
+              activityId: Number(act.id),
+            });
+          }
+        }
+      }
+
+      if (parentMap.size === 0) {
+        return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+      }
+
+      const sampleActivity = activities[0];
+      const actDate = String(sampleActivity.date || '').split('T')[0].trim();
+      const description = String(sampleActivity.activity_description || '').trim();
+      const activityImage = sampleActivity.activity_image || null;
+      const batchId = sampleActivity.batch_id || null;
+      const timestamp = Date.now();
+
+      let io = null;
+      try {
+        io = getIO();
+      } catch (_) {
+        io = null;
+      }
+
+      const parentEntries = Array.from(parentMap.values());
+      const CHUNK_SIZE = 10;
+      let totalDevicesSent = 0;
+
+      for (let i = 0; i < parentEntries.length; i += CHUNK_SIZE) {
+        const chunk = parentEntries.slice(i, i + CHUNK_SIZE);
+        const results = await Promise.allSettled(
+          chunk.map(async (entry) => {
+            const linkedStudents = Array.from(entry.students.values());
+            const namesLabel = linkedStudents.map((st) => st.studentName).join(', ');
+            const studentIdList = linkedStudents.map((st) => st.studentId);
+            const primaryStudent = linkedStudents[0];
+
+            const title = `New Activity: ${namesLabel}`;
+            const bodyText = `${namesLabel}: ${description}`;
+            const truncatedBody = bodyText.length > 140 ? `${bodyText.substring(0, 137)}...` : bodyText;
+            const eventKey = `activity_${primaryStudent.activityId}_${actDate}_${entry.parentId}_${timestamp}`;
+
+            const pushPayload = {
+              type: 'activity',
+              category: 'activity',
+              eventKey,
+              activity_id: primaryStudent.activityId,
+              batch_id: batchId,
+              student_id: primaryStudent.studentId,
+              studentIds: studentIdList,
+              date: actDate,
+              activity_description: description,
+              activity_image: activityImage,
+              url: '/parent/activities',
+            };
+
+            if (io) {
+              const socketPayload = {
+                id: eventKey,
+                eventKey,
+                type: 'activity',
+                category: 'activity',
+                title,
+                message: truncatedBody,
+                activity_id: primaryStudent.activityId,
+                batch_id: batchId,
+                student_id: primaryStudent.studentId,
+                studentIds: studentIdList,
+                date: actDate,
+                publish_on: actDate,
+                notice_date: actDate,
+                activity_description: description,
+                activity_image: activityImage,
+                url: '/parent/activities',
+              };
+              const parentRoom = getUserRoom(schoolId, 'parent', entry.parentId);
+              io.to(parentRoom).emit('student_activity_added', socketPayload);
+            }
+
+            const pushRes = await PushNotificationService.sendToTargetedRecipients({
+              recipients: [{ id: entry.parentId, role: 'parent' }],
+              school_id: schoolId,
+              branch_id: entry.branchId,
+              title,
+              body: truncatedBody,
+              data: pushPayload,
+              category: 'activity',
+            });
+
+            return Number(pushRes?.sentCount || 0);
+          })
+        );
+
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            totalDevicesSent += Number(r.value || 0);
+          }
+        }
+      }
+
+      return {
+        pushSent: parentEntries.length > 0 || totalDevicesSent > 0,
+        notifiedParentsCount: parentEntries.length,
+        totalDevicesSent,
+      };
+    } catch (err) {
+      console.error('[Bulk Student Activity Push Notification Error]:', err.message);
+      return { pushSent: false, notifiedParentsCount: 0, totalDevicesSent: 0 };
+    }
+  }
+
   static async addActivity(req, res, next) {
     let uploadedImagePath = null;
     const scope = DataScope.getDataScope(req);
     const schoolId = scope.schoolId;
     const branchId = scope.branchId;
+    const teacherId = AdminStudentController._resolveTeacherScopeId(req);
 
     try {
       const studentId = req.params.id;
@@ -788,10 +1016,10 @@ class AdminStudentController {
         notify_parents = true,
       } = req.body;
 
-      const cleanDate = String(date || '').split('T')[0].trim();
+      const cleanDate = AdminStudentController._parseActivityDate(date);
       const cleanDesc = String(activity_description || '').trim();
       if (!cleanDate || !cleanDesc) {
-        return ApiResponse.error(res, 'Activity date and description are required.', null, 400);
+        return ApiResponse.error(res, 'Valid activity date (YYYY-MM-DD) and description are required.', null, 400);
       }
 
       const sanitizedImage = AdminStudentController._sanitizeActivityImagePath(activity_image, schoolId);
@@ -806,12 +1034,15 @@ class AdminStudentController {
           activity_description: cleanDesc,
           activity_image: finalImagePath,
         },
-        branchId
+        branchId,
+        teacherId
       );
 
       const activity = {
         id: created.id,
         student_id: created.student_id,
+        batch_id: created.batch_id,
+        batch_count: created.batch_count,
         date: created.date,
         activity_description: created.activity_description,
         activity_image: created.activity_image,
@@ -832,11 +1063,118 @@ class AdminStudentController {
       });
     } catch (error) {
       if (uploadedImagePath) {
-        try {
-          await CloudStorageService.deleteFile(uploadedImagePath, { schoolId, branchId });
-        } catch (cleanupErr) {
-          console.error('[Activity Image Cleanup Error]:', cleanupErr.message);
-        }
+        await AdminStudentController._safeDeleteUnreferencedActivityImage(uploadedImagePath, {
+          schoolId,
+          branchId,
+        });
+      }
+      if (error.statusCode) {
+        return ApiResponse.error(res, error.message, null, error.statusCode);
+      }
+      next(error);
+    }
+  }
+
+  static async addBulkActivities(req, res, next) {
+    let uploadedImagePath = null;
+    const scope = DataScope.getDataScope(req);
+    const schoolId = scope.schoolId;
+    const branchId = scope.branchId;
+    const teacherId = AdminStudentController._resolveTeacherScopeId(req);
+
+    try {
+      const {
+        class_id,
+        classId,
+        section_id,
+        sectionId,
+        student_id,
+        studentId,
+        date,
+        activity_description,
+        activity_image,
+        notify_parents = true,
+      } = req.body;
+
+      const resolvedClassId = String(class_id ?? classId ?? '').trim();
+      const resolvedSectionId = String(section_id ?? sectionId ?? '').trim();
+      const resolvedStudentId = String(student_id ?? studentId ?? '').trim();
+      const cleanDate = AdminStudentController._parseActivityDate(date);
+      const cleanDesc = String(activity_description || '').trim();
+
+      if (!cleanDate || !cleanDesc) {
+        return ApiResponse.error(
+          res,
+          'Valid activity date (YYYY-MM-DD) and description are required.',
+          null,
+          400
+        );
+      }
+      if (!resolvedStudentId && !resolvedClassId) {
+        return ApiResponse.error(
+          res,
+          'Please select at least a Class or a Specific Student.',
+          null,
+          400
+        );
+      }
+      if (!resolvedStudentId && resolvedSectionId && !resolvedClassId) {
+        return ApiResponse.error(
+          res,
+          'Class must be selected when filtering by Section.',
+          null,
+          400
+        );
+      }
+
+      const sanitizedImage = AdminStudentController._sanitizeActivityImagePath(activity_image, schoolId);
+      const finalImagePath = sanitizedImage.provided ? sanitizedImage.value : null;
+      uploadedImagePath = finalImagePath;
+
+      const result = await StudentModel.addBulkActivities(schoolId, {
+        classId: resolvedClassId,
+        sectionId: resolvedSectionId,
+        studentId: resolvedStudentId,
+        date: cleanDate,
+        activity_description: cleanDesc,
+        activity_image: finalImagePath,
+        branchId,
+        teacherId,
+      });
+
+      const shouldNotify = notify_parents !== false;
+      if (shouldNotify && result.createdActivities.length > 0) {
+        setImmediate(() => {
+          AdminStudentController._notifyParentsOnBulkActivitiesAdded(
+            schoolId,
+            branchId,
+            result.createdActivities
+          ).catch((err) => {
+            console.error('[Async Bulk Activity Notification Error]:', err.message);
+          });
+        });
+      }
+
+      const count = result.studentCount;
+      const message =
+        count === 1
+          ? 'Activity sent to 1 student successfully.'
+          : `Activity sent to ${count} students successfully.`;
+
+      return ApiResponse.success(res, message, {
+        count,
+        batch_id: result.batchId,
+        targetScope: result.targetScope,
+        activity_image: finalImagePath,
+        activities: result.createdActivities.slice(0, 50),
+        notification: { queued: shouldNotify },
+      });
+    } catch (error) {
+      if (uploadedImagePath) {
+        await AdminStudentController._safeDeleteUnreferencedActivityImage(uploadedImagePath, {
+          schoolId,
+          branchId,
+        });
       }
       if (error.statusCode) {
         return ApiResponse.error(res, error.message, null, error.statusCode);
@@ -850,6 +1188,7 @@ class AdminStudentController {
       const scope = DataScope.getDataScope(req);
       const schoolId = scope.schoolId;
       const branchId = scope.branchId;
+      const teacherId = AdminStudentController._resolveTeacherScopeId(req);
       const {
         classId = '',
         class_id = '',
@@ -863,13 +1202,6 @@ class AdminStudentController {
         page = 1,
         limit = 20,
       } = req.query;
-
-      const isTeacher =
-        req.user?.portalType === 'TeacherPortal' ||
-        String(req.user?.roleName || '').toLowerCase() === 'teacher';
-      const teacherId = isTeacher
-        ? (req.user?.teacherId || req.user?.userId || req.user?.id || null)
-        : null;
 
       const result = await StudentModel.getActivitiesList(schoolId, {
         branchId,
@@ -896,18 +1228,25 @@ class AdminStudentController {
     const scope = DataScope.getDataScope(req);
     const schoolId = scope.schoolId;
     const branchId = scope.branchId;
+    const teacherId = AdminStudentController._resolveTeacherScopeId(req);
 
     try {
       const activityId = req.params.activityId;
-      const { date, activity_description, activity_image, remove_image = false } = req.body;
+      const {
+        date,
+        activity_description,
+        activity_image,
+        remove_image = false,
+        apply_to_batch = false,
+      } = req.body;
 
-      const cleanDate = String(date || '').split('T')[0].trim();
+      const cleanDate = AdminStudentController._parseActivityDate(date);
       const cleanDesc = String(activity_description || '').trim();
       if (!cleanDate || !cleanDesc) {
-        return ApiResponse.error(res, 'Activity date and description are required.', null, 400);
+        return ApiResponse.error(res, 'Valid activity date (YYYY-MM-DD) and description are required.', null, 400);
       }
 
-      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId);
+      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId, teacherId);
       if (!existing) {
         return ApiResponse.error(res, 'Activity record not found.', null, 404);
       }
@@ -917,16 +1256,73 @@ class AdminStudentController {
 
       if (remove_image === true || activity_image === null || activity_image === '') {
         nextImageForUpdate = null;
-        shouldDeleteOldImage = Boolean(existing.activity_image);
+        shouldDeleteOldImage = true;
       } else if (activity_image !== undefined) {
         const sanitizedImage = AdminStudentController._sanitizeActivityImagePath(activity_image, schoolId);
         nextImageForUpdate = sanitizedImage.value;
         if (nextImageForUpdate && nextImageForUpdate !== existing.activity_image) {
           newlyUploadedImagePath = nextImageForUpdate;
-          shouldDeleteOldImage = Boolean(existing.activity_image);
+          shouldDeleteOldImage = true;
         } else if (nextImageForUpdate === null && existing.activity_image) {
           shouldDeleteOldImage = true;
         }
+      }
+
+      const finalImage =
+        nextImageForUpdate === undefined ? existing.activity_image || null : nextImageForUpdate;
+      const shouldApplyToBatch = apply_to_batch === true && Boolean(existing.batch_id);
+
+      if (shouldApplyToBatch) {
+        const { affectedRows, previousImages } = await StudentModel.updateActivityBatch(
+          existing.batch_id,
+          schoolId,
+          {
+            date: cleanDate,
+            activity_description: cleanDesc,
+            activity_image: nextImageForUpdate,
+          },
+          { branchId, teacherId }
+        );
+
+        if (affectedRows === 0) {
+          if (newlyUploadedImagePath) {
+            await AdminStudentController._safeDeleteUnreferencedActivityImage(newlyUploadedImagePath, {
+              schoolId,
+              branchId: existing.branch_id || branchId,
+            });
+          }
+          return ApiResponse.error(res, 'Activity batch not found or update failed.', null, 404);
+        }
+
+        if (shouldDeleteOldImage && previousImages.length > 0) {
+          const imagesToCheck = previousImages.filter((img) => img && img !== finalImage);
+          await Promise.all(
+            imagesToCheck.map((img) =>
+              AdminStudentController._safeDeleteUnreferencedActivityImage(img, {
+                schoolId,
+                branchId: existing.branch_id || branchId,
+              })
+            )
+          );
+        }
+
+        return ApiResponse.success(
+          res,
+          `Updated activity for ${affectedRows} ${affectedRows === 1 ? 'student' : 'students'}.`,
+          {
+            activity: {
+              id: Number(existing.id),
+              student_id: Number(existing.student_id),
+              batch_id: existing.batch_id,
+              batch_count: Number(existing.batch_count || affectedRows),
+              date: cleanDate,
+              activity_description: cleanDesc,
+              activity_image: finalImage,
+            },
+            updatedCount: affectedRows,
+            appliedToBatch: true,
+          }
+        );
       }
 
       const updated = await StudentModel.updateActivity(
@@ -937,50 +1333,45 @@ class AdminStudentController {
           activity_description: cleanDesc,
           activity_image: nextImageForUpdate,
         },
-        branchId
+        branchId,
+        teacherId
       );
       if (!updated) {
         if (newlyUploadedImagePath) {
-          try {
-            await CloudStorageService.deleteFile(newlyUploadedImagePath, {
-              schoolId,
-              branchId: existing.branch_id || branchId,
-            });
-          } catch (_) {}
+          await AdminStudentController._safeDeleteUnreferencedActivityImage(newlyUploadedImagePath, {
+            schoolId,
+            branchId: existing.branch_id || branchId,
+          });
         }
         return ApiResponse.error(res, 'Activity record not found or update failed.', null, 404);
       }
 
-      if (shouldDeleteOldImage && existing.activity_image) {
-        try {
-          await CloudStorageService.deleteFile(existing.activity_image, {
-            schoolId,
-            branchId: existing.branch_id || branchId,
-          });
-        } catch (cleanupErr) {
-          console.error('[Old Activity Image Cleanup Error]:', cleanupErr.message);
-        }
+      if (shouldDeleteOldImage && existing.activity_image && existing.activity_image !== finalImage) {
+        await AdminStudentController._safeDeleteUnreferencedActivityImage(existing.activity_image, {
+          schoolId,
+          branchId: existing.branch_id || branchId,
+        });
       }
-
-      const finalImage =
-        nextImageForUpdate === undefined ? existing.activity_image || null : nextImageForUpdate;
 
       return ApiResponse.success(res, 'Activity updated successfully.', {
         activity: {
           id: Number(existing.id),
           student_id: Number(existing.student_id),
+          batch_id: existing.batch_id || null,
+          batch_count: Number(existing.batch_count || 1),
           date: cleanDate,
           activity_description: cleanDesc,
           activity_image: finalImage,
         },
+        updatedCount: 1,
+        appliedToBatch: false,
       });
     } catch (error) {
       if (newlyUploadedImagePath) {
-        try {
-          await CloudStorageService.deleteFile(newlyUploadedImagePath, { schoolId, branchId });
-        } catch (cleanupErr) {
-          console.error('[New Activity Image Cleanup Error]:', cleanupErr.message);
-        }
+        await AdminStudentController._safeDeleteUnreferencedActivityImage(newlyUploadedImagePath, {
+          schoolId,
+          branchId,
+        });
       }
       if (error.statusCode) {
         return ApiResponse.error(res, error.message, null, error.statusCode);
@@ -995,29 +1386,65 @@ class AdminStudentController {
       const schoolId = scope.schoolId;
       const activityId = req.params.activityId;
       const branchId = scope.branchId;
+      const teacherId = AdminStudentController._resolveTeacherScopeId(req);
 
-      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId);
+      const rawScope = req.query?.scope ?? req.body?.scope ?? 'single';
+      const deleteScope = String(rawScope).trim().toLowerCase();
+      if (deleteScope !== 'single' && deleteScope !== 'batch') {
+        return ApiResponse.error(res, 'Invalid delete scope. Allowed values: single, batch.', null, 400);
+      }
+
+      const existing = await StudentModel.getActivityById(activityId, schoolId, branchId, teacherId);
       if (!existing) {
         return ApiResponse.error(res, 'Activity record not found.', null, 404);
       }
 
-      const deleted = await StudentModel.deleteActivity(activityId, schoolId, branchId);
+      if (deleteScope === 'batch' && existing.batch_id) {
+        const { affectedRows, previousImages } = await StudentModel.deleteActivityBatch(
+          existing.batch_id,
+          schoolId,
+          { branchId, teacherId }
+        );
+        if (affectedRows === 0) {
+          return ApiResponse.error(res, 'Activity batch delete failed or not found.', null, 400);
+        }
+
+        await Promise.all(
+          previousImages.map((img) =>
+            AdminStudentController._safeDeleteUnreferencedActivityImage(img, {
+              schoolId,
+              branchId: existing.branch_id || branchId,
+            })
+          )
+        );
+
+        return ApiResponse.success(
+          res,
+          `Deleted activity for ${affectedRows} ${affectedRows === 1 ? 'student' : 'students'}.`,
+          {
+            deletedCount: affectedRows,
+            deletedBatch: true,
+            batch_id: existing.batch_id,
+          }
+        );
+      }
+
+      const deleted = await StudentModel.deleteActivity(activityId, schoolId, branchId, teacherId);
       if (!deleted) {
         return ApiResponse.error(res, 'Activity record delete failed or not found.', null, 400);
       }
 
       if (existing.activity_image) {
-        try {
-          await CloudStorageService.deleteFile(existing.activity_image, {
-            schoolId,
-            branchId: existing.branch_id || branchId,
-          });
-        } catch (cleanupErr) {
-          console.error('[Delete Activity Image Cleanup Error]:', cleanupErr.message);
-        }
+        await AdminStudentController._safeDeleteUnreferencedActivityImage(existing.activity_image, {
+          schoolId,
+          branchId: existing.branch_id || branchId,
+        });
       }
 
-      return ApiResponse.success(res, 'Activity deleted successfully.');
+      return ApiResponse.success(res, 'Activity deleted successfully.', {
+        deletedCount: 1,
+        deletedBatch: false,
+      });
     } catch (error) {
       next(error);
     }

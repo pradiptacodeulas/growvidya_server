@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { pool } = require('../config/db.config');
 const { saveBase64File, hardDeleteFile } = require('../utils/file.util');
 const { hashPassword } = require('../utils/password.util');
@@ -7,6 +8,49 @@ const DataScope = require('../utils/dataScope.util');
 
 class StudentModel {
   static _examTableInitPromise = null;
+  static _activitySchemaPromise = null;
+
+  static async ensureActivitySchema() {
+    if (StudentModel._activitySchemaPromise) {
+      return StudentModel._activitySchemaPromise;
+    }
+    StudentModel._activitySchemaPromise = (async () => {
+      try {
+        const [cols] = await pool.query('SHOW COLUMNS FROM student_activity');
+        const existingCols = new Set((cols || []).map((c) => c.Field));
+        if (!existingCols.has('batch_id')) {
+          await pool.query(
+            'ALTER TABLE student_activity ADD COLUMN batch_id VARCHAR(36) NULL DEFAULT NULL AFTER student_id'
+          );
+        }
+
+        const [indexes] = await pool.query('SHOW INDEX FROM student_activity');
+        const existingIndexes = new Set((indexes || []).map((idx) => idx.Key_name));
+        if (!existingIndexes.has('idx_student_activity_batch')) {
+          await pool.query(
+            'ALTER TABLE student_activity ADD INDEX idx_student_activity_batch (school_id, batch_id, status)'
+          );
+        }
+      } catch (err) {
+        StudentModel._activitySchemaPromise = null;
+        throw err;
+      }
+    })();
+    return StudentModel._activitySchemaPromise;
+  }
+
+  static _buildTeacherClassScopeSql(studentAlias = 's') {
+    return `(
+      EXISTS (
+        SELECT 1 FROM teacher_class_assign tca
+        WHERE tca.teacher_id = ? AND tca.school_id = ${studentAlias}.school_id AND tca.class_id = ${studentAlias}.class AND tca.status = 1
+      )
+      OR EXISTS (
+        SELECT 1 FROM teacher_master tm
+        WHERE tm.id = ? AND tm.school_id = ${studentAlias}.school_id AND tm.class = ${studentAlias}.class AND tm.status = 1
+      )
+    )`;
+  }
 
   static async _ensureExamResultColumns() {
     if (!StudentModel._examTableInitPromise) {
@@ -1077,29 +1121,77 @@ class StudentModel {
     return student;
   }
 
-  static async getActivityById(activityId, schoolId, branchId = null) {
+  static async countActiveActivityImageRefs(schoolId, imagePath) {
+    if (!schoolId || !imagePath) return 0;
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) AS cnt
+       FROM student_activity
+       WHERE school_id = ? AND activity_image = ? AND status = 1`,
+      [Number(schoolId), String(imagePath).trim()]
+    );
+    return Number(rows?.[0]?.cnt || 0);
+  }
+
+  static async getActivityById(activityId, schoolId, branchId = null, teacherId = null) {
+    await StudentModel.ensureActivitySchema();
     const cleanBranchId = DataScope.parseBranchId(branchId);
-    let sql = `
-      SELECT
-        id,
-        school_id,
-        branch_id,
-        student_id,
-        DATE_FORMAT(date, '%Y-%m-%d') AS date,
-        activity_description,
-        activity_image,
-        status,
-        created_at
-      FROM student_activity
-      WHERE id = ? AND school_id = ? AND status = 1
-    `;
-    const params = [activityId, schoolId];
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+
+    const sibWhere = [
+      'sib.school_id = sa.school_id',
+      'sib.batch_id = sa.batch_id',
+      'sib.status = 1',
+      'sib_s.status != 4',
+    ];
+    const selectParams = [];
+
     if (cleanBranchId) {
-      sql += ` AND branch_id = ?`;
-      params.push(cleanBranchId);
+      sibWhere.push('COALESCE(sib.branch_id, sib_s.branch_id) = ?');
+      selectParams.push(cleanBranchId);
     }
-    sql += ` LIMIT 1`;
-    const [rows] = await pool.query(sql, params);
+    if (cleanTeacherId) {
+      sibWhere.push(StudentModel._buildTeacherClassScopeSql('sib_s'));
+      selectParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const whereClauses = ['sa.id = ?', 'sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
+    const whereParams = [Number(activityId), Number(schoolId)];
+    if (cleanBranchId) {
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
+      whereParams.push(cleanBranchId);
+    }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      whereParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const sql = `
+      SELECT
+        sa.id,
+        sa.school_id,
+        COALESCE(sa.branch_id, s.branch_id) AS branch_id,
+        sa.student_id,
+        sa.batch_id,
+        DATE_FORMAT(sa.date, '%Y-%m-%d') AS date,
+        sa.activity_description,
+        sa.activity_image,
+        sa.status,
+        sa.created_at,
+        CASE
+          WHEN sa.batch_id IS NULL THEN 1
+          ELSE (
+            SELECT COUNT(*)
+            FROM student_activity sib
+            INNER JOIN student_master sib_s ON sib.student_id = sib_s.id
+            WHERE ${sibWhere.join(' AND ')}
+          )
+        END AS batch_count
+      FROM student_activity sa
+      INNER JOIN student_master s ON sa.student_id = s.id
+      WHERE ${whereClauses.join(' AND ')}
+      LIMIT 1
+    `;
+    const [rows] = await pool.query(sql, [...selectParams, ...whereParams]);
     return rows?.[0] || null;
   }
 
@@ -1107,42 +1199,228 @@ class StudentModel {
     studentId,
     schoolId,
     { date, activity_description, activity_image = null },
-    branchId = null
+    branchId = null,
+    teacherId = null
   ) {
+    await StudentModel.ensureActivitySchema();
     const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
     const cleanDate = String(date || '').split('T')[0].trim();
     const cleanDesc = String(activity_description || '').trim();
     const cleanImage = activity_image || null;
 
-    let stuCheckSql = `SELECT id, branch_id FROM student_master WHERE id = ? AND school_id = ? AND status != 4`;
-    const stuCheckParams = [studentId, schoolId];
+    const stuWhere = ['s.id = ?', 's.school_id = ?', 's.status != 4'];
+    const stuCheckParams = [Number(studentId), Number(schoolId)];
     if (cleanBranchId) {
-      stuCheckSql += ` AND branch_id = ?`;
+      stuWhere.push('s.branch_id = ?');
       stuCheckParams.push(cleanBranchId);
     }
-    stuCheckSql += ` LIMIT 1`;
-    const [stRows] = await pool.query(stuCheckSql, stuCheckParams);
+    if (cleanTeacherId) {
+      stuWhere.push(StudentModel._buildTeacherClassScopeSql('s'));
+      stuCheckParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const [stRows] = await pool.query(
+      `SELECT s.id, s.branch_id FROM student_master s WHERE ${stuWhere.join(' AND ')} LIMIT 1`,
+      stuCheckParams
+    );
     if (!stRows || stRows.length === 0) {
-      const err = new Error('Student not found or unauthorized for this branch.');
+      const err = new Error('Student not found or unauthorized for this scope.');
       err.statusCode = 404;
       throw err;
     }
 
     const resolvedBranchId = DataScope.parseBranchId(stRows[0].branch_id) || cleanBranchId || null;
     const [result] = await pool.execute(
-      `INSERT INTO student_activity (school_id, branch_id, student_id, date, activity_description, activity_image, status)
-       VALUES (?, ?, ?, ?, ?, ?, 1)`,
-      [schoolId, resolvedBranchId, studentId, cleanDate, cleanDesc, cleanImage]
+      `INSERT INTO student_activity (school_id, branch_id, student_id, batch_id, date, activity_description, activity_image, status)
+       VALUES (?, ?, ?, NULL, ?, ?, ?, 1)`,
+      [Number(schoolId), resolvedBranchId, Number(studentId), cleanDate, cleanDesc, cleanImage]
     );
 
     return {
       id: result.insertId,
       student_id: Number(studentId),
       branch_id: resolvedBranchId,
+      batch_id: null,
+      batch_count: 1,
       date: cleanDate,
       activity_description: cleanDesc,
       activity_image: cleanImage,
     };
+  }
+
+  static async addBulkActivities(
+    schoolId,
+    {
+      classId = '',
+      sectionId = '',
+      studentId = '',
+      date,
+      activity_description,
+      activity_image = null,
+      branchId = null,
+      teacherId = null,
+    }
+  ) {
+    await StudentModel.ensureActivitySchema();
+    const cleanSchoolId = Number(schoolId);
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+    const cleanClassId = String(classId ?? '').trim();
+    const cleanSectionId = String(sectionId ?? '').trim();
+    const cleanStudentId = String(studentId ?? '').trim();
+    const cleanDate = String(date || '').split('T')[0].trim();
+    const cleanDesc = String(activity_description || '').trim();
+    const cleanImage = activity_image || null;
+
+    if (!cleanStudentId && !cleanClassId) {
+      const err = new Error('Select at least a Class or a Specific Student.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!cleanStudentId && cleanSectionId && !cleanClassId) {
+      const err = new Error('Class is required when filtering by Section.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const whereClauses = ['s.school_id = ?', 's.status = 1'];
+    const params = [cleanSchoolId];
+
+    if (cleanBranchId) {
+      whereClauses.push('s.branch_id = ?');
+      params.push(cleanBranchId);
+    }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      params.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    let targetScopeType = 'class';
+    if (cleanStudentId) {
+      targetScopeType = 'student';
+      whereClauses.push('s.id = ?');
+      params.push(Number(cleanStudentId));
+    } else {
+      whereClauses.push(
+        '(s.class = ? OR s.class = (SELECT cm.class_name FROM class_master cm WHERE cm.id = ? AND cm.school_id = ? LIMIT 1))'
+      );
+      params.push(cleanClassId, cleanClassId, cleanSchoolId);
+
+      if (cleanSectionId) {
+        targetScopeType = 'class_section';
+        whereClauses.push(
+          '(s.section = ? OR s.section = (SELECT sm.section_name FROM section_master sm WHERE sm.id = ? AND sm.school_id = ? LIMIT 1))'
+        );
+        params.push(cleanSectionId, cleanSectionId, cleanSchoolId);
+      }
+    }
+
+    const [matchedStudents] = await pool.query(
+      `SELECT s.id, s.branch_id
+       FROM student_master s
+       WHERE ${whereClauses.join(' AND ')}
+       ORDER BY s.id ASC`,
+      params
+    );
+
+    if (!matchedStudents || matchedStudents.length === 0) {
+      const err = new Error('No active students found matching the selected target.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const batchId = matchedStudents.length > 1 ? crypto.randomUUID() : null;
+    const conn = await pool.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      let createdActivities = [];
+      if (batchId) {
+        const CHUNK_SIZE = 200;
+        for (let i = 0; i < matchedStudents.length; i += CHUNK_SIZE) {
+          const chunk = matchedStudents.slice(i, i + CHUNK_SIZE);
+          const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, 1)').join(', ');
+          const values = [];
+          for (const stu of chunk) {
+            const resolvedBranchId = DataScope.parseBranchId(stu.branch_id) || cleanBranchId || null;
+            values.push(
+              cleanSchoolId,
+              resolvedBranchId,
+              Number(stu.id),
+              batchId,
+              cleanDate,
+              cleanDesc,
+              cleanImage
+            );
+          }
+          await conn.query(
+            `INSERT INTO student_activity (school_id, branch_id, student_id, batch_id, date, activity_description, activity_image, status)
+             VALUES ${placeholders}`,
+            values
+          );
+        }
+
+        const [insertedRows] = await conn.query(
+          `SELECT id, student_id, branch_id
+           FROM student_activity
+           WHERE school_id = ? AND batch_id = ? AND status = 1
+           ORDER BY id ASC`,
+          [cleanSchoolId, batchId]
+        );
+
+        createdActivities = (insertedRows || []).map((row) => ({
+          id: Number(row.id),
+          student_id: Number(row.student_id),
+          branch_id: DataScope.parseBranchId(row.branch_id) || cleanBranchId || null,
+          batch_id: batchId,
+          batch_count: insertedRows.length,
+          date: cleanDate,
+          activity_description: cleanDesc,
+          activity_image: cleanImage,
+        }));
+      } else {
+        const stu = matchedStudents[0];
+        const resolvedBranchId = DataScope.parseBranchId(stu.branch_id) || cleanBranchId || null;
+        const [result] = await conn.execute(
+          `INSERT INTO student_activity (school_id, branch_id, student_id, batch_id, date, activity_description, activity_image, status)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, 1)`,
+          [cleanSchoolId, resolvedBranchId, Number(stu.id), cleanDate, cleanDesc, cleanImage]
+        );
+        createdActivities = [
+          {
+            id: Number(result.insertId),
+            student_id: Number(stu.id),
+            branch_id: resolvedBranchId,
+            batch_id: null,
+            batch_count: 1,
+            date: cleanDate,
+            activity_description: cleanDesc,
+            activity_image: cleanImage,
+          },
+        ];
+      }
+
+      await conn.commit();
+
+      return {
+        createdActivities,
+        studentCount: createdActivities.length,
+        batchId,
+        targetScope: {
+          type: targetScopeType,
+          class_id: cleanClassId || null,
+          section_id: cleanSectionId || null,
+          student_id: cleanStudentId ? Number(cleanStudentId) : null,
+        },
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async getActivitiesList(
@@ -1161,10 +1439,12 @@ class StudentModel {
       limit = 20,
     } = {}
   ) {
+    await StudentModel.ensureActivitySchema();
     const safePage = Math.max(1, parseInt(page, 10) || 1);
     const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 20));
     const offset = (safePage - 1) * safeLimit;
     const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
 
     const whereClauses = ['sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
     const params = [schoolId];
@@ -1174,18 +1454,9 @@ class StudentModel {
       params.push(cleanBranchId);
     }
 
-    if (teacherId) {
-      whereClauses.push(`(
-        EXISTS (
-          SELECT 1 FROM teacher_class_assign tca
-          WHERE tca.teacher_id = ? AND tca.school_id = s.school_id AND tca.class_id = s.class AND tca.status = 1
-        )
-        OR EXISTS (
-          SELECT 1 FROM teacher_master tm
-          WHERE tm.id = ? AND tm.school_id = s.school_id AND tm.class = s.class AND tm.status = 1
-        )
-      )`);
-      params.push(Number(teacherId), Number(teacherId));
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      params.push(cleanTeacherId, cleanTeacherId);
     }
 
     if (studentId) {
@@ -1217,13 +1488,13 @@ class StudentModel {
     }
 
     if (classId) {
-      whereClauses.push('(s.class = ? OR s.class = (SELECT class_name FROM class_master WHERE id = ? LIMIT 1))');
-      params.push(classId, classId);
+      whereClauses.push('(s.class = ? OR s.class = (SELECT class_name FROM class_master WHERE id = ? AND school_id = ? LIMIT 1))');
+      params.push(classId, classId, schoolId);
     }
 
     if (sectionId) {
-      whereClauses.push('(s.section = ? OR s.section = (SELECT section_name FROM section_master WHERE id = ? LIMIT 1))');
-      params.push(sectionId, sectionId);
+      whereClauses.push('(s.section = ? OR s.section = (SELECT section_name FROM section_master WHERE id = ? AND school_id = ? LIMIT 1))');
+      params.push(sectionId, sectionId, schoolId);
     }
 
     if (date) {
@@ -1264,12 +1535,38 @@ class StudentModel {
     const [countRows] = await pool.query(countSql, params);
     const total = Number(countRows?.[0]?.total || 0);
 
+    const sibWhere = [
+      'sib.school_id = sa.school_id',
+      'sib.batch_id = sa.batch_id',
+      'sib.status = 1',
+      'sib_s.status != 4',
+    ];
+    const selectParams = [];
+    if (cleanBranchId) {
+      sibWhere.push('COALESCE(sib.branch_id, sib_s.branch_id) = ?');
+      selectParams.push(cleanBranchId);
+    }
+    if (cleanTeacherId) {
+      sibWhere.push(StudentModel._buildTeacherClassScopeSql('sib_s'));
+      selectParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
     const dataSql = `
       SELECT 
         sa.id,
         sa.school_id,
         sa.branch_id,
         sa.student_id,
+        sa.batch_id,
+        CASE
+          WHEN sa.batch_id IS NULL THEN 1
+          ELSE (
+            SELECT COUNT(*)
+            FROM student_activity sib
+            INNER JOIN student_master sib_s ON sib.student_id = sib_s.id
+            WHERE ${sibWhere.join(' AND ')}
+          )
+        END AS batch_count,
         DATE_FORMAT(sa.date, '%Y-%m-%d') AS date,
         sa.activity_description,
         sa.activity_image,
@@ -1298,7 +1595,7 @@ class StudentModel {
       LIMIT ? OFFSET ?
     `;
 
-    const [rows] = await pool.query(dataSql, [...params, safeLimit, offset]);
+    const [rows] = await pool.query(dataSql, [...selectParams, ...params, safeLimit, offset]);
 
     return {
       activities: rows || [],
@@ -1315,37 +1612,182 @@ class StudentModel {
     activityId,
     schoolId,
     { date, activity_description, activity_image },
-    branchId = null
+    branchId = null,
+    teacherId = null
   ) {
+    await StudentModel.ensureActivitySchema();
     const cleanBranchId = DataScope.parseBranchId(branchId);
-    const sets = ['date = ?', 'activity_description = ?'];
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+    const sets = ['sa.date = ?', 'sa.activity_description = ?'];
     const params = [String(date).split('T')[0], String(activity_description).trim()];
 
     if (activity_image !== undefined) {
-      sets.push('activity_image = ?');
+      sets.push('sa.activity_image = ?');
       params.push(activity_image);
     }
 
-    let sql = `UPDATE student_activity SET ${sets.join(', ')} WHERE id = ? AND school_id = ? AND status = 1`;
-    params.push(activityId, schoolId);
+    const whereClauses = ['sa.id = ?', 'sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
+    params.push(Number(activityId), Number(schoolId));
     if (cleanBranchId) {
-      sql += ` AND branch_id = ?`;
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
       params.push(cleanBranchId);
     }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      params.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const sql = `
+      UPDATE student_activity sa
+      INNER JOIN student_master s ON sa.student_id = s.id
+      SET ${sets.join(', ')}
+      WHERE ${whereClauses.join(' AND ')}
+    `;
     const [result] = await pool.execute(sql, params);
     return result.affectedRows > 0;
   }
 
-  static async deleteActivity(activityId, schoolId, branchId = null) {
+  static async updateActivityBatch(
+    batchId,
+    schoolId,
+    { date, activity_description, activity_image },
+    { branchId = null, teacherId = null } = {}
+  ) {
+    await StudentModel.ensureActivitySchema();
+    if (!batchId) return { affectedRows: 0, previousImages: [] };
+
     const cleanBranchId = DataScope.parseBranchId(branchId);
-    let sql = `UPDATE student_activity SET status = 4 WHERE id = ? AND school_id = ?`;
-    const params = [activityId, schoolId];
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+
+    const whereClauses = ['sa.batch_id = ?', 'sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
+    const whereParams = [String(batchId).trim(), Number(schoolId)];
     if (cleanBranchId) {
-      sql += ` AND branch_id = ?`;
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
+      whereParams.push(cleanBranchId);
+    }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      whereParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const sets = ['sa.date = ?', 'sa.activity_description = ?'];
+    const setParams = [String(date).split('T')[0], String(activity_description).trim()];
+    if (activity_image !== undefined) {
+      sets.push('sa.activity_image = ?');
+      setParams.push(activity_image);
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      let previousImages = [];
+      if (activity_image !== undefined) {
+        const [imgRows] = await conn.query(
+          `SELECT DISTINCT sa.activity_image
+           FROM student_activity sa
+           INNER JOIN student_master s ON sa.student_id = s.id
+           WHERE ${whereClauses.join(' AND ')}
+             AND sa.activity_image IS NOT NULL
+             AND TRIM(sa.activity_image) != ''`,
+          whereParams
+        );
+        previousImages = (imgRows || []).map((r) => r.activity_image).filter(Boolean);
+      }
+
+      const [result] = await conn.execute(
+        `UPDATE student_activity sa
+         INNER JOIN student_master s ON sa.student_id = s.id
+         SET ${sets.join(', ')}
+         WHERE ${whereClauses.join(' AND ')}`,
+        [...setParams, ...whereParams]
+      );
+
+      await conn.commit();
+      return { affectedRows: Number(result.affectedRows || 0), previousImages };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  static async deleteActivity(activityId, schoolId, branchId = null, teacherId = null) {
+    await StudentModel.ensureActivitySchema();
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+
+    const whereClauses = ['sa.id = ?', 'sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
+    const params = [Number(activityId), Number(schoolId)];
+    if (cleanBranchId) {
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
       params.push(cleanBranchId);
     }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      params.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const sql = `
+      UPDATE student_activity sa
+      INNER JOIN student_master s ON sa.student_id = s.id
+      SET sa.status = 4
+      WHERE ${whereClauses.join(' AND ')}
+    `;
     const [result] = await pool.execute(sql, params);
     return result.affectedRows > 0;
+  }
+
+  static async deleteActivityBatch(batchId, schoolId, { branchId = null, teacherId = null } = {}) {
+    await StudentModel.ensureActivitySchema();
+    if (!batchId) return { affectedRows: 0, previousImages: [] };
+
+    const cleanBranchId = DataScope.parseBranchId(branchId);
+    const cleanTeacherId = teacherId ? Number(teacherId) : null;
+
+    const whereClauses = ['sa.batch_id = ?', 'sa.school_id = ?', 'sa.status = 1', 's.status != 4'];
+    const whereParams = [String(batchId).trim(), Number(schoolId)];
+    if (cleanBranchId) {
+      whereClauses.push('COALESCE(sa.branch_id, s.branch_id) = ?');
+      whereParams.push(cleanBranchId);
+    }
+    if (cleanTeacherId) {
+      whereClauses.push(StudentModel._buildTeacherClassScopeSql('s'));
+      whereParams.push(cleanTeacherId, cleanTeacherId);
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [imgRows] = await conn.query(
+        `SELECT DISTINCT sa.activity_image
+         FROM student_activity sa
+         INNER JOIN student_master s ON sa.student_id = s.id
+         WHERE ${whereClauses.join(' AND ')}
+           AND sa.activity_image IS NOT NULL
+           AND TRIM(sa.activity_image) != ''`,
+        whereParams
+      );
+      const previousImages = (imgRows || []).map((r) => r.activity_image).filter(Boolean);
+
+      const [result] = await conn.execute(
+        `UPDATE student_activity sa
+         INNER JOIN student_master s ON sa.student_id = s.id
+         SET sa.status = 4
+         WHERE ${whereClauses.join(' AND ')}`,
+        whereParams
+      );
+
+      await conn.commit();
+      return { affectedRows: Number(result.affectedRows || 0), previousImages };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   static async resolveBranchId(schoolId, branchId = null) {
